@@ -22,6 +22,8 @@ export function friendlyError(raw) {
   if (/login|未登录|unauthorized|401|authentication/i.test(text)) return "Agent 需要登录，请在终端里登录后再试";
   if (/unavailable|connect|ECONNREFUSED|timed out|连接/i.test(text)) return "连不上这台机器，历史仍可查看";
   if (/not supported|未支持|不支持/i.test(text)) return "当前 Agent 不支持这个操作";
+  if (/closed|exited|crash|中断/i.test(text)) return "任务中断，已完成的内容已保留";
+  if (/send|发送/i.test(text)) return "消息没有发出，内容已保留";
   if (/HTTP|status|500|400|failed|错误|error/i.test(text)) return "出错了，已输入的内容已保留";
   return text || "出错了";
 }

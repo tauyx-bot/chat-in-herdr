@@ -3,7 +3,7 @@
 import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex, Input, InputState, TextareaState } from "gpui-base";
 import { appHome, checking, hc, notify, pickFiles, pickFolder, readTextFile, terminals, window as herdrWindow } from "herdr";
-import { T, F, R, COLUMN, uiScale, applyTheme } from "./render/tokens.js";
+import { T, F, R, COLUMN, uiScale, applyTheme, applyFontSize } from "./render/tokens.js";
 import { hasMath, mathParts, prose } from "./render/markdown.js";
 import { renderSidebar, AGENTS } from "./render/sidebar.js";
 import { timelineView } from "./render/timeline.js";
@@ -103,6 +103,7 @@ export default class ChatInHerdr extends View {
     this.hoverItem = null;
     this.hoverSession = null;
     this.processDetail = "standard";
+    this.fontSize = 14;
     this.codeWrap = false;
     this.prefetchTimers = {};
     this.copied = null;
@@ -146,6 +147,14 @@ export default class ChatInHerdr extends View {
       this.query = this.search.value();
       this.resetSidebarScroll();
       this.changed();
+    });
+    this.search.on("submit", () => {
+      const first = this.filteredSessions()[0];
+      if (!first) return;
+      this.selectSession(first, this.viewCx);
+      try {
+        this.composer.focus();
+      } catch {}
     });
     this.composer.on("change", (_event, cx) => {
       this.onComposerChange();
@@ -562,6 +571,15 @@ export default class ChatInHerdr extends View {
           }
         })
         .catch(() => {});
+      this.request("pref.get", { key: "fontSize" })
+        .then((out) => {
+          const size = applyFontSize(out && out.value);
+          if (size !== this.fontSize) {
+            this.fontSize = size;
+            this.changed();
+          }
+        })
+        .catch(() => {});
       this.request("pref.get", { key: "processDetail" })
         .then((out) => {
           if (out && ["minimal", "standard", "complete"].includes(out.value)) {
@@ -703,6 +721,13 @@ export default class ChatInHerdr extends View {
     const preview = { items: Array.isArray(out?.items) ? out.items : [], rev: out?.rev || null, stale: Boolean(out?.stale) };
     if (!out?.remoteError) this.keepPreview(this.keyOf(session), preview);
     return preview;
+  }
+
+  cycleFontSize(cx) {
+    const next = this.fontSize >= 18 ? 13 : this.fontSize + 1;
+    this.fontSize = applyFontSize(next);
+    this.request("pref.set", { key: "fontSize", value: this.fontSize }).catch(() => {});
+    this.changed();
   }
 
   setHoverItem(key, cx) {
@@ -1943,6 +1968,7 @@ export default class ChatInHerdr extends View {
     const items = [
       menuItem("cip-menu-refresh", "刷新", false, (c) => { this.moreMenuOpen = false; this.refresh(c); }),
       menuItem("cip-menu-detail", `过程详细程度：${detailLabel}`, false, (c) => { this.moreMenuOpen = false; this.cycleProcessDetail(c); }),
+      menuItem("cip-menu-font", `字体大小：${this.fontSize}`, false, (c) => { this.moreMenuOpen = false; this.cycleFontSize(c); }),
     ];
     if (status === "working") items.push(menuItem("cip-menu-stop", "停止", false, (c) => { this.moreMenuOpen = false; this.stopSelected(c); }));
     if (status === "error") items.push(menuItem("cip-menu-reconnect", "重新连接", false, (c) => { this.moreMenuOpen = false; this.connectSelected(c); }));

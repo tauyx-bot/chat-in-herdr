@@ -89,6 +89,20 @@ export function applyTheme(appearance) {
 }
 
 export const F = { body: 14, bodyLh: 24, sm: 13, smLh: 20, cap: 12, capLh: 18, code: 13, codeLh: 20 };
+
+/** User-adjustable body size 13–18; the rest of the scale follows proportionally. */
+export function applyFontSize(size) {
+  const body = Math.max(13, Math.min(18, Math.round(Number(size) || 14)));
+  F.body = body;
+  F.bodyLh = Math.round((body * 24) / 14);
+  F.sm = body - 1;
+  F.smLh = Math.round((F.sm * 20) / 13);
+  F.cap = body - 2;
+  F.capLh = Math.round((F.cap * 18) / 12);
+  F.code = body - 1;
+  F.codeLh = Math.round((F.code * 19) / 13);
+  return body;
+}
 export const R = { xs: 4, sm: 8, md: 12, lg: 16, xl: 20, panel: 28 };
 export const COLUMN = 748;
 
