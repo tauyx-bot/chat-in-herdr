@@ -25,6 +25,7 @@ interface LiveSession {
   adapter: AgentAdapter;
   status: SessionStatus;
   activeAssistantId: string | null;
+  queue: Array<{ text: string; attachments: Array<{ path?: string; data?: string; mimeType?: string; name?: string }> }>;
 }
 
 export function sessionKey(machine: string, provider: ProviderId, id: string): string {
@@ -151,6 +152,7 @@ export class SessionManager {
       adapter,
       status: "connected",
       activeAssistantId: null,
+      queue: [],
     };
     this.sessions.set(key, live);
     adapter.onEvent((event) => this.onEvent(live, event));
@@ -164,10 +166,18 @@ export class SessionManager {
         live.activeAssistantId = null;
         this.setStatus(live, "working");
         return;
-      case "turn-completed":
       case "prompt-accepted":
+        return;
+      case "turn-completed":
         live.activeAssistantId = null;
         this.setStatus(live, "connected");
+        if (live.queue.length) {
+          const next = live.queue.shift()!;
+          this.broadcast({ t: "event", event: "session.queue", key: live.key, count: live.queue.length });
+          void this.send(live.machine, live.provider, live.id, next.text, next.attachments).catch((error) => {
+            this.setStatus(live, "error", error instanceof Error ? error.message : String(error));
+          });
+        }
         return;
       case "text-delta": {
         if (!live.activeAssistantId) {
@@ -264,6 +274,11 @@ export class SessionManager {
     }
     const live = this.sessions.get(key)!;
     if (attachments.length && machine !== "local") throw new Error("Remote attachments are not supported yet");
+    if (live.status === "working") {
+      live.queue.push({ text, attachments });
+      this.broadcast({ t: "event", event: "session.queue", key, count: live.queue.length });
+      return { accepted: true };
+    }
     const resolved: AgentAttachment[] = attachments.map((attachment) => {
       const path = typeof attachment.path === "string" && attachment.path ? attachment.path : undefined;
       const name = attachment.name ?? (path ? basename(path) : "image");
