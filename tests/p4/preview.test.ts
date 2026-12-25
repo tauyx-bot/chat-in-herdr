@@ -9,6 +9,7 @@ import {
   readCursorHistory,
   readPiHistory,
   readSessionPreview,
+  previewCodexAll,
   type HistorySession,
 } from "../../packages/history/src/index.js";
 
@@ -82,6 +83,42 @@ test("Cursor store.db preview reads JSON message blobs and skips opaque records"
     const items = readSessionPreview(session, 120, home);
     assert.deepEqual(items.map((item) => item.kind), ["user", "assistant"]);
     assert.equal(items[1]!.text, "hello");
+  } finally {
+    await removeDir(home);
+  }
+});
+
+test("Codex preview keeps every item for paging and tags tool categories", async () => {
+  const home = await mkdtemp(join(tmpdir(), "cip-preview-"));
+  try {
+    const rollout = join(home, "rollout.jsonl");
+    const records = [
+      { timestamp: "2026-12-25T01:00:00Z", type: "response_item", payload: { type: "message", id: "u1", role: "user", content: [{ type: "input_text", text: "one" }] } },
+      { timestamp: "2026-12-25T01:00:01Z", type: "response_item", payload: { type: "function_call", call_id: "f1", name: "shell", arguments: '{"command":"ls"}' } },
+      { timestamp: "2026-12-25T01:00:02Z", type: "response_item", payload: { type: "message", id: "a1", role: "assistant", content: [{ type: "output_text", text: "two" }] } },
+      { timestamp: "2026-12-25T01:00:03Z", type: "response_item", payload: { type: "message", id: "u2", role: "user", content: [{ type: "input_text", text: "three" }] } },
+      { timestamp: "2026-12-25T01:00:04Z", type: "response_item", payload: { type: "message", id: "a2", role: "assistant", content: [{ type: "output_text", text: "four" }] } },
+    ];
+    await writeFile(rollout, records.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+    const session = {
+      id: "t1",
+      provider: "codex",
+      title: "Preview",
+      cwd: null,
+      updatedAt: 0,
+      pinned: false,
+      projectKey: "",
+      projectName: "",
+      projectRank: 0,
+      threadRank: null,
+      path: rollout,
+    } as HistorySession;
+    const all = previewCodexAll(session);
+    assert.equal(all.length, 5);
+    assert.equal(readSessionPreview(session, 2).length, 2);
+    assert.equal(all[1]!.category, "command");
+    assert.equal(all[1]!.detail, "ls");
+    assert.equal(typeof all[0]!.time, "number");
   } finally {
     await removeDir(home);
   }

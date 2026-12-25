@@ -25,6 +25,7 @@ import { syncLocalHistory } from "../../storage/src/sync.js";
 import { HistoryStore, type StoredSession } from "../../storage/src/history-store.js";
 import type { ProviderId } from "../../providers/src/types.js";
 import { PreviewCache, type Preview } from "../../history/src/preview-cache.js";
+import { previewCodexAll, previewPiAll, type PreviewItem } from "../../history/src/preview.js";
 import {
   listMachines,
   readRemoteCodexHistory,
@@ -74,6 +75,7 @@ export class RuntimeServer {
   /** Session keys each client has open (gets patches for) — everything else gets summaries only. */
   private readonly opened = new WeakMap<Peer, Set<string>>();
   private readonly previews = new PreviewCache();
+  private readonly fullPreviews = new Map<string, PreviewItem[]>();
   private readonly remotePreviews = new Map<string, Promise<Preview>>();
   private readonly remoteHistory = new Map<string, Promise<boolean>>();
   private readonly remoteSeen = new Map<string, string>();
@@ -307,6 +309,7 @@ export class RuntimeServer {
         }
         const counts = syncLocalHistory(this.history, this.home);
         this.historySynced = true;
+        this.fullPreviews.clear();
         reply({ counts });
         return;
       }
@@ -376,6 +379,38 @@ export class RuntimeServer {
           await new Promise((resolve) => setImmediate(resolve));
         }
         reply({ svgs });
+        return;
+      }
+      case "history.page": {
+        const machine = typeof request.machine === "string" && request.machine ? request.machine : "local";
+        const provider = typeof request.provider === "string" ? (request.provider as ProviderId) : null;
+        const sessionId = typeof request.sessionId === "string" ? request.sessionId : "";
+        if (machine !== "local") {
+          fail("unsupported", "分页暂只支持本机会话");
+          return;
+        }
+        this.ensureLocalHistory();
+        const session = this.history.getSession(machine, sessionId, provider ?? undefined);
+        if (!session) {
+          fail("not_found", "Session not found in the history index");
+          return;
+        }
+        const pageKey = `${machine}:${session.provider}:${session.id}`;
+        let all = this.fullPreviews.get(pageKey);
+        if (!all) {
+          all = session.provider === "codex" ? previewCodexAll(session) : session.provider === "pi" ? previewPiAll(session) : [];
+          this.fullPreviews.set(pageKey, all);
+          if (this.fullPreviews.size > 12) this.fullPreviews.delete(this.fullPreviews.keys().next().value as string);
+        }
+        const before = typeof request.before === "string" ? request.before : "";
+        const limit = Math.min(100, Math.max(1, Number(request.limit) || 50));
+        let end = all.length;
+        if (before) {
+          const index = all.findIndex((item) => item.id === before);
+          end = index >= 0 ? index : 0;
+        }
+        const start = Math.max(0, end - limit);
+        reply({ items: all.slice(start, end), more: start > 0 });
         return;
       }
       case "session.list": {

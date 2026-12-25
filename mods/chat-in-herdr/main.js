@@ -88,6 +88,7 @@ export default class ChatInHerdr extends View {
     this.sidebarSeen = [];
     this.appearance = "auto";
     this.sidebarMode = "time";
+    this.newWhileAway = false;
     this.sidebar = cx.new(pane((c) => { applyTheme(this.appearance); return renderSidebar(this, c); }));
     this.panel = cx.new(pane((c) => { applyTheme(this.appearance); return this.rightPanel(c); }));
     this.state = "starting";
@@ -498,6 +499,7 @@ export default class ChatInHerdr extends View {
       return;
     }
     if (state.items.length || state.phase !== "idle") {
+      if (!this.timeline.sticky) this.newWhileAway = true;
       // History page + live items, deduplicated by native id (live wins on a shared id).
       const liveIds = new Set(state.items.map((item) => item.id));
       const base = (this.previewBase[key] || []).filter((item) => !liveIds.has(item.id));
@@ -773,6 +775,9 @@ export default class ChatInHerdr extends View {
     this.copied = null;
     this.planExpanded = false;
     this.previewLoading = !cached;
+    this.newWhileAway = false;
+    this.pageMore = true;
+    this.pageBusy = false;
     this.recall = null;
     const remembered = this.scrollMemory[key];
     if (remembered && !remembered.sticky) {
@@ -1394,10 +1399,41 @@ export default class ChatInHerdr extends View {
   }
 
   loadEarlier(cx) {
-    if (this.items.length <= this.timelineLimit) return;
-    this.timeline.prepended();
-    this.timelineLimit += 30;
-    this.changed();
+    if (this.items.length > this.timelineLimit) {
+      this.timeline.prepended();
+      this.timelineLimit += 30;
+      this.changed();
+      return;
+    }
+    if (!this.selected || !this.ws || this.pageBusy || this.pageMore === false) return;
+    const session = this.selected;
+    const key = this.selectedKey;
+    const before = this.items.length ? String(this.items[0].id) : "";
+    this.pageBusy = true;
+    this.request("history.page", {
+      machine: session.machine || this.activeMachine,
+      provider: session.provider,
+      sessionId: session.id,
+      before,
+      limit: 50,
+    })
+      .then((out) => {
+        if (this.selectedKey !== key) return;
+        const older = Array.isArray(out?.items) ? out.items : [];
+        if (older.length) {
+          this.timeline.prepended();
+          this.items = [...older, ...this.items];
+          this.timelineLimit += older.length;
+        }
+        this.pageMore = Boolean(out?.more);
+        this.pageBusy = false;
+        this.changed();
+      })
+      .catch((error) => {
+        this.pageBusy = false;
+        this.error = messageOf(error);
+        this.changed();
+      });
   }
 
   implementPlan(cx) {
@@ -1506,22 +1542,26 @@ export default class ChatInHerdr extends View {
                 .absolute()
                 .bottom(16)
                 .right(24)
-                .w(32)
                 .h(32)
+                .when(this.newWhileAway, (x) => x.px(12))
+                .when(!this.newWhileAway, (x) => x.w(32))
                 .rounded_full()
+                .gap(4)
                 .bg(T.bg)
                 .border_1()
-                .border_color(T.line2)
+                .border_color(this.newWhileAway ? T.blue : T.line2)
                 .shadow_sm()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
                 .hover((s) => s.bg(T.hover))
                 .on_click((_e, c) => {
+                  this.newWhileAway = false;
                   this.timeline.toBottom();
                   this.changed();
                 })
-                .child(icon("arrow-down", 16, T.ink2)),
+                .child(icon("arrow-down", this.newWhileAway ? 13 : 16, this.newWhileAway ? T.blue : T.ink2))
+                .when(this.newWhileAway, (x) => x.child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.blue).child("新内容"))),
             ),
           ),
       )

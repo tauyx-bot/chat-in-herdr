@@ -22,6 +22,7 @@ export function buildRows(view) {
   const rows = [];
   const hidden = Math.max(0, view.items.length - view.timelineLimit);
   if (hidden > 0) rows.push({ id: "earlier", kind: "earlier", count: hidden });
+  else if (view.items.length && view.pageMore !== false && !view.previewLoading && (view.selected?.machine || view.activeMachine || "local") === "local") rows.push({ id: "earlier", kind: "earlier", count: 0 });
   const visible = hidden > 0 ? view.items.slice(-view.timelineLimit) : view.items;
   let i = 0;
   while (i < visible.length) {
@@ -91,23 +92,39 @@ function blockNodes(view, item, block, idPrefix, bi) {
     nodes.push(div().w_full().min_w(0).text_size(F.body).line_height(`${F.bodyLh}px`).text_color(T.ink).child(el ?? block.text));
     return nodes;
   }
+  // Display math keeps its own centered line; inline math stays inside the sentence
+  // as monospace source (the host's markdown renderer cannot put an image in a line).
+  let buffer = "";
   let n = 0;
+  const flush = () => {
+    if (!buffer.trim()) {
+      buffer = "";
+      return;
+    }
+    const el = prose(`${idPrefix}-m${bi}-${n++}`, buffer);
+    nodes.push(div().w_full().min_w(0).text_size(F.body).line_height(`${F.bodyLh}px`).text_color(T.ink).child(el ?? buffer));
+    buffer = "";
+  };
   for (const part of block.parts) {
-    if (part.kind === "math") {
+    if (part.kind === "math" && part.display) {
+      flush();
       nodes.push(
         h_flex()
           .w_full()
           .min_w(0)
-          .when(part.display, (el) => el.justify_center())
-          .py(part.display ? 4 : 0)
+          .justify_center()
+          .py(4)
           .child(mathNode(view, part)),
       );
       continue;
     }
-    if (!String(part.text || "").trim()) continue;
-    const el = prose(`${idPrefix}-m${bi}-${n++}`, part.text);
-    nodes.push(div().w_full().min_w(0).text_size(F.body).line_height(`${F.bodyLh}px`).text_color(T.ink).child(el ?? part.text));
+    if (part.kind === "math") {
+      buffer += "`" + String(part.source).replace(/`/g, "'") + "`";
+      continue;
+    }
+    buffer += String(part.text ?? "");
   }
+  flush();
   return nodes;
 }
 
@@ -434,7 +451,7 @@ function renderRow(view, row, lastAssistantId) {
   if (row.kind === "earlier") {
     return h_flex().w_full().justify_center().pt(10).child(
       h_flex().w_full().max_w(COLUMN).px(24).justify_center().child(
-        linkBtn("cip-earlier", `显示更早的 ${row.count} 条`, (c) => view.loadEarlier(c), T.ink3),
+        linkBtn("cip-earlier", row.count > 0 ? `显示更早的 ${row.count} 条` : "加载更早的消息", (c) => view.loadEarlier(c), T.ink3),
       ),
     );
   }

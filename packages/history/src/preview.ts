@@ -90,9 +90,7 @@ function blocksText(content: unknown): string {
 }
 
 /** Read one Codex rollout read-only. Returns at most `limit` recent timeline items. */
-export function previewCodex(session: HistorySession, limit = 120): PreviewItem[] {
-  if (!session.path || !existsSync(session.path)) return [];
-  const text = readTail(session.path);
+function parseCodexText(text: string): PreviewItem[] {
   const items: PreviewItem[] = [];
   for (const line of text.split("\n")) {
     // Tool outputs are most of a rollout's bytes and are never shown: skip them unparsed.
@@ -128,13 +126,21 @@ export function previewCodex(session: HistorySession, limit = 120): PreviewItem[
       });
     }
   }
-  return items.slice(-limit);
+  return items;
 }
 
-/** Read one Pi session JSONL read-only. */
-export function previewPi(session: HistorySession, limit = 120): PreviewItem[] {
+export function previewCodex(session: HistorySession, limit = 120): PreviewItem[] {
   if (!session.path || !existsSync(session.path)) return [];
-  const text = readTail(session.path, 2 * 1024 * 1024);
+  return parseCodexText(readTail(session.path)).slice(-limit);
+}
+
+/** Every item in the tail window: the paging source for "load older". */
+export function previewCodexAll(session: HistorySession): PreviewItem[] {
+  if (!session.path || !existsSync(session.path)) return [];
+  return parseCodexText(readTail(session.path));
+}
+
+function parsePiText(text: string): PreviewItem[] {
   const items: PreviewItem[] = [];
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
@@ -184,7 +190,18 @@ export function previewPi(session: HistorySession, limit = 120): PreviewItem[] {
       if (value) items.push({ id: `${role}-${items.length}`, kind: role, text: value });
     }
   }
-  return items.slice(-limit);
+  return items;
+}
+
+export function previewPi(session: HistorySession, limit = 120): PreviewItem[] {
+  if (!session.path || !existsSync(session.path)) return [];
+  return parsePiText(readTail(session.path, 2 * 1024 * 1024)).slice(-limit);
+}
+
+/** Every item in the tail window: the paging source for "load older". */
+export function previewPiAll(session: HistorySession): PreviewItem[] {
+  if (!session.path || !existsSync(session.path)) return [];
+  return parsePiText(readTail(session.path, 2 * 1024 * 1024));
 }
 
 /**
