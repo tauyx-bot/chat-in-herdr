@@ -9,12 +9,18 @@ export class EventBatcher {
   private readonly waiting: Message[] = [];
   private timer: NodeJS.Timeout | null = null;
   private readonly emit: (message: Message) => void;
-  private readonly intervalMs: number;
+  private intervalMs: number;
 
-  constructor(emit: (message: Message) => void, intervalMs = 24) {
+  constructor(emit: (message: Message) => void, intervalMs = 32) {
     this.emit = emit;
     this.intervalMs = intervalMs;
+  }
+
+  /** Hidden windows can wait longer between redraws (plan2 B). */
+  setIntervalMs(ms: number): void {
+    this.intervalMs = Math.max(8, Math.min(1000, ms));
   }
+
 
   push(message: Message): void {
     if (message.event !== "session.delta") {

@@ -258,6 +258,14 @@ export default class ChatInHerdr extends View {
 
   /** Every 30 s (and when the window comes back) look for sessions created in a terminal. */
   scheduleHistorySync() {
+    const presenceTick = () => {
+      if (this.ws && this.state === "ready") {
+        const visible = !herdrWindow || herdrWindow()?.visible !== false;
+        this.request("client.presence", { visible }).catch(() => {});
+      }
+      this.viewCx.timer.after(2000, presenceTick);
+    };
+    this.viewCx.timer.after(2000, presenceTick);
     const tick = () => {
       const visible = !herdrWindow || herdrWindow()?.visible !== false;
       if (visible && this.ws && this.state === "ready" && this.activeMachine === "local") {
@@ -1496,19 +1504,37 @@ export default class ChatInHerdr extends View {
   loadModels(cx) {
     if (!this.selected || !this.ws) return;
     const session = this.selected;
-    this.request("session.control", {
-      machine: session.machine || this.activeMachine,
-      provider: session.provider,
-      sessionId: session.id,
-      op2: "models",
-      payload: {},
-    })
+    const key = this.selectedKey;
+    // Prefer the Runtime's cache: opening a model menu must not launch an agent.
+    this.request("models.list", { provider: session.provider })
       .then((out) => {
-        if (this.selected !== session) return;
-        this.models = Array.isArray(out?.models) ? out.models : [];
+        if (this.selectedKey !== key) return;
+        const cached = Array.isArray(out?.models) ? out.models : [];
+        if (cached.length) {
+          this.models = cached;
+          this.changed();
+          return;
+        }
+        // A live session can report models without an extra launch.
+        if (this.live[key] === "working" || this.live[key] === "connecting" || this.live[key] === "ask") {
+          return this.request("session.control", {
+            machine: session.machine || this.activeMachine,
+            provider: session.provider,
+            sessionId: session.id,
+            op2: "models",
+            payload: {},
+          }).then((res) => {
+            if (this.selectedKey !== key) return;
+            this.models = Array.isArray(res?.models) ? res.models : [];
+            this.changed();
+          });
+        }
+        this.models = [];
         this.changed();
       })
-      .catch(() => {});
+      .catch(() => {
+        if (this.selectedKey === key) this.changed();
+      });
   }
 
   setControl(op2, payload, cx) {

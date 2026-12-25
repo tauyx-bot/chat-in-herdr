@@ -80,6 +80,7 @@ export class RuntimeServer {
   private readonly fullPreviews = new Map<string, PreviewItem[]>();
   private readonly remotePreviews = new Map<string, Promise<Preview>>();
   private readonly remoteHistory = new Map<string, Promise<boolean>>();
+  private readonly modelCache = new Map<ProviderId, Array<{ id: string; name?: string; reasoning?: string[] }>>();
   private readonly remoteSeen = new Map<string, string>();
   private readonly epoch = randomUUID();
   private readonly runtimeId = randomUUID();
@@ -244,6 +245,11 @@ export class RuntimeServer {
     const fail = (code: string, message: string, retryable = false): void =>
       this.send(socket, { t: "res", id, ok: false, error: { code, message, retryable } });
     switch (op) {
+      case "client.presence": {
+        this.events.setIntervalMs(request.visible === false ? 250 : 32);
+        reply({ ok: true });
+        return;
+      }
       case "ping":
         reply({ now: Date.now() });
         return;
@@ -475,6 +481,15 @@ export class RuntimeServer {
         reply({ sessions: this.sessions.list() });
         return;
       }
+      case "models.list": {
+        const provider = typeof request.provider === "string" ? (request.provider as ProviderId) : null;
+        if (!provider) {
+          fail("invalid_params", "models.list needs provider");
+          return;
+        }
+        reply({ models: this.modelCache.get(provider) || [] });
+        return;
+      }
       case "state.list": {
         reply({ summaries: this.sessionState.summaries() });
         return;
@@ -611,7 +626,11 @@ export class RuntimeServer {
           fail("invalid_params", "session.control needs provider, sessionId and control op");
           return;
         }
-        reply(await this.sessions.control(machine, provider, sessionId, controlOp, payload));
+        const controlResult: any = await this.sessions.control(machine, provider, sessionId, controlOp, payload);
+        if (controlOp === "models" && controlResult && Array.isArray(controlResult.models)) {
+          this.modelCache.set(provider, controlResult.models);
+        }
+        reply(controlResult);
         return;
       }
       case "draft.get": {

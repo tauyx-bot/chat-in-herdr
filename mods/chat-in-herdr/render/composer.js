@@ -146,7 +146,7 @@ function modelMenu(view) {
           },
         ),
       )
-    : [div().px(8).py(6).text_size(F.cap).text_color(T.caption).child("正在读取模型…")];
+    : [div().px(8).py(6).text_size(F.cap).text_color(T.caption).child("暂无可用模型，连接后可切换")];
   return menuShell(260).max_h(320).overflow_y_scrollbar().children(items);
 }
 
