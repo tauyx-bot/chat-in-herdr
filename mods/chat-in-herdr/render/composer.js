@@ -188,6 +188,7 @@ function permissionMenu(view) {
 function sendButton(view, cx) {
   const key = view.selectedKey;
   const working = view.live[key] === "working";
+  const offline = !view.ws || view.reconnecting;
   const hasText = String(view.composer.value() ?? "").trim().length > 0 || (view.attachments || []).length > 0;
   if (working && !hasText) {
     return h_flex()
@@ -214,7 +215,7 @@ function sendButton(view, cx) {
       .bg(T.blue)
       .child(div().w(12).h(12).text_size(11).text_color(T.white).child("…"));
   }
-  if (!hasText) {
+  if (!hasText || offline) {
     return h_flex()
       .id("cip-send")
       .w(32)
@@ -222,8 +223,10 @@ function sendButton(view, cx) {
       .rounded_full()
       .items_center()
       .justify_center()
+      .when(offline, (el) => el.opacity(0.4))
       .bg(T.control)
-      .child(icon("arrow-up", 16, T.caption));
+      .when(!offline, (el) => el.child(icon("arrow-up", 16, T.caption)))
+      .when(offline, (el) => el.child(icon("arrow-up", 16, T.caption)));
   }
   return h_flex()
     .id("cip-send")

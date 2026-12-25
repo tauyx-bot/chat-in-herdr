@@ -49,6 +49,8 @@ export default class ChatInHerdr extends View {
     this.runtime = null;
     this.ws = null;
     this.pending = new Map();
+    this.pendingSends = {};
+    this.dismissedFailed = new Set();
     this.status = null;
     this.error = null;
     this.projects = [];
@@ -1232,6 +1234,7 @@ export default class ChatInHerdr extends View {
     const key = this.selectedKey;
     const clientId = `c-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
     const keptAttachments = this.attachments || [];
+    this.pendingSends[clientId] = { key, text, attachments: attachments.map((a) => ({ ...a })) };
     // The message leaves this session's composer at once, whatever happens to the request.
     this.drafts[key] = "";
     this.attachmentDrafts[key] = [];
@@ -1262,6 +1265,7 @@ export default class ChatInHerdr extends View {
           attachments,
           clientId,
         });
+        delete this.pendingSends[clientId];
       } catch (error) {
         this.error = messageOf(error);
         // Hand the text back to the session it was typed in; never overwrite what is typed elsewhere.
@@ -1279,6 +1283,54 @@ export default class ChatInHerdr extends View {
       this.sending = false;
       this.changed();
     });
+  }
+
+  retryItem(item, cx) {
+    if (!this.selected || !this.ws || this.sending) return;
+    const payload = this.pendingSends[item.clientId] || { text: String(item.text ?? ""), attachments: [] };
+    const session = this.selected;
+    const key = this.selectedKey;
+    const clientId = `r-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
+    this.pendingSends[clientId] = { key, text: payload.text, attachments: payload.attachments || [] };
+    const dismissed = new Set(this.dismissedFailed || []);
+    dismissed.add(item.id);
+    this.dismissedFailed = dismissed;
+    this.timeline.toBottom();
+    this.sending = true;
+    this.changed();
+    cx.spawn(async (cx) => {
+      try {
+        await this.request("session.send", {
+          machine: session.machine || this.activeMachine,
+          provider: session.provider,
+          sessionId: session.id,
+          text: String(payload.text ?? ""),
+          attachments: Array.isArray(payload.attachments) ? payload.attachments : [],
+          clientId,
+        });
+        delete this.pendingSends[clientId];
+      } catch (error) {
+        this.error = messageOf(error);
+      }
+      this.sending = false;
+      this.changed();
+    });
+  }
+
+  restoreItem(item, cx) {
+    const key = this.selectedKey;
+    if (!key) return;
+    const payload = this.pendingSends[item.clientId] || { text: String(item.text ?? ""), attachments: [] };
+    const text = String(payload.text ?? item.text ?? "");
+    this.draftBook.setText(key, text);
+    this.draftBook.setAttachments(key, payload.attachments || []);
+    if (this.selectedKey === key) {
+      this.settingDraft = true;
+      this.composer.set_value(text);
+      this.attachments = (payload.attachments || []).map((a) => (typeof a === "string" ? a : a.path)).filter(Boolean);
+      this.settingDraft = false;
+    }
+    this.changed();
   }
 
   stopSelected(cx) {

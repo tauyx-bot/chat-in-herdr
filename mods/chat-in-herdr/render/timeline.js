@@ -23,7 +23,8 @@ export function buildRows(view) {
   const hidden = Math.max(0, view.items.length - view.timelineLimit);
   if (hidden > 0) rows.push({ id: "earlier", kind: "earlier", count: hidden });
   else if (view.items.length && view.pageMore !== false && !view.previewLoading) rows.push({ id: "earlier", kind: "earlier", count: 0 });
-  const visible = hidden > 0 ? view.items.slice(-view.timelineLimit) : view.items;
+  const sourceItems = view.dismissedFailed ? view.items.filter((item) => !view.dismissedFailed.has(item.id)) : view.items;
+  const visible = hidden > 0 ? sourceItems.slice(-view.timelineLimit) : sourceItems;
   let i = 0;
   while (i < visible.length) {
     const item = visible[i];
@@ -166,6 +167,17 @@ function codeCard(view, item, idPrefix, block) {
 
 function userRow(view, row) {
   const item = row.item;
+  const meta = item.failed
+    ? h_flex()
+        .gap(4)
+        .items_center()
+        .pt(4)
+        .child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.red).child("未发送"))
+        .child(linkBtn(`uresend-${item.id}`, "重试", (c) => view.retryItem(item, c), T.ink3))
+        .child(linkBtn(`urestore-${item.id}`, "放回输入框", (c) => view.restoreItem(item, c), T.ink3))
+    : item.pending
+      ? h_flex().pt(4).child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.caption).child("发送中…"))
+      : null;
   return h_flex()
     .w_full()
     .justify_center()
@@ -177,14 +189,20 @@ function userRow(view, row) {
         .px(24)
         .justify_end()
         .child(
-          div()
-            .max_w(520)
-            .min_w(0)
-            .rounded(18)
-            .bg(T.bubble)
-            .px(16)
-            .py(10)
-            .children(richBlocks(view, item, `u-${item.id}`)),
+          v_flex()
+            .items_end()
+            .gap(2)
+            .child(
+              div()
+                .max_w(520)
+                .min_w(0)
+                .rounded(18)
+                .bg(T.bubble)
+                .px(16)
+                .py(10)
+                .children(richBlocks(view, item, `u-${item.id}`)),
+            )
+            .when(Boolean(meta), (el) => el.child(meta)),
         ),
     );
 }
