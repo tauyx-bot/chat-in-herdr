@@ -140,6 +140,7 @@ export default class ChatInHerdr extends View {
     this.scrollMemory = {};
     this.fileMenu = null;
     this.commandMenu = null;
+    this.menuIndex = 0;
     this.search.on("change", () => {
       this.query = this.search.value();
       this.resetSidebarScroll();
@@ -162,6 +163,10 @@ export default class ChatInHerdr extends View {
       { keystroke: "alt-enter", action: "cih_queue", context: "cih-empty > Input" },
       { keystroke: "up", action: "cih_recall_prev", context: "cih-empty > Input" },
       { keystroke: "down", action: "cih_recall_next", context: "cih-empty > Input" },
+      { keystroke: "up", action: "cih_recall_prev", context: "cih-composer > Input" },
+      { keystroke: "down", action: "cih_recall_next", context: "cih-composer > Input" },
+      { keystroke: "tab", action: "cih_menu_tab", context: "cih-composer > Input" },
+      { keystroke: "tab", action: "cih_menu_tab", context: "cih-empty > Input" },
       { keystroke: "ctrl-n", action: "cih_new_chat", context: "cih-root" },
       { keystroke: "ctrl-k", action: "cih_focus_search", context: "cih-root" },
       { keystroke: "ctrl-b", action: "cih_toggle_sidebar", context: "cih-root" },
@@ -1044,6 +1049,7 @@ export default class ChatInHerdr extends View {
       if (this.fileMenu) this.fileMenu = null;
       const items = commandsFor(this.activeAgent, slash[1]);
       this.commandMenu = items.length ? { query: slash[1], start: 0, items } : null;
+      this.menuIndex = 0;
       this.changed();
       return;
     }
@@ -1060,6 +1066,7 @@ export default class ChatInHerdr extends View {
     const start = match.index + match[1].length;
     if (this.fileMenu && this.fileMenu.query === query) return;
     this.fileMenu = { query, start, items: [] };
+    this.menuIndex = 0;
     const seq = ++this.fileSeq;
     const session = this.selected;
     if (!session || !this.ws) return;
@@ -1071,7 +1078,9 @@ export default class ChatInHerdr extends View {
     })
       .then((out) => {
         if (seq !== this.fileSeq || !this.fileMenu) return;
-        this.fileMenu = { ...this.fileMenu, items: Array.isArray(out?.files) ? out.files : [] };
+        const items = Array.isArray(out?.files) ? out.files : [];
+        this.fileMenu = { ...this.fileMenu, items };
+        this.menuIndex = Math.min(this.menuIndex || 0, Math.max(0, items.length - 1));
         this.changed();
       })
       .catch(() => {
@@ -1081,8 +1090,31 @@ export default class ChatInHerdr extends View {
       });
   }
 
+  menuItems() {
+    if (this.commandMenu) return this.commandMenu.items || [];
+    if (this.fileMenu) return this.fileMenu.items || [];
+    return [];
+  }
+
+  moveMenu(delta, cx) {
+    const items = this.menuItems();
+    if (!items.length) return;
+    const next = ((this.menuIndex || 0) + delta + items.length) % items.length;
+    this.menuIndex = next;
+    this.changed();
+  }
+
+  pickActiveMenu(cx) {
+    const items = this.menuItems();
+    if (!items.length) return;
+    const index = Math.max(0, Math.min(items.length - 1, this.menuIndex || 0));
+    if (this.commandMenu) this.pickCommandMenuItem(items[index], cx);
+    else if (this.fileMenu) this.pickFileMenuItem(String(items[index]), cx);
+  }
+
   pickCommandMenuItem(item, cx) {
     this.commandMenu = null;
+    this.menuIndex = 0;
     this.setComposer("");
     if (item.action === "plan") this.togglePlan(cx);
     else if (item.action === "goal") this.toggleGoal(cx);
@@ -1117,6 +1149,7 @@ export default class ChatInHerdr extends View {
   pickFileMenuItem(relPath, cx) {
     const menu = this.fileMenu;
     if (!menu) return;
+    this.menuIndex = 0;
     const text = String(this.composer.value() ?? "");
     const insert = "@" + relPath + " ";
     const next = text.slice(0, menu.start) + insert + text.slice(menu.start + 1 + menu.query.length);
@@ -1265,6 +1298,10 @@ export default class ChatInHerdr extends View {
   }
 
   recallHistory(dir, cx) {
+    if (this.fileMenu || this.commandMenu) {
+      this.moveMenu(dir, cx);
+      return;
+    }
     const list = (this.sentHistory && this.sentHistory[this.selectedKey]) || [];
     if (!list.length) return;
     if (dir < 0) {

@@ -527,7 +527,7 @@ export class RuntimeServer {
         const action = typeof request.action === "string" ? request.action : "";
         const queueId = typeof request.id === "string" ? request.id : "";
         const text = typeof request.text === "string" ? request.text : undefined;
-        if (!key || !action || !queueId) {
+        if (!key || !action || (action !== "resume" && !queueId)) {
           fail("invalid_params", "session.queue needs key, action and id");
           return;
         }

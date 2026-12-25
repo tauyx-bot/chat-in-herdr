@@ -353,7 +353,7 @@ function queueRows(view, cx) {
           .child(icon("clock", 12, T.ink3))
           .child(div().flex_1().min_w(0).truncate().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink2).child(String(entry.text || "")))
           .child(linkBtn(`q-edit-${entry.id}`, "编辑", (c) => view.editQueued(entry.id, String(entry.text || ""), c), T.ink3))
-          .child(linkBtn(`q-now-${entry.id}`, "优先", (c) => view.queueAction("promote", entry.id, undefined, c), T.ink3))
+          .child(linkBtn(`q-now-${entry.id}`, "立即发送", (c) => view.queueAction("promote", entry.id, undefined, c), T.ink3))
           .child(linkBtn(`q-del-${entry.id}`, "删除", (c) => view.queueAction("remove", entry.id, undefined, c), T.ink3)),
       ),
     );
@@ -374,13 +374,14 @@ function fileMenu(view, cx) {
     .shadow_md()
     .overflow_y_scrollbar()
     .children(
-      menu.items.slice(0, 12).map((path) =>
+      menu.items.slice(0, 12).map((path, index) =>
         h_flex()
           .h(28)
           .px(8)
           .gap(6)
           .items_center()
           .rounded(R.sm)
+          .when(index === (view.menuIndex || 0), (el) => el.bg(T.hover))
           .cursor_pointer()
           .hover((s) => s.bg(T.hover))
           .on_click((_e, c) => view.pickFileMenuItem(String(path), c))
@@ -403,7 +404,7 @@ function commandMenu(view, cx) {
     .bg(T.menu)
     .shadow_md()
     .children(
-      menu.items.slice(0, 10).map((item) =>
+      menu.items.slice(0, 10).map((item, index) =>
         h_flex()
           .id(`cip-cmd-${item.name}`)
           .h(32)
@@ -411,6 +412,7 @@ function commandMenu(view, cx) {
           .gap(8)
           .items_center()
           .rounded(R.sm)
+          .when(index === (view.menuIndex || 0), (el) => el.bg(T.hover))
           .cursor_pointer()
           .hover((s) => s.bg(T.hover))
           .on_click((_e, c) => view.pickCommandMenuItem(item, c))
@@ -452,9 +454,11 @@ export function renderComposer(view, cx) {
     .pt(6)
     .key_context(view.composerContext())
     .on_action("cih_send", (_e, c) => {
-      if (!String(view.composer.value() ?? "").trim() && view.ask) view.askEnter(c);
+      if (view.fileMenu || view.commandMenu) view.pickActiveMenu(c);
+      else if (!String(view.composer.value() ?? "").trim() && view.ask) view.askEnter(c);
       else view.send(c);
     })
+    .on_action("cih_menu_tab", (_e, c) => view.pickActiveMenu(c))
     .on_action("cih_newline", (_e, c) => view.insertNewline(c))
     .on_action("cih_queue", (_e, c) => view.queueCurrent(c))
     .on_action("cih_recall_prev", (_e, c) => view.recallHistory(-1, c))

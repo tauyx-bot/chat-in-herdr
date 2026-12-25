@@ -667,6 +667,7 @@ export class SessionManager {
     text: string,
     attachments: Array<{ path?: string; data?: string; mimeType?: string; name?: string }> = [],
     clientId?: string,
+    fromQueue = false,
   ): Promise<{ accepted: true }> {
     const key = sessionKey(machine, provider, id);
     if (clientId) {
@@ -680,7 +681,7 @@ export class SessionManager {
     }
     const live = this.sessions.get(key)!;
     if (attachments.length && machine !== "local") throw new Error("Remote attachments are not supported yet");
-    if (live.status === "working") {
+    if (live.status === "working" && !fromQueue) {
       live.queue.push({ id: randomUUID(), text, attachments });
       this.broadcast({
         t: "event",
@@ -723,7 +724,16 @@ export class SessionManager {
   async queueOp(key: string, action: string, id: string, text?: string): Promise<{ ok: true }> {
     const live = this.sessions.get(key);
     if (!live) throw new Error("Session is not connected");
-    if (action === "remove") live.queue = live.queue.filter((q) => q.id !== id);
+    if (action === "resume") {
+      if (live.status !== "working" && live.queue.length) {
+        if (live.status === "error") this.setStatus(live, "connected");
+        const next = live.queue.shift()!;
+        this.broadcast({ t: "event", event: "session.queue", key: live.key, list: live.queue.map((q) => ({ id: q.id, text: q.text })) });
+        void this.send(live.machine, live.provider, live.id, next.text, next.attachments, undefined, true).catch((error) => {
+          this.setStatus(live, "error", error instanceof Error ? error.message : String(error));
+        });
+      }
+    } else if (action === "remove") live.queue = live.queue.filter((q) => q.id !== id);
     else if (action === "update") live.queue = live.queue.map((q) => (q.id === id ? { ...q, text: text ?? q.text } : q));
     else if (action === "promote") {
       const index = live.queue.findIndex((q) => q.id === id);
