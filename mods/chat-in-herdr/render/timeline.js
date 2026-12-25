@@ -441,13 +441,54 @@ function stripAnsi(text) {
   return String(text ?? "").replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, "");
 }
 
+function ansiColor(code) {
+  const n = Number(code);
+  if (n === 31 || n === 91) return T.red;
+  if (n === 32 || n === 92) return T.green;
+  if (n === 33 || n === 93) return T.amber;
+  if (n === 34 || n === 94) return T.blue;
+  if (n === 35 || n === 95) return T.amber;
+  if (n === 36 || n === 96) return T.blue;
+  if (n === 90) return T.ink3;
+  return null;
+}
+
+function ansiSegments(line) {
+  const out = [];
+  let color = null;
+  let last = 0;
+  const re = /\x1b\[([0-9;]*)m/g;
+  let match;
+  while ((match = re.exec(line))) {
+    if (match.index > last) out.push({ text: line.slice(last, match.index), color });
+    const codes = String(match[1] || "0").split(";");
+    for (const code of codes) {
+      if (Number(code) === 0 || code === "") color = null;
+      else color = ansiColor(code) || color;
+    }
+    last = match.index + match[0].length;
+  }
+  if (last < line.length) out.push({ text: line.slice(last), color });
+  return out.length ? out : [{ text: line, color: null }];
+}
+
 function detailBlock(id, label, text) {
   const clean = stripAnsi(text);
   const all = clean.split("\n");
   const lines = all.length > 200 ? all.slice(-200) : all;
   const omitted = all.length > 200 ? `… 前面省略 ${all.length - 200} 行\n` : "";
+  const hasAnsi = /\x1b\[/.test(String(text ?? ""));
   const shown = omitted + lines.join("\n");
   const el = prose(`db-${id}`, "```\n" + shown.slice(0, 16000) + "\n```");
+  const colored = hasAnsi
+    ? v_flex().w_full().min_w(0).px(10).pb(8).children(
+        (omitted ? [omitted.trimEnd()] : []).concat(lines).map((line) =>
+          h_flex().flex_wrap().children(
+            ansiSegments(line).map((seg) => div().font_family(monoFont()).text_size(F.code).line_height(`${F.codeLh}px`).text_color(seg.color || T.ink2).child(seg.text)),
+          ),
+        ),
+      )
+    : div().w_full().min_w(0).px(4).pb(4).text_size(F.code).line_height(`${F.codeLh}px`).child(el);
   return v_flex()
     .w_full()
     .min_w(0)
@@ -458,7 +499,7 @@ function detailBlock(id, label, text) {
     .border_color(T.line1)
     .overflow_hidden()
     .child(div().px(10).pt(6).text_size(11).line_height("18px").text_color(T.ink3).child(label))
-    .child(div().w_full().min_w(0).px(4).pb(4).text_size(F.code).line_height(`${F.codeLh}px`).child(el));
+    .child(colored);
 }
 
 function processRow(view, row) {
@@ -540,5 +581,10 @@ export function timelineView(view) {
       break;
     }
   }
-  return view.timeline.view(rows, (row) => renderRow(view, row, lastAssistantId), { thumb: T.line3 });
+  return view.timeline.view(rows, (row) => renderRow(view, row, lastAssistantId), {
+    thumb: T.line3,
+    onNearTop: () => {
+      if (!view.pageBusy && view.pageMore !== false && !view.previewLoading && view.items.length) view.loadEarlier(view.viewCx);
+    },
+  });
 }

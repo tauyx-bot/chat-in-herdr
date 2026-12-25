@@ -56,7 +56,7 @@ export class Timeline {
     if (this.sticky) return;
     this.top -= dy;
     if (this.top < 0) this.top = 0;
-    if (this.top >= this.total - this.viewH - 2) this.sticky = true;
+    if (this.top >= this.total - this.viewH - 24) this.sticky = true;
   }
 
   // Debug: the rows built, in order, each with its y in the viewport (layout px).

@@ -9,7 +9,7 @@ import { renderSidebar, AGENTS } from "./render/sidebar.js";
 import { timelineView } from "./render/timeline.js";
 import { renderComposer, commandsFor } from "./render/composer.js";
 import { renderCards } from "./render/cards.js";
-import { icon, iconBtn, linkBtn, menuShell, menuItem, popover, dot } from "./render/ui.js";
+import { icon, iconBtn, linkBtn, menuShell, menuItem, popover, dot, primaryBtn } from "./render/ui.js";
 import { renderGallery } from "./render/components.js";
 import { Timeline } from "./render/vlist.js";
 import { DraftBook } from "./drafts.js";
@@ -48,6 +48,7 @@ export default class ChatInHerdr extends View {
     this.detail = "正在连接本地 Runtime…";
     this.runtime = null;
     this.ws = null;
+    this.windowWasVisible = true;
     this.pending = new Map();
     this.pendingSends = {};
     this.dismissedFailed = new Set();
@@ -214,8 +215,18 @@ export default class ChatInHerdr extends View {
   /** Every 30 s (and when the window comes back) look for sessions created in a terminal. */
   scheduleHistorySync() {
     const presenceTick = () => {
+      const visible = !herdrWindow || herdrWindow()?.visible !== false;
+      if (visible && !this.windowWasVisible && this.ws && this.state === "ready") {
+        this.viewCx.spawn(async (tx) => {
+          try {
+            await this.request("history.refresh", { machine: this.activeMachine });
+            await this.loadHistory(tx, { cached: true });
+            this.changed();
+          } catch {}
+        });
+      }
+      this.windowWasVisible = visible;
       if (this.ws && this.state === "ready") {
-        const visible = !herdrWindow || herdrWindow()?.visible !== false;
         this.request("client.presence", { visible }).catch(() => {});
       }
       this.viewCx.timer.after(2000, presenceTick);
@@ -223,8 +234,8 @@ export default class ChatInHerdr extends View {
     this.viewCx.timer.after(2000, presenceTick);
     const tick = () => {
       const visible = !herdrWindow || herdrWindow()?.visible !== false;
-      if (visible && this.ws && this.state === "ready" && this.activeMachine === "local") {
-        this.request("history.refresh")
+      if (visible && this.ws && this.state === "ready") {
+        this.request("history.refresh", { machine: this.activeMachine })
           .then(() => this.loadHistory(this.viewCx, { cached: true }))
           .then(() => this.changed())
           .catch(() => {});
@@ -1975,19 +1986,42 @@ export default class ChatInHerdr extends View {
   rightPanel(cx) {
     if (this.gallery) return renderGallery(this, cx);
     if (!this.selected) {
+      const machine = this.machines.find((m) => m.name === this.activeMachine);
+      const machineLabel = String((machine && (machine.label || machine.name)) || this.activeMachine || "本机");
+      const recent = (this.projects || []).filter((p) => p.provider === this.activeAgent).slice(0, 3);
       return h_flex()
         .flex_1()
         .min_w(0)
         .min_h(0)
         .h_full()
-        .items_center()
         .justify_center()
+        .bg(T.bg)
         .child(
           v_flex()
-            .gap(6)
+            .w_full()
+            .max_w(420)
+            .px(24)
+            .gap(12)
             .items_center()
-            .child(icon("message", 24, T.caption))
-            .child(div().text_size(F.sm).text_color(T.ink3).child("从左侧选择一个对话")),
+            .child(icon("message", 28, T.caption))
+            .child(div().text_size(F.body).line_height("22px").font_semibold().text_color(T.ink).child("开始新对话"))
+            .child(div().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink3).child(`当前机器：${machineLabel}`))
+            .child(primaryBtn("cip-empty-new", "选择目录开始", (c) => this.newSession(null, c)))
+            .when(recent.length > 0, (el) =>
+              el.child(
+                v_flex().w_full().gap(4).pt(8).children(
+                  [div().px(4).text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.caption).child("最近项目")].concat(
+                    recent.map((project) =>
+                      h_flex().id(`cip-empty-project-${project.key}`).h(32).px(8).gap(6).items_center().rounded(R.sm).cursor_pointer()
+                        .hover((s) => s.bg(T.hover))
+                        .on_click((_e, c) => this.newSession(project.key, c))
+                        .child(icon("folder", 14, T.ink3))
+                        .child(div().flex_1().min_w(0).truncate().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink2).child(String(project.name || "未命名项目"))),
+                    ),
+                  ),
+                ),
+              ),
+            ),
         );
     }
     const cards = renderCards(this, cx);
