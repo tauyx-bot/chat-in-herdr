@@ -5,6 +5,8 @@ import { WebSocket } from "websocket";
 import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, TextView } from "gpui-base";
 import { appHome, hc, pickFiles, pickFolder, readTextFile, terminals, theme } from "herdr";
+import { fileName, isLight, normalizeInk, statusLabel } from "./render/theme.js";
+import { createMarkdown, hasMath, mathParts } from "./render/markdown.js";
 
 const MOD = "chat-in-herdr";
 const PROTOCOL = 1;
@@ -13,9 +15,6 @@ const AGENTS = [
   ["pi", "Pi"],
   ["cursor", "Cursor"],
 ];
-
-const MATH_TOKEN =
-  /(`+)([^`]*?)\1|\\\[([\s\S]*?)\\\]|\\\((.+?)\\\)|\$\$([\s\S]*?)\$\$|(?<![\\$])\$(?![\s$])([^\n$]+?)(?<!\s)\$(?!\d)/g;
 
 function stateDirFromHome() {
   return appHome().replace(/([\\/])herdr-app[\\/]?$/, "$1chat-in-herdr");
@@ -39,53 +38,6 @@ function wait(cx, ms) {
 
 function sessionLiveKey(provider, id, machine) {
   return `${machine || "local"}:${provider}:${id}`;
-}
-
-function statusLabel(status) {
-  if (status === "connected") return "已连接";
-  if (status === "working") return "生成中";
-  if (status === "connecting") return "连接中";
-  if (status === "error") return "错误";
-  return "未连接 · 预览";
-}
-
-function isLight(hex) {
-  const match = /^#([0-9a-f]{6})/i.exec(String(hex || ""));
-  if (!match) return true;
-  const value = parseInt(match[1], 16);
-  const r = (value >> 16) & 255;
-  const g = (value >> 8) & 255;
-  const b = value & 255;
-  return 0.2126 * r + 0.7152 * g + 0.0722 * b > 140;
-}
-
-function normalizeInk(color) {
-  const value = String(color || "");
-  return /^#[0-9a-f]{6}$/i.test(value) ? value.toLowerCase() : "#222222";
-}
-
-function fileName(path) {
-  return String(path || "").split(/[\\/]/).pop() || "文件";
-}
-
-function mathParts(text) {
-  const parts = [];
-  let start = 0;
-  for (const match of text.matchAll(MATH_TOKEN)) {
-    if (match[1]) continue;
-    const display = Boolean(match[3] || match[5]);
-    const source = String(match[3] || match[4] || match[5] || match[6] || "").trim();
-    if (!source) continue;
-    if (match.index > start) parts.push({ kind: "text", text: text.slice(start, match.index) });
-    parts.push({ kind: "math", source, display, token: match[0] });
-    start = match.index + match[0].length;
-  }
-  if (start < text.length) parts.push({ kind: "text", text: text.slice(start) });
-  return parts;
-}
-
-function hasMath(text) {
-  return /\\\[|\\\(|\$\$/.test(text) || /(^|[^\\$])\$(?![\s$])[^\n$]+?(?<!\s)\$(?!\d)/.test(text);
 }
 
 export default class ChatInHerdr extends View {
@@ -1221,7 +1173,7 @@ export default class ChatInHerdr extends View {
       .child(div().flex_1().min_h(0).overflow_y_scrollbar().px(6).pb(8).children(rows.length ? rows : [div().p(12).text_size(12).text_color(t.dim).child(this.state === "loading" ? "正在读取历史…" : "没有匹配的对话")]));
   }
 
-  renderItem(item, t) {
+  renderItem(item, t, cx) {
     if (item.kind === "user") {
       const light = isLight(t.background);
       return h_flex()
@@ -1257,20 +1209,38 @@ export default class ChatInHerdr extends View {
         .child(div().text_size(12).text_color(t.dim).child(`▸ ${item.name || "tool"}`))
         .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.dim).child(String(item.text ?? "").slice(0, 240)));
     }
-    return div()
+    return v_flex()
       .w_full()
       .min_w(0)
+      .gap(4)
       .text_size(14)
       .text_color(t.foreground)
-      .child(this.richText(item, t));
+      .child(this.richText(item, t))
+      .child(
+        h_flex()
+          .gap(10)
+          .opacity(0.55)
+          .child(
+            div()
+              .text_size(10.5)
+              .cursor_pointer()
+              .hover((style) => style.opacity(0.8))
+              .on_click((_event, cx) => cx.write_to_clipboard(String(item.text ?? "")))
+              .child("复制"),
+          )
+          .child(
+            div()
+              .text_size(10.5)
+              .cursor_pointer()
+              .hover((style) => style.opacity(0.8))
+              .on_click((_event, cx) => cx.write_to_clipboard(String(item.text ?? "")))
+              .child("复制 Markdown"),
+          ),
+      );
   }
 
   markdown(id, text) {
-    try {
-      return TextView.markdown(id, text || " ").selectable(true).w_full();
-    } catch {
-      return div().text_size(14).line_height("23px").child(text);
-    }
+    return createMarkdown(id, text) || div().text_size(14).line_height("23px").child(text);
   }
 
   toggleProcess(key, cx) {
@@ -1343,12 +1313,12 @@ export default class ChatInHerdr extends View {
             v_flex()
               .pl(22)
               .gap(6)
-              .children(group.map((child) => this.renderItem(child, t))),
+              .children(group.map((child) => this.renderItem(child, t, cx))),
           );
         }
         continue;
       }
-      nodes.push(this.renderItem(item, t));
+      nodes.push(this.renderItem(item, t, cx));
       i++;
     }
     return nodes;
