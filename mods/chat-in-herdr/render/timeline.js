@@ -422,7 +422,7 @@ function toolRow(view, item) {
     if (Array.isArray(item.changes) && item.changes.length) {
       for (const [i, change] of item.changes.entries()) {
         nodes.push(
-          h_flex().gap(6).items_center().px(2).pt(4).rounded(R.sm).cursor_pointer()
+          h_flex().gap(6).items_center().px(2).pt(4).rounded(R.sm).cursor_pointer().tooltip("点击复制完整路径")
             .hover((s) => s.bg(T.hover))
             .on_click((_e, c) => view.copyText(`path-${item.id}-${i}`, String(change.path || ""), c))
             .child(icon("file-text", 12, T.ink3))

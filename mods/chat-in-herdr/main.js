@@ -2122,7 +2122,9 @@ export default class ChatInHerdr extends View {
                   ),
               )
               .when(Boolean(this.errorDetail), (child) =>
-                child.child(div().pl(19).text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink3).child(prose("cip-error-raw", String(this.error), T.ink3))),
+                child
+                  .child(div().pl(19).text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink3).child(prose("cip-error-raw", String(this.error), T.ink3)))
+                  .child(h_flex().pl(19).child(linkBtn("cip-error-copy", this.copied === "err-raw" ? "已复制" : "复制详情", (c) => this.copyText("err-raw", String(this.error ?? ""), c), T.ink3))),
               ),
           ),
         ),
