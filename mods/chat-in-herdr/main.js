@@ -12,6 +12,8 @@ import { renderCards } from "./render/cards.js";
 import { icon, iconBtn, linkBtn, menuShell, menuItem, popover, dot } from "./render/ui.js";
 import { renderGallery } from "./render/components.js";
 import { Timeline } from "./render/vlist.js";
+import { DraftBook } from "./drafts.js";
+import { copyToClipboard } from "./actions.js";
 import { openLink } from "./transport.js";
 import { applyOps, phaseStatus, sessionLiveKey, friendlyError, messageOf, parseJson, wait, stateDirFromHome } from "./store.js";
 import { readConfig, readRecord as readRecordFile, connectRuntime, stopOwnRuntime as stopRuntimeProcess } from "./connection.js";
@@ -60,8 +62,9 @@ export default class ChatInHerdr extends View {
     this.items = [];
     this.previewSeq = 0;
     this.previewLoading = false;
-    this.drafts = {};
-    this.draftSeq = {};
+    this.draftBook = new DraftBook();
+    this.drafts = this.draftBook.texts;
+    this.draftSeq = this.draftBook.seq;
     this.live = {};
     this.liveErrors = {};
     this.sending = false;
@@ -83,7 +86,7 @@ export default class ChatInHerdr extends View {
     this.askAnswers = {};
     this.askCustom = {};
     this.attachments = [];
-    this.attachmentDrafts = {};
+    this.attachmentDrafts = this.draftBook.attachments;
     this.timelineLimit = 30;
     this.previewCache = new Map(); // key → {items, rev}
     this.prefetching = new Set();
@@ -1048,7 +1051,7 @@ export default class ChatInHerdr extends View {
         const path = out && out.path ? String(out.path) : "";
         if (!path) throw new Error("剪贴板中没有图片");
         const next = [...(this.attachmentDrafts[key] || []), path];
-        this.attachmentDrafts = { ...this.attachmentDrafts, [key]: next };
+        this.draftBook.setAttachments(key, next);
         if (this.selectedKey === key) this.attachments = next;
         this.error = null;
         this.changed();
@@ -1097,7 +1100,7 @@ export default class ChatInHerdr extends View {
     if (!key || !Array.isArray(paths) || !paths.length) return;
     const next = [...(this.attachments || []), ...paths];
     this.attachments = next;
-    this.attachmentDrafts = { ...this.attachmentDrafts, [key]: next };
+    this.draftBook.setAttachments(key, next);
     this.changed();
   }
 
@@ -1563,9 +1566,7 @@ export default class ChatInHerdr extends View {
   // ---- UI actions used by render/*.js --------------------------------
 
   copyText(key, text, cx) {
-    try {
-      cx.write_to_clipboard(String(text ?? ""));
-    } catch {}
+    copyToClipboard(cx, text);
     this.copied = key;
     this.changed();
     this.viewCx.timer.after(1400, () => {
