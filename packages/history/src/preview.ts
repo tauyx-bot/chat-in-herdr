@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -15,7 +15,34 @@ export interface PreviewItem {
 }
 
 const MAX_TEXT = 16_000;
+const MAX_PREVIEW_BYTES = 4 * 1024 * 1024;
 const clip = (value: string): string => (value.length > MAX_TEXT ? value.slice(0, MAX_TEXT) + "…" : value);
+
+/** Read only the tail of a large session file so preview never blocks on a 36 MB rollout. */
+function readTail(path: string, maxBytes = MAX_PREVIEW_BYTES): string {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, "r");
+    const size = fstatSync(fd).size;
+    const start = Math.max(0, size - maxBytes);
+    const buffer = Buffer.alloc(size - start);
+    const read = readSync(fd, buffer, 0, buffer.length, start);
+    let text = buffer.subarray(0, read).toString("utf8");
+    if (start > 0) {
+      const nl = text.indexOf("\n");
+      if (nl >= 0) text = text.slice(nl + 1);
+    }
+    return text;
+  } catch {
+    return "";
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
+  }
+}
 
 function blocksText(content: unknown): string {
   if (typeof content === "string") return content;
@@ -33,12 +60,7 @@ function blocksText(content: unknown): string {
 /** Read one Codex rollout read-only. Returns at most `limit` recent timeline items. */
 export function previewCodex(session: HistorySession, limit = 120): PreviewItem[] {
   if (!session.path || !existsSync(session.path)) return [];
-  let text: string;
-  try {
-    text = readFileSync(session.path, "utf8");
-  } catch {
-    return [];
-  }
+  const text = readTail(session.path);
   const items: PreviewItem[] = [];
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
@@ -72,12 +94,7 @@ export function previewCodex(session: HistorySession, limit = 120): PreviewItem[
 /** Read one Pi session JSONL read-only. */
 export function previewPi(session: HistorySession, limit = 120): PreviewItem[] {
   if (!session.path || !existsSync(session.path)) return [];
-  let text: string;
-  try {
-    text = readFileSync(session.path, "utf8");
-  } catch {
-    return [];
-  }
+  const text = readTail(session.path, 2 * 1024 * 1024);
   const items: PreviewItem[] = [];
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
@@ -140,7 +157,9 @@ export function previewCursor(session: HistorySession, limit = 120, home = homed
   }
   const items: PreviewItem[] = [];
   try {
-    const rows = db.prepare("SELECT rowid, data FROM blobs ORDER BY rowid").all() as any[];
+    const rows = db
+      .prepare("SELECT rowid, data FROM (SELECT rowid, data FROM blobs ORDER BY rowid DESC LIMIT 400) ORDER BY rowid")
+      .all() as any[];
     for (const row of rows) {
       const raw = Buffer.from(row.data);
       if (raw.length === 0 || raw[0] !== 0x7b) continue;

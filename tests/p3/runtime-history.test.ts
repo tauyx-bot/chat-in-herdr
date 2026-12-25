@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -57,6 +57,15 @@ test("runtime history API returns project metadata without paths and persists dr
   let connection: Awaited<ReturnType<typeof client>> | null = null;
   try {
     await mkdir(join(home, ".codex"), { recursive: true });
+    const rollout = join(home, "rollout.jsonl");
+    await writeFile(
+      rollout,
+      [
+        JSON.stringify({ type: "response_item", payload: { type: "message", id: "u1", role: "user", content: [{ type: "input_text", text: "预览问题" }] } }),
+        JSON.stringify({ type: "response_item", payload: { type: "message", id: "a1", role: "assistant", content: [{ type: "output_text", text: "预览回答" }] } }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
     const db = new DatabaseSync(join(home, ".codex", "state_5.sqlite"));
     db.exec(`
       CREATE TABLE threads (
@@ -66,7 +75,7 @@ test("runtime history API returns project metadata without paths and persists dr
       );
     `);
     const insert = db.prepare("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
-    insert.run("t1", "One", null, "C:\\secret\\alpha", 1000, 1000_000, "C:\\secret\\roll.jsonl", 0, 0, null, null);
+    insert.run("t1", "One", null, "C:\\secret\\alpha", 1000, 1000_000, rollout, 0, 0, null, null);
     insert.run("t2", "Two", null, "C:\\secret\\beta", 2000, 2000_000, "C:\\secret\\roll2.jsonl", 0, 0, null, null);
     db.close();
 
@@ -81,6 +90,10 @@ test("runtime history API returns project metadata without paths and persists dr
       assert.equal("path" in session, false);
       assert.equal(JSON.stringify(session).includes("C:\\\\secret"), false);
     }
+    const preview = await connection.request("preview.get", { machine: "local", provider: "codex", sessionId: "t1" });
+    assert.equal(preview.items.length, 2);
+    assert.equal(preview.items[0].text, "预览问题");
+    assert.equal("cwd" in preview.session, false);
     await connection.request("draft.set", { key: "local:codex:t1", text: "draft" });
     assert.equal((await connection.request("draft.get", { key: "local:codex:t1" })).text, "draft");
     await connection.request("pref.set", { key: "pins", value: { t1: true } });

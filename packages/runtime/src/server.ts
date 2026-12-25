@@ -22,6 +22,7 @@ import { syncLocalHistory } from "../../storage/src/sync.js";
 import { HistoryStore } from "../../storage/src/history-store.js";
 import type { ProviderId } from "../../providers/src/types.js";
 import { readSessionPreview } from "../../history/src/preview.js";
+import { SessionManager } from "./sessions.js";
 
 export interface RuntimeOptions {
   stateDir?: string;
@@ -52,6 +53,7 @@ export class RuntimeServer {
   private readonly epoch = randomUUID();
   private readonly runtimeId = randomUUID();
   private readonly history: HistoryStore;
+  private readonly sessions: SessionManager;
   private historySynced = false;
   private idleTimer: NodeJS.Timeout | null = null;
   private closed = false;
@@ -75,6 +77,7 @@ export class RuntimeServer {
     this.log = log;
     this.home = home;
     this.history = new HistoryStore(stateDir);
+    this.sessions = new SessionManager(this.history, home, (message) => this.broadcast(message));
     this.record = newInstanceRecord(port, randomBytes(32).toString("hex"), this.runtimeId, this.epoch, stateDir);
     this.closedPromise = new Promise((resolve) => {
       this.closeResolve = resolve;
@@ -241,13 +244,13 @@ export class RuntimeServer {
       case "preview.get": {
         const machine = typeof request.machine === "string" && request.machine ? request.machine : "local";
         const provider = typeof request.provider === "string" ? (request.provider as ProviderId) : null;
-        const id = typeof request.id === "string" ? request.id : "";
+        const sessionId = typeof request.sessionId === "string" ? request.sessionId : "";
         if (machine !== "local") {
           fail("unsupported", "This machine's history preview is not available yet");
           return;
         }
         this.ensureLocalHistory();
-        const session = (provider ? this.history.listSessions(machine, provider) : this.history.listSessions(machine)).find((row) => row.id === id);
+        const session = (provider ? this.history.listSessions(machine, provider) : this.history.listSessions(machine)).find((row) => row.id === sessionId);
         if (!session) {
           fail("not_found", "Session not found in the history index");
           return;
@@ -263,6 +266,33 @@ export class RuntimeServer {
           },
           items: readSessionPreview(session, 120, this.home),
         });
+        return;
+      }
+      case "session.list": {
+        reply({ sessions: this.sessions.list() });
+        return;
+      }
+      case "session.connect": {
+        const machine = typeof request.machine === "string" && request.machine ? request.machine : "local";
+        const provider = typeof request.provider === "string" ? (request.provider as ProviderId) : null;
+        const sessionId = typeof request.sessionId === "string" ? request.sessionId : "";
+        if (!provider || !sessionId) {
+          fail("invalid_params", "session.connect needs provider and id");
+          return;
+        }
+        reply(await this.sessions.connect(machine, provider, sessionId));
+        return;
+      }
+      case "session.send": {
+        const machine = typeof request.machine === "string" && request.machine ? request.machine : "local";
+        const provider = typeof request.provider === "string" ? (request.provider as ProviderId) : null;
+        const sessionId = typeof request.sessionId === "string" ? request.sessionId : "";
+        const text = typeof request.text === "string" ? request.text : "";
+        if (!provider || !sessionId || !text.trim()) {
+          fail("invalid_params", "session.send needs provider, id and text");
+          return;
+        }
+        reply(await this.sessions.send(machine, provider, sessionId, text));
         return;
       }
       case "draft.get": {
@@ -305,6 +335,12 @@ export class RuntimeServer {
     if (this.historySynced) return;
     syncLocalHistory(this.history, this.home);
     this.historySynced = true;
+  }
+
+  private broadcast(message: unknown): void {
+    for (const socket of this.clients) {
+      this.send(socket, message as Record<string, unknown>);
+    }
   }
 
   private status(): Record<string, unknown> {
@@ -355,6 +391,7 @@ export class RuntimeServer {
     this.allSockets.clear();
     this.clients.clear();
     await new Promise<void>((resolve) => this.wss.close(() => resolve()));
+    await this.sessions.close();
     await removeInstanceRecordIfOwned(this.stateDir, process.pid);
     await this.lock.release();
     this.history.close();

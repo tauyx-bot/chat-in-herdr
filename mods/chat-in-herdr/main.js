@@ -1,13 +1,18 @@
-// P1 minimal native page: connects to the single chat-in-herdr Runtime and
-// starts it through Herdr Core when no valid instance exists yet.
+// Chat in Herdr native page (P4): sidebar project tree + read-only preview +
+// on-demand connection + drafts + live session events from the single Runtime.
 import { Buffer } from "buffer";
 import { WebSocket } from "websocket";
 import { View, div } from "gpui-kit";
-import { h_flex, v_flex } from "gpui-base";
+import { h_flex, v_flex, InputState, Input } from "gpui-base";
 import { appHome, hc, readTextFile, theme } from "herdr";
 
 const MOD = "chat-in-herdr";
 const PROTOCOL = 1;
+const AGENTS = [
+  ["codex", "Codex"],
+  ["pi", "Pi"],
+  ["cursor", "Cursor"],
+];
 
 function stateDirFromHome() {
   return appHome().replace(/([\\/])herdr-app[\\/]?$/, "$1chat-in-herdr");
@@ -29,16 +34,56 @@ function wait(cx, ms) {
   return new Promise((resolve) => cx.timer.after(ms, () => resolve()));
 }
 
+function sessionLiveKey(provider, id) {
+  return `local:${provider}:${id}`;
+}
+
+function statusLabel(status) {
+  if (status === "connected") return "已连接";
+  if (status === "working") return "生成中";
+  if (status === "connecting") return "连接中";
+  if (status === "error") return "错误";
+  return "未连接 · 预览";
+}
+
 export default class ChatInHerdr extends View {
   init(_props, cx) {
+    this.viewCx = cx;
     this.state = "starting";
     this.detail = "正在连接本地 Runtime…";
     this.runtime = null;
     this.ws = null;
+    this.pending = new Map();
     this.status = null;
     this.error = null;
-    this.pinging = false;
-    this.cx = cx;
+    this.projects = [];
+    this.sessions = [];
+    this.activeAgent = "codex";
+    this.collapsed = new Set();
+    this.selected = null;
+    this.selectedKey = null;
+    this.items = [];
+    this.previewSeq = 0;
+    this.previewLoading = false;
+    this.drafts = {};
+    this.draftSeq = {};
+    this.live = {};
+    this.liveErrors = {};
+    this.sending = false;
+    this.query = "";
+    this.settingDraft = false;
+    this.search = InputState.new({ placeholder: "搜索标题或项目…" });
+    this.composer = InputState.new({ placeholder: "询问 Agent，输入消息开始实时对话…" });
+    this.search.on("change", () => {
+      this.query = this.search.value();
+      cx.notify();
+    });
+    this.composer.on("submit", (_event, cx) => {
+      this.send(cx);
+    });
+    this.composer.on("change", () => {
+      this.onComposerChange();
+    });
     cx.spawn(async (cx) => {
       await this.boot(cx);
     });
@@ -58,6 +103,11 @@ export default class ChatInHerdr extends View {
     return parseJson(await readTextFile(`${stateDir}/runtime.json`));
   }
 
+  async readMessage(ws) {
+    const raw = await ws.read();
+    return typeof raw === "string" ? raw : Buffer.from(raw).toString("utf8");
+  }
+
   async connect(record) {
     const ws = await WebSocket.connect(`ws://127.0.0.1:${record.port}/`);
     await ws.write(JSON.stringify({ t: "hello", v: PROTOCOL, token: record.token, client: "mod" }));
@@ -69,20 +119,80 @@ export default class ChatInHerdr extends View {
     return { ws, welcome };
   }
 
-  async readMessage(ws) {
-    const raw = await ws.read();
-    return typeof raw === "string" ? raw : Buffer.from(raw).toString("utf8");
+  closeLink() {
+    const old = this.ws;
+    this.ws = null;
+    this.pending = new Map();
+    if (old) old.close().catch(() => {});
   }
 
   async request(op, extra = {}) {
-    if (!this.ws) throw new Error("Runtime 未连接");
+    const ws = this.ws;
+    if (!ws) throw new Error("Runtime 未连接");
     const id = `m${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
-    await this.ws.write(JSON.stringify({ t: "req", id, op, ...extra }));
-    for (;;) {
-      const msg = parseJson(await this.readMessage(this.ws));
-      if (!msg || msg.t !== "res" || msg.id !== id) continue;
-      if (!msg.ok) throw new Error(msg.error?.message ?? `${op} 失败`);
-      return msg.data;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      ws.write(JSON.stringify({ t: "req", id, op, ...extra })).catch((error) => {
+        this.pending.delete(id);
+        reject(error);
+      });
+    });
+  }
+
+  startReadLoop(ws, cx) {
+    cx.spawn(async (cx) => {
+      try {
+        for (;;) {
+          const raw = await this.readMessage(ws);
+          if (this.ws !== ws) break;
+          const msg = parseJson(raw);
+          if (!msg) continue;
+          if (msg.t === "res") {
+            const pending = this.pending.get(msg.id);
+            if (!pending) continue;
+            this.pending.delete(msg.id);
+            if (msg.ok) pending.resolve(msg.data);
+            else pending.reject(new Error(msg.error?.message ?? `${msg.id} 失败`));
+          } else if (msg.t === "event") {
+            this.onRuntimeEvent(msg, cx);
+          }
+        }
+      } catch (error) {
+        if (this.ws === ws) {
+          this.ws = null;
+          this.state = "error";
+          this.detail = "连接断开";
+          this.error = messageOf(error);
+          cx.notify();
+        }
+      }
+    });
+  }
+
+  onRuntimeEvent(msg, cx) {
+    if (msg.event === "session.status") {
+      this.live = { ...this.live, [msg.key]: msg.status };
+      if (msg.status === "error") this.liveErrors = { ...this.liveErrors, [msg.key]: msg.error || "Agent 错误" };
+      cx.notify();
+      return;
+    }
+    if (msg.event === "session.item" && msg.key === this.selectedKey) {
+      if (!this.items.some((item) => item.id === msg.item.id)) {
+        this.items = [...this.items, msg.item];
+      }
+      cx.notify();
+      return;
+    }
+    if (msg.event === "session.delta" && msg.key === this.selectedKey) {
+      const index = this.items.findIndex((item) => item.id === msg.itemId);
+      if (index >= 0) {
+        const next = [...this.items];
+        next[index] = { ...next[index], text: String(next[index].text ?? "") + String(msg.delta ?? "") };
+        this.items = next;
+      } else {
+        this.items = [...this.items, { id: msg.itemId, kind: msg.kind || "assistant", text: String(msg.delta ?? "") }];
+      }
+      cx.notify();
     }
   }
 
@@ -91,6 +201,7 @@ export default class ChatInHerdr extends View {
     this.error = null;
     this.detail = "正在连接本地 Runtime…";
     cx.notify();
+    this.closeLink();
     const cfg = await this.config();
     try {
       let record = await this.readRecord(cfg.stateDir);
@@ -131,8 +242,10 @@ export default class ChatInHerdr extends View {
       }
       this.runtime = record;
       this.ws = connected.ws;
-      this.welcome = connected.welcome;
+      this.startReadLoop(connected.ws, cx);
       this.status = await this.request("status");
+      await this.loadHistory(cx);
+      if (this.error) throw new Error(this.error);
       this.state = "ready";
       this.detail = "已连接";
     } catch (error) {
@@ -143,85 +256,427 @@ export default class ChatInHerdr extends View {
     cx.notify();
   }
 
-  refresh(cx) {
-    cx.spawn(async (cx) => {
-      await this.boot(cx);
-    });
+  async loadHistory(cx) {
+    this.state = "loading";
+    cx.notify();
+    try {
+      const out = await this.request("history.list", { machine: "local" });
+      this.projects = out?.projects ?? [];
+      this.sessions = out?.sessions ?? [];
+      const live = await this.request("session.list");
+      this.live = {};
+      for (const row of live?.sessions ?? []) this.live[row.key] = row.status;
+      if (!this.sessions.some((session) => session.provider === this.activeAgent)) {
+        const first = AGENTS.find(([id]) => this.sessions.some((session) => session.provider === id));
+        if (first) this.activeAgent = first[0];
+      }
+      this.error = null;
+    } catch (error) {
+      this.error = messageOf(error);
+    }
   }
 
-  ping(cx) {
-    if (this.pinging || !this.ws) return;
-    this.pinging = true;
-    cx.notify();
+  refresh(cx) {
     cx.spawn(async (cx) => {
+      if (!this.ws) {
+        await this.boot(cx);
+        return;
+      }
       try {
-        const out = await this.request("ping");
-        this.status = { ...(this.status ?? {}), lastPing: out?.now ?? null };
-        this.error = null;
+        await this.request("history.refresh");
+        await this.loadHistory(cx);
       } catch (error) {
         this.error = messageOf(error);
       }
-      this.pinging = false;
       cx.notify();
     });
   }
 
+  selectAgent(id, cx) {
+    this.activeAgent = id;
+    cx.notify();
+  }
+
+  selectSession(session, cx) {
+    const key = sessionLiveKey(session.provider, session.id);
+    if (this.selectedKey === key) return;
+    const seq = ++this.previewSeq;
+    this.selected = session;
+    this.selectedKey = key;
+    this.items = [];
+    this.previewLoading = true;
+    this.error = null;
+    this.settingDraft = true;
+    this.composer.set_value(this.drafts[key] ?? "");
+    this.settingDraft = false;
+    cx.notify();
+
+    this.request("draft.get", { key })
+      .then((out) => {
+        if (seq !== this.previewSeq) return;
+        const text = typeof out?.text === "string" ? out.text : "";
+        this.drafts[key] = text;
+        this.settingDraft = true;
+        this.composer.set_value(text);
+        this.settingDraft = false;
+        cx.notify();
+      })
+      .catch(() => {});
+    this.request("preview.get", { machine: "local", provider: session.provider, sessionId: session.id })
+      .then((out) => {
+        if (seq !== this.previewSeq) return;
+        this.items = Array.isArray(out?.items) ? out.items : [];
+        this.previewLoading = false;
+        cx.notify();
+      })
+      .catch((error) => {
+        if (seq !== this.previewSeq) return;
+        this.items = [];
+        this.previewLoading = false;
+        this.error = messageOf(error);
+        cx.notify();
+      });
+  }
+
+  onComposerChange() {
+    if (this.settingDraft || !this.selectedKey) return;
+    const key = this.selectedKey;
+    const text = this.composer.value();
+    this.drafts[key] = text;
+    const seq = (this.draftSeq[key] ?? 0) + 1;
+    this.draftSeq[key] = seq;
+    const cx = this.viewCx;
+    cx.timer.after(350, () => {
+      if (this.draftSeq[key] !== seq) return;
+      this.request("draft.set", { key, text }).catch(() => {});
+    });
+  }
+
+  connectSelected(cx) {
+    if (!this.selected || !this.ws) return;
+    const session = this.selected;
+    cx.spawn(async (cx) => {
+      try {
+        await this.request("session.connect", { machine: "local", provider: session.provider, sessionId: session.id });
+        this.error = null;
+      } catch (error) {
+        this.error = messageOf(error);
+      }
+      cx.notify();
+    });
+  }
+
+  send(cx) {
+    if (!this.selected || !this.ws || this.sending) return;
+    const text = this.composer.value().trim();
+    if (!text) return;
+    const session = this.selected;
+    const key = this.selectedKey;
+    this.sending = true;
+    this.error = null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await this.request("session.send", { machine: "local", provider: session.provider, sessionId: session.id, text });
+        this.settingDraft = true;
+        this.composer.set_value("");
+        this.settingDraft = false;
+        this.drafts[key] = "";
+        await this.request("draft.set", { key, text: "" }).catch(() => {});
+      } catch (error) {
+        this.error = messageOf(error);
+      }
+      this.sending = false;
+      cx.notify();
+    });
+  }
+
+  filteredSessions() {
+    const q = this.query.trim().toLowerCase();
+    return this.sessions.filter((session) => {
+      if (session.provider !== this.activeAgent) return false;
+      if (!q) return true;
+      return String(session.title || "").toLowerCase().includes(q) || String(session.projectName || "").toLowerCase().includes(q);
+    });
+  }
+
+  groups() {
+    const sessions = this.filteredSessions();
+    const order = [];
+    const map = new Map();
+    for (const project of this.projects) {
+      if (project.provider !== this.activeAgent) continue;
+      const group = { key: project.key, name: project.name, pinnedCount: project.pinnedCount, sessions: [] };
+      map.set(project.key, group);
+      order.push(group);
+    }
+    for (const session of sessions) {
+      let group = map.get(session.projectKey);
+      if (!group) {
+        group = { key: session.projectKey, name: session.projectName, pinnedCount: 0, sessions: [] };
+        map.set(session.projectKey, group);
+        order.push(group);
+      }
+      group.sessions.push(session);
+    }
+    return order.filter((group) => group.sessions.length > 0);
+  }
+
+  toggleGroup(key, cx) {
+    const next = new Set(this.collapsed);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    this.collapsed = next;
+    cx.notify();
+  }
+
+  button(id, label, onClick, active = false, t) {
+    return h_flex()
+      .id(id)
+      .h(28)
+      .px(10)
+      .items_center()
+      .rounded(7)
+      .border_1()
+      .border_color(active ? t.accent : t.border)
+      .bg(active ? t.accent : t.raised)
+      .text_color(active ? t.accent_foreground : t.foreground)
+      .text_size(12)
+      .cursor_pointer()
+      .hover((style) => style.opacity(0.86))
+      .on_click(onClick)
+      .child(label);
+  }
+
+  connectionGlyph(key, t) {
+    const status = this.live[key];
+    if (status === "connected") return { glyph: "●", color: t.done ?? "#22a06b", title: "已连接" };
+    if (status === "working") return { glyph: "●", color: t.accent, title: "生成中" };
+    if (status === "connecting") return { glyph: "◌", color: t.muted, title: "连接中" };
+    if (status === "error") return { glyph: "○", color: t.blocked ?? "#d14343", title: "错误" };
+    return { glyph: "○", color: t.dim, title: "未连接" };
+  }
+
+  sidebar(cx, t) {
+    const tabs = AGENTS.map(([id, label]) => {
+      const on = id === this.activeAgent;
+      return h_flex()
+        .id(`cip-agent-${id}`)
+        .h(32)
+        .px(9)
+        .items_center()
+        .cursor_pointer()
+        .text_size(12.5)
+        .font_medium()
+        .text_color(on ? t.foreground : t.dim)
+        .when(on, (el) => el.border_b(2).border_color(t.foreground))
+        .hover((style) => style.text_color(t.foreground))
+        .on_click((_event, cx) => this.selectAgent(id, cx))
+        .child(label);
+    });
+
+    const rows = [];
+    for (const group of this.groups()) {
+      const collapsed = this.collapsed.has(group.key);
+      rows.push(
+        h_flex()
+          .id(`cip-project-${group.key}`)
+          .h(30)
+          .px(8)
+          .gap(6)
+          .items_center()
+          .cursor_pointer()
+          .rounded(6)
+          .hover((style) => style.bg(t.hover))
+          .on_click((_event, cx) => this.toggleGroup(group.key, cx))
+          .child(div().text_size(11).text_color(t.dim).child(collapsed ? "▸" : "▾"))
+          .child(div().min_w(0).overflow_hidden().whitespace_nowrap().truncate().text_size(12.5).font_medium().child(group.name))
+          .child(div().flex_1())
+          .when(group.pinnedCount > 0, (el) => el.child(div().text_size(10.5).text_color(t.dim).child(`★ ${group.pinnedCount}`)))
+          .child(div().text_size(10.5).text_color(t.dim).child(String(group.sessions.length))),
+      );
+      if (collapsed) continue;
+      for (const session of group.sessions) {
+        const key = sessionLiveKey(session.provider, session.id);
+        const selected = key === this.selectedKey;
+        const mark = this.connectionGlyph(key, t);
+        rows.push(
+          h_flex()
+            .id(`cip-session-${session.provider}-${session.id}`)
+            .h(32)
+            .pl(22)
+            .pr(8)
+            .gap(6)
+            .items_center()
+            .rounded(6)
+            .cursor_pointer()
+            .bg(selected ? t.raised : t.popover)
+            .hover((style) => style.bg(t.hover))
+            .on_click((_event, cx) => this.selectSession(session, cx))
+            .when(session.pinned, (el) => el.child(div().text_size(11).text_color(t.muted).child("★")))
+            .child(div().flex_1().min_w(0).overflow_hidden().whitespace_nowrap().truncate().text_size(12.5).text_color(selected ? t.foreground : t.muted).child(String(session.title || session.id)))
+            .child(div().w(14).text_size(11).text_color(mark.color).child(mark.glyph)),
+        );
+      }
+    }
+
+    return v_flex()
+      .id("cip-sidebar")
+      .w(284)
+      .h_full()
+      .min_h(0)
+      .bg(t.popover)
+      .child(h_flex().h(38).px(8).gap(2).items_center().children(tabs))
+      .child(div().px(8).py(6).child(Input.new(this.search).h(30).px(9).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(12)))
+      .child(div().flex_1().min_h(0).overflow_y_scrollbar().px(6).pb(8).children(rows.length ? rows : [div().p(12).text_size(12).text_color(t.dim).child(this.state === "loading" ? "正在读取历史…" : "没有匹配的对话")]));
+  }
+
+  renderItem(item, t) {
+    if (item.kind === "user") {
+      return h_flex()
+        .justify_end()
+        .child(
+          div()
+            .max_w(620)
+            .px(14)
+            .py(9)
+            .rounded(12)
+            .bg(t.raised)
+            .text_size(14)
+            .line_height("22px")
+            .child(String(item.text ?? "")),
+        );
+    }
+    if (item.kind === "thinking") {
+      return h_flex()
+        .gap(8)
+        .items_start()
+        .child(div().text_size(11).text_color(t.dim).child("思考"))
+        .child(div().flex_1().text_size(12.5).line_height("20px").text_color(t.muted).child(String(item.text ?? "")));
+    }
+    if (item.kind === "tool") {
+      return h_flex()
+        .gap(8)
+        .items_center()
+        .child(div().text_size(12).text_color(t.dim).child(`▸ ${item.name || "tool"}`))
+        .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.dim).child(String(item.text ?? "").slice(0, 240)));
+    }
+    return div().text_size(14).line_height("23px").text_color(t.foreground).child(String(item.text ?? ""));
+  }
+
+  rightPanel(cx, t) {
+    if (!this.selected) {
+      return v_flex()
+        .flex_1()
+        .h_full()
+        .items_center()
+        .justify_center()
+        .gap(8)
+        .child(div().text_size(16).font_medium().child("Chat in Herdr"))
+        .child(div().text_size(12.5).text_color(t.dim).child("从左侧选择一个对话查看预览；发送消息或点击连接后才会启动 Agent。"));
+    }
+    const session = this.selected;
+    const key = this.selectedKey;
+    const status = this.live[key];
+    const connected = status === "connected" || status === "working" || status === "connecting";
+    const badgeColor = status === "connected" ? (t.done ?? "#22a06b") : status === "working" ? t.accent : status === "error" ? (t.blocked ?? "#d14343") : t.muted;
+
+    return v_flex()
+      .flex_1()
+      .min_h(0)
+      .h_full()
+      .child(
+        h_flex()
+          .h(48)
+          .px(16)
+          .gap(10)
+          .items_center()
+          .border_b(1)
+          .border_color(t.border)
+          .child(div().flex_1().min_w(0).text_size(14).font_medium().child(String(session.title || session.id)))
+          .child(div().text_size(11).text_color(badgeColor).child(statusLabel(status)))
+          .when(!connected, (el) => el.child(this.button("cip-connect", "连接", () => this.connectSelected(cx), false, t)))
+          .child(this.button("cip-refresh", "刷新", () => this.refresh(cx), false, t)),
+      )
+      .child(
+        v_flex()
+          .id("cip-timeline")
+          .flex_1()
+          .min_h(0)
+          .overflow_y_scrollbar()
+          .px(20)
+          .py(14)
+          .gap(12)
+          .children(
+            this.previewLoading
+              ? [div().text_size(12).text_color(t.dim).child("正在读取预览…")]
+              : this.items.length
+                ? this.items.map((item) => this.renderItem(item, t))
+                : [div().text_size(12).text_color(t.dim).child("暂无可用预览；可以点击连接，让 Agent 恢复该会话。")],
+          ),
+      )
+      .when(Boolean(this.error), (el) => el.child(div().px(16).pb(6).text_size(11.5).text_color(t.blocked ?? "#d14343").child(this.error)))
+      .child(
+        v_flex()
+          .p(12)
+          .gap(6)
+          .child(
+            v_flex()
+              .p(8)
+              .gap(6)
+              .rounded(12)
+              .border_1()
+              .border_color(t.border)
+              .bg(t.popover)
+              .child(Input.new(this.composer).min_h(40).text_size(14).line_height("22px"))
+              .child(
+                h_flex()
+                  .gap(6)
+                  .items_center()
+                  .child(div().flex_1().text_size(11).text_color(t.dim).child(`本机 · ${session.projectName || ""}`))
+                  .child(
+                    h_flex()
+                      .id("cip-send")
+                      .w(30)
+                      .h(30)
+                      .rounded(15)
+                      .items_center()
+                      .justify_center()
+                      .bg(this.composer.value().trim() && !this.sending ? t.foreground : t.raised)
+                      .text_color(this.composer.value().trim() && !this.sending ? t.background : t.dim)
+                      .cursor_pointer()
+                      .on_click((_event, cx) => this.send(cx))
+                      .child(this.sending ? "…" : "↑"),
+                  ),
+              ),
+          ),
+      );
+  }
+
   render(cx) {
     const t = theme();
-    const ready = this.state === "ready";
-    const button = (id, label, onClick) =>
-      h_flex()
-        .id(id)
-        .h(30)
-        .px(12)
-        .items_center()
-        .rounded(8)
-        .border_1()
-        .border_color(t.border)
-        .bg(t.raised)
-        .text_color(t.foreground)
-        .text_size(12)
-        .cursor_pointer()
-        .hover((s) => s.opacity(0.86))
-        .on_click(onClick)
-        .child(label);
-
+    const ready = this.state === "ready" || this.state === "loading";
     return v_flex()
       .id("chat-in-herdr")
       .size_full()
       .min_h(0)
       .bg(t.background)
       .text_color(t.foreground)
-      .p(28)
-      .gap(14)
       .child(
         h_flex()
-          .items_center()
+          .h(42)
+          .px(14)
           .gap(10)
-          .child(div().text_size(22).font_semibold().child("Chat in Herdr"))
-          .child(div().px(8).py(2).rounded(6).bg(ready ? t.solid : t.raised).text_color(ready ? t.solid_foreground : t.muted).text_size(11).child(ready ? "已连接" : this.detail)),
-      )
-      .child(div().text_size(13).text_color(t.muted).child("P1 Runtime 连接检查。后续阶段将在这里接入项目、历史与实时对话。"))
-      .child(
-        v_flex()
-          .id("runtime-card")
-          .gap(6)
-          .p(16)
-          .rounded(12)
-          .border_1()
+          .items_center()
+          .border_b(1)
           .border_color(t.border)
-          .bg(t.popover)
-          .child(div().text_size(12).text_color(t.dim).child("Runtime"))
-          .child(div().text_size(13).child(`状态：${this.detail}`))
-          .child(div().text_size(12).text_color(t.muted).child(this.runtime ? `PID ${this.runtime.pid} · 端口 ${this.runtime.port} · 协议 v${this.runtime.protocol}` : "尚未获取实例信息"))
-          .child(div().text_size(12).text_color(t.muted).child(this.status ? `已连接客户端 ${this.status.clients ?? "-"} · 最近 Ping ${this.status.lastPing ?? "-"}` : "尚未取得 Runtime 状态"))
-          .when(!!this.error, (el) => el.child(div().text_size(12).text_color("#d14343").child(this.error))),
+          .child(div().text_size(14).font_semibold().child("Chat in Herdr"))
+          .when(this.runtime, (el) => el.child(div().text_size(11).text_color(t.dim).child(`PID ${this.runtime.pid} · 端口 ${this.runtime.port}`)))
+          .child(div().flex_1())
+          .when(this.state === "error", (el) => el.child(this.button("cip-reconnect", "重新连接", () => this.boot(cx), false, t)))
+          .child(div().text_size(11).text_color(ready ? t.muted : this.state === "error" ? (t.blocked ?? "#d14343") : t.dim).child(ready ? "已连接" : this.detail)),
       )
-      .child(
-        h_flex()
-          .gap(8)
-          .child(button("cip-reconnect", "重新连接", () => this.refresh(cx)))
-          .child(button("cip-ping", this.pinging ? "Ping 中…" : "Ping Runtime", () => this.ping(cx))),
-      );
+      .when(this.state === "error", (el) => el.child(div().px(16).py(10).text_size(12).text_color(t.blocked ?? "#d14343").child(this.error || "Runtime 连接失败")))
+      .child(h_flex().flex_1().min_h(0).child(this.sidebar(cx, t)).child(this.rightPanel(cx, t)));
   }
 }
