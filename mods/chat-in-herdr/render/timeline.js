@@ -22,7 +22,7 @@ export function buildRows(view) {
   const rows = [];
   const hidden = Math.max(0, view.items.length - view.timelineLimit);
   if (hidden > 0) rows.push({ id: "earlier", kind: "earlier", count: hidden });
-  else if (view.items.length && view.pageMore !== false && !view.previewLoading && (view.selected?.machine || view.activeMachine || "local") === "local") rows.push({ id: "earlier", kind: "earlier", count: 0 });
+  else if (view.items.length && view.pageMore !== false && !view.previewLoading) rows.push({ id: "earlier", kind: "earlier", count: 0 });
   const visible = hidden > 0 ? view.items.slice(-view.timelineLimit) : view.items;
   let i = 0;
   while (i < visible.length) {

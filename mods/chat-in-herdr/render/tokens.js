@@ -20,7 +20,7 @@ const LIGHT = {
   line2: "#0000001a",
   line3: "#0000001f",
   border: "#e6e8ec",
-  blue: "#3b6ee8",
+  blue: "#3566dc",
   blueSoft: "#edf3fe",
   green: "#23804a",
   red: "#c93a3a",

@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { mkdirSync, readdirSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { extname, join } from "node:path";
 import type { Server } from "node:net";
 import {
   PROTOCOL_VERSION,
@@ -437,11 +437,7 @@ export class RuntimeServer {
         const machine = typeof request.machine === "string" && request.machine ? request.machine : "local";
         const provider = typeof request.provider === "string" ? (request.provider as ProviderId) : null;
         const sessionId = typeof request.sessionId === "string" ? request.sessionId : "";
-        if (machine !== "local") {
-          fail("unsupported", "分页暂只支持本机会话");
-          return;
-        }
-        this.ensureLocalHistory();
+        if (machine === "local") this.ensureLocalHistory();
         const session = this.history.getSession(machine, sessionId, provider ?? undefined);
         if (!session) {
           fail("not_found", "Session not found in the history index");
@@ -450,7 +446,17 @@ export class RuntimeServer {
         const pageKey = `${machine}:${session.provider}:${session.id}`;
         let all = this.fullPreviews.get(pageKey);
         if (!all) {
-          all = session.provider === "codex" ? previewCodexAll(session) : session.provider === "pi" ? previewPiAll(session) : [];
+          if (machine === "local") {
+            all = session.provider === "codex" ? previewCodexAll(session) : session.provider === "pi" ? previewPiAll(session) : [];
+          } else if (session.path && (session.provider === "codex" || session.provider === "pi")) {
+            const conn = await this.sessions.coreConnection();
+            const preview = session.provider === "codex"
+              ? await readRemoteCodexPreview(conn, machine, session.path, 5000)
+              : await readRemotePiPreview(conn, machine, session.path, 5000);
+            all = preview.items;
+          } else {
+            all = [];
+          }
           this.fullPreviews.set(pageKey, all);
           if (this.fullPreviews.size > 12) this.fullPreviews.delete(this.fullPreviews.keys().next().value as string);
         }
@@ -556,7 +562,19 @@ export class RuntimeServer {
           return;
         }
         const clientId = typeof request.clientId === "string" && request.clientId ? request.clientId : undefined;
-        reply(await this.sessions.send(machine, provider, sessionId, text, attachments, clientId));
+        let finalAttachments = attachments;
+        if (machine !== "local" && attachments.some((item) => item.path || item.data)) {
+          try {
+            finalAttachments = [];
+            for (const item of attachments) {
+              finalAttachments.push({ ...item, path: await this.stageRemoteAttachment(machine, item) });
+            }
+          } catch (error) {
+            fail("unavailable", error instanceof Error ? error.message : "远端附件发送失败");
+            return;
+          }
+        }
+        reply(await this.sessions.send(machine, provider, sessionId, text, finalAttachments, clientId));
         return;
       }
       case "session.answer": {
@@ -665,6 +683,43 @@ export class RuntimeServer {
       },
       (error) => this.events.push({ t: "event", event: "history.error", machine, error: error instanceof Error ? error.message : String(error) }),
     );
+  }
+
+  /** Copy a local attachment to the remote machine and return its remote path. */
+  private async stageRemoteAttachment(
+    machine: string,
+    item: { path?: string; data?: string; mimeType?: string; name?: string },
+  ): Promise<string | undefined> {
+    let bytes: Buffer;
+    if (item.path) bytes = readFileSync(item.path);
+    else if (item.data) bytes = Buffer.from(item.data, "base64");
+    else return undefined;
+    const rawExt = extname(item.path || item.name || "").toLowerCase();
+    const ext = rawExt || (item.mimeType === "image/jpeg" ? ".jpg" : item.mimeType === "image/webp" ? ".webp" : ".png");
+    const remoteName = `${randomUUID()}${ext}`;
+    const encoded = bytes.toString("base64");
+    const chunk = 200_000; // divisible by 4, decoded independently by Python
+    const script =
+      "import base64,os,sys\n" +
+      "d=os.path.join(os.path.expanduser('~'),'.config','chat-in-herdr','attachments')\n" +
+      "os.makedirs(d,exist_ok=True)\n" +
+      "p=os.path.join(d,sys.argv[1])\n" +
+      "open(p,sys.argv[2]).write(base64.b64decode(sys.argv[3]))\n" +
+      "print(p)";
+    let remotePath = "";
+    const conn = await this.sessions.coreConnection();
+    for (let offset = 0, first = true; offset < encoded.length || first; offset += chunk, first = false) {
+      const part = encoded.slice(offset, offset + chunk);
+      const result = await conn.request<any>(
+        "machine.exec",
+        { on: machine, argv: ["python3", "-c", script, remoteName, first ? "wb" : "ab", part], timeout: 25 },
+        35_000,
+      );
+      if (result?.code !== 0) throw new Error("无法把附件复制到远端机器");
+      if (first) remotePath = Buffer.from(result.stdout ?? "", "base64").toString("utf8").trim();
+      if (!encoded.length) break;
+    }
+    return remotePath || undefined;
   }
 
   private remotePreview(key: string, machine: string, session: StoredSession): Promise<Preview> {
