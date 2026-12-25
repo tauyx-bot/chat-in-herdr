@@ -9,11 +9,13 @@ function argValue(args: string[], name: string): string | undefined {
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const stateDir = argValue(args, "--state-dir") ?? defaultStateDir();
+  const appHome = argValue(args, "--app-home");
   const idleRaw = argValue(args, "--idle-ms");
   const idleMs = idleRaw !== undefined ? Number(idleRaw) : undefined;
   try {
     const runtime = await startRuntime({
       stateDir,
+      ...(appHome ? { appHome } : {}),
       ...(idleMs !== undefined && Number.isFinite(idleMs) ? { idleMs } : {}),
       log: (message) => process.stderr.write(`[chat-in-herdr] ${message}\n`),
     });

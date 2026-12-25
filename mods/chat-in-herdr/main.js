@@ -2,7 +2,7 @@
 // on-demand connection + drafts + live session events from the single Runtime.
 import { Buffer } from "buffer";
 import { WebSocket } from "websocket";
-import { View, div } from "gpui-kit";
+import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, TextView } from "gpui-base";
 import { appHome, hc, readTextFile, theme } from "herdr";
 
@@ -13,6 +13,9 @@ const AGENTS = [
   ["pi", "Pi"],
   ["cursor", "Cursor"],
 ];
+
+const MATH_TOKEN =
+  /(`+)([^`]*?)\1|\\\[([\s\S]*?)\\\]|\\\((.+?)\\\)|\$\$([\s\S]*?)\$\$|(?<![\\$])\$(?![\s$])([^\n$]+?)(?<!\s)\$(?!\d)/g;
 
 function stateDirFromHome() {
   return appHome().replace(/([\\/])herdr-app[\\/]?$/, "$1chat-in-herdr");
@@ -56,6 +59,31 @@ function isLight(hex) {
   return 0.2126 * r + 0.7152 * g + 0.0722 * b > 140;
 }
 
+function normalizeInk(color) {
+  const value = String(color || "");
+  return /^#[0-9a-f]{6}$/i.test(value) ? value.toLowerCase() : "#222222";
+}
+
+function mathParts(text) {
+  const parts = [];
+  let start = 0;
+  for (const match of text.matchAll(MATH_TOKEN)) {
+    if (match[1]) continue;
+    const display = Boolean(match[3] || match[5]);
+    const source = String(match[3] || match[4] || match[5] || match[6] || "").trim();
+    if (!source) continue;
+    if (match.index > start) parts.push({ kind: "text", text: text.slice(start, match.index) });
+    parts.push({ kind: "math", source, display, token: match[0] });
+    start = match.index + match[0].length;
+  }
+  if (start < text.length) parts.push({ kind: "text", text: text.slice(start) });
+  return parts;
+}
+
+function hasMath(text) {
+  return /\\\[|\\\(|\$\$/.test(text) || /(^|[^\\$])\$(?![\s$])[^\n$]+?(?<!\s)\$(?!\d)/.test(text);
+}
+
 export default class ChatInHerdr extends View {
   init(_props, cx) {
     this.viewCx = cx;
@@ -83,6 +111,7 @@ export default class ChatInHerdr extends View {
     this.query = "";
     this.expandedGroups = new Set();
     this.settingDraft = false;
+    this.math = new Map();
     this.search = InputState.new({ placeholder: "搜索标题或项目…" });
     this.composer = InputState.new({ placeholder: "询问 Agent，输入消息开始实时对话…" });
     this.search.on("change", () => {
@@ -231,7 +260,7 @@ export default class ChatInHerdr extends View {
           "run", "--bg", "--json", "--no-parent",
           "--name", cfg.name,
           "--label", "chat-in-herdr.role=runtime",
-          "--", cfg.node, cfg.runtime, "serve", "--state-dir", cfg.stateDir,
+          "--", cfg.node, cfg.runtime, "serve", "--state-dir", cfg.stateDir, "--app-home", appHome(),
         ]);
         const deadline = Date.now() + 15000;
         while (Date.now() < deadline) {
@@ -342,6 +371,7 @@ export default class ChatInHerdr extends View {
         if (seq !== this.previewSeq) return;
         this.items = Array.isArray(out?.items) ? out.items : [];
         this.previewLoading = false;
+        this.prefetchMath(cx);
         cx.notify();
       })
       .catch((error) => {
@@ -365,6 +395,79 @@ export default class ChatInHerdr extends View {
       if (this.draftSeq[key] !== seq) return;
       this.request("draft.set", { key, text }).catch(() => {});
     });
+  }
+
+  prefetchMath(cx) {
+    const t = theme();
+    const ink = normalizeInk(t.foreground);
+    const missing = [];
+    const seen = new Set();
+    for (const item of this.items) {
+      if (item.kind !== "assistant" && item.kind !== "user") continue;
+      const text = String(item.text ?? "");
+      if (!hasMath(text)) continue;
+      for (const part of mathParts(text)) {
+        if (part.kind !== "math") continue;
+        const key = `${part.display ? 1 : 0}:${part.display ? "d" : "i"}:${part.source}:${ink}`;
+        if (seen.has(key) || this.math.has(key)) continue;
+        seen.add(key);
+        missing.push({ key, source: part.source, display: part.display });
+      }
+    }
+    if (!missing.length) return;
+    this.request("render.math", {
+      items: missing.map((entry) => ({ source: entry.source, display: entry.display, ink })),
+    })
+      .then((out) => {
+        const svgs = Array.isArray(out?.svgs) ? out.svgs : [];
+        missing.forEach((entry, index) => {
+          this.math.set(entry.key, svgs[index] ?? null);
+        });
+        cx.notify();
+      })
+      .catch(() => {
+        for (const entry of missing) this.math.set(entry.key, null);
+        cx.notify();
+      });
+  }
+
+  mathImageNode(part, t) {
+    const ink = normalizeInk(t.foreground);
+    const key = `${part.display ? 1 : 0}:${part.display ? "d" : "i"}:${part.source}:${ink}`;
+    const res = this.math.get(key);
+    if (res) {
+      const scale = Math.min(1, 680 / res.w);
+      return image(res.path)
+        .w(Math.max(8, res.w * scale))
+        .h(Math.max(8, res.h * scale));
+    }
+    if (res === null) return div().text_size(12).text_color(t.dim).child(part.source);
+    return div().text_size(12).text_color(t.dim).child("…");
+  }
+
+  richText(item, t) {
+    const text = String(item.text ?? "");
+    if (!hasMath(text)) return this.markdown(`cip-md-${item.id}`, text);
+    const parts = mathParts(text);
+    if (!parts.some((part) => part.kind === "math")) return this.markdown(`cip-md-${item.id}`, text);
+    let n = 0;
+    return v_flex().min_w(0).gap(6).children(
+      parts.map((part) => {
+        if (part.kind === "math") {
+          return div()
+            .w_full()
+            .child(
+              h_flex()
+                .w_full()
+                .when(part.display, (el) => el.justify_center())
+                .py(part.display ? 6 : 0)
+                .child(this.mathImageNode(part, t)),
+            );
+        }
+        if (!String(part.text || "").trim()) return div();
+        return div().min_w(0).child(this.markdown(`cip-md-${item.id}-${n++}`, part.text));
+      }),
+    );
   }
 
   connectSelected(cx) {
@@ -564,7 +667,7 @@ export default class ChatInHerdr extends View {
             .text_color(light ? "#0f1115" : "#eef2f7")
             .text_size(14)
             .min_w(0)
-            .child(this.markdown(`cip-u-${item.id}`, String(item.text ?? ""))),
+            .child(this.richText(item, t)),
         );
     }
     if (item.kind === "thinking") {
@@ -585,7 +688,7 @@ export default class ChatInHerdr extends View {
       .min_w(0)
       .text_size(14)
       .text_color(t.foreground)
-      .child(this.markdown(`cip-a-${item.id}`, String(item.text ?? "")));
+      .child(this.richText(item, t));
   }
 
   markdown(id, text) {

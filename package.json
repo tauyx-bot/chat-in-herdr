@@ -14,7 +14,8 @@
     "test:p1": "npm run build && node --test dist/tests/p1/*.test.js",
     "test:p2": "npm run build && node --test dist/tests/p2/*.test.js",
     "test:p3": "npm run build && node --test dist/tests/p3/*.test.js",
-    "test:p4": "npm run build && node --test dist/tests/p4/*.test.js"
+    "test:p4": "npm run build && node --test dist/tests/p4/*.test.js",
+    "test:p5": "npm run build && node --test dist/tests/p5/*.test.js"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
@@ -22,6 +23,7 @@
     "typescript": "^5.7.0"
   },
   "dependencies": {
+    "mathjax-full": "^3.2.1",
     "ws": "^8.23.4"
   }
 }

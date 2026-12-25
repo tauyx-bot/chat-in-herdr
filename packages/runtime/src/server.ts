@@ -1,4 +1,6 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { WebSocketServer, WebSocket } from "ws";
 import {
   PROTOCOL_VERSION,
@@ -23,10 +25,12 @@ import { HistoryStore } from "../../storage/src/history-store.js";
 import type { ProviderId } from "../../providers/src/types.js";
 import { readSessionPreview } from "../../history/src/preview.js";
 import { SessionManager } from "./sessions.js";
+import { renderMathBatch, type MathRequestItem } from "../../renderer/src/math.js";
 
 export interface RuntimeOptions {
   stateDir?: string;
   home?: string;
+  appHome?: string;
   idleMs?: number;
   port?: number;
   log?: (message: string) => void;
@@ -45,6 +49,7 @@ export class RuntimeServer {
   readonly stateDir: string;
   readonly idleMs: number;
   private readonly home: string | undefined;
+  private readonly appHome: string;
   private readonly log: (message: string) => void;
   private readonly lock: InstanceLock;
   private readonly wss: WebSocketServer;
@@ -69,6 +74,7 @@ export class RuntimeServer {
     port: number,
     log: (message: string) => void,
     home?: string,
+    appHome?: string,
   ) {
     this.stateDir = stateDir;
     this.idleMs = idleMs;
@@ -76,6 +82,7 @@ export class RuntimeServer {
     this.wss = wss;
     this.log = log;
     this.home = home;
+    this.appHome = appHome ?? join(homedir(), ".config", "herdr-app");
     this.history = new HistoryStore(stateDir);
     this.sessions = new SessionManager(this.history, home, (message) => this.broadcast(message));
     this.record = newInstanceRecord(port, randomBytes(32).toString("hex"), this.runtimeId, this.epoch, stateDir);
@@ -106,7 +113,16 @@ export class RuntimeServer {
       });
       const address = wss.address();
       if (!address || typeof address === "string") throw new Error("runtime WebSocket server has no TCP address");
-      const server = new RuntimeServer(stateDir, options.idleMs ?? 10 * 60_000, lock, wss, address.port, options.log ?? (() => {}), options.home);
+      const server = new RuntimeServer(
+        stateDir,
+        options.idleMs ?? 10 * 60_000,
+        lock,
+        wss,
+        address.port,
+        options.log ?? (() => {}),
+        options.home,
+        options.appHome,
+      );
       await writeInstanceRecord(stateDir, server.record);
       wss.on("connection", (socket, req) => server.onConnection(socket, req));
       server.scheduleIdle();
@@ -266,6 +282,19 @@ export class RuntimeServer {
           },
           items: readSessionPreview(session, 120, this.home),
         });
+        return;
+      }
+      case "render.math": {
+        const rawItems = Array.isArray(request.items) ? request.items : [];
+        const items: MathRequestItem[] = rawItems
+          .slice(0, 200)
+          .filter((item): item is Record<string, unknown> => typeof item === "object" && item !== null)
+          .map((item) => ({
+            source: typeof item.source === "string" ? item.source : "",
+            display: item.display === true,
+            ink: typeof item.ink === "string" ? item.ink : undefined,
+          }));
+        reply({ svgs: renderMathBatch(items, this.appHome) });
         return;
       }
       case "session.list": {
