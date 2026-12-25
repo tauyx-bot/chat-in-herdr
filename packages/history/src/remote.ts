@@ -2,6 +2,7 @@ import type { CoreConnection } from "../../core-client/src/index.js";
 import type { ProviderId } from "../../providers/src/types.js";
 import { projectFromCwd } from "./local.js";
 import type { HistorySession } from "./types.js";
+import type { PreviewItem } from "./preview.js";
 
 const REMOTE_CODEX_SCRIPT = `
 import sqlite3, os, json
@@ -59,6 +60,75 @@ export async function readRemoteCodexHistory(conn: CoreConnection, machine: stri
     });
   }
   return out.sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+const REMOTE_PREVIEW_SCRIPT = `
+import json, os, sys
+path = sys.argv[1]
+limit = int(sys.argv[2])
+items = []
+try:
+    size = os.path.getsize(path)
+    start = max(0, size - 4 * 1024 * 1024)
+    with open(path, 'rb') as f:
+        f.seek(start)
+        data = f.read()
+    text = data.decode('utf-8', 'replace')
+    if start > 0 and '\\n' in text:
+        text = text.split('\\n', 1)[1]
+    def blocks_text(content):
+        if isinstance(content, str):
+            return content
+        if not isinstance(content, list):
+            return ''
+        parts = []
+        for block in content:
+            if isinstance(block, dict) and isinstance(block.get('text'), str):
+                parts.append(block['text'])
+        return '\\n'.join(parts).strip()
+    for line in text.split('\\n'):
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        if rec.get('type') != 'response_item':
+            continue
+        p = rec.get('payload') or {}
+        t = p.get('type')
+        if t == 'message' and p.get('role') in ('user','assistant'):
+            value = blocks_text(p.get('content'))[:16000]
+            if value:
+                items.append({'id': str(p.get('id') or ('m' + str(len(items)))), 'kind': p.get('role'), 'text': value})
+        elif t == 'reasoning':
+            value = blocks_text(p.get('summary'))[:16000]
+            if value:
+                items.append({'id': str(p.get('id') or ('r' + str(len(items)))), 'kind': 'thinking', 'text': value})
+        elif t in ('function_call','custom_tool_call'):
+            items.append({'id': str(p.get('call_id') or p.get('id') or ('t' + str(len(items)))), 'kind': 'tool', 'name': str(p.get('name') or 'tool'), 'text': str(p.get('arguments') or p.get('input') or '')[:16000], 'status': 'completed'})
+except Exception as e:
+    print(json.dumps({'error': str(e)}))
+    raise SystemExit(0)
+print(json.dumps({'items': items[-limit:]}))
+`;
+
+export async function readRemoteCodexPreview(
+  conn: CoreConnection,
+  machine: string,
+  path: string,
+  limit = 120,
+): Promise<PreviewItem[]> {
+  const result = await conn.request<any>(
+    "machine.exec",
+    { on: machine, argv: ["python3", "-c", REMOTE_PREVIEW_SCRIPT, path, String(limit)], timeout: 25 },
+    35_000,
+  );
+  if (result?.code !== 0) throw new Error("remote preview read failed");
+  const stdout = Buffer.from(result.stdout ?? "", "base64").toString("utf8");
+  const payload = JSON.parse(stdout) as { error?: string; items?: PreviewItem[] };
+  if (payload.error) throw new Error(payload.error);
+  return Array.isArray(payload.items) ? payload.items : [];
 }
 
 export async function listMachines(conn: CoreConnection): Promise<Array<{ name: string; label: string; state?: string }>> {

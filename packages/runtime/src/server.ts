@@ -24,7 +24,7 @@ import { syncLocalHistory } from "../../storage/src/sync.js";
 import { HistoryStore } from "../../storage/src/history-store.js";
 import type { ProviderId } from "../../providers/src/types.js";
 import { readSessionPreview } from "../../history/src/preview.js";
-import { listMachines, readRemoteCodexHistory } from "../../history/src/remote.js";
+import { listMachines, readRemoteCodexHistory, readRemoteCodexPreview } from "../../history/src/remote.js";
 import { SessionManager } from "./sessions.js";
 import { renderMathBatch, type MathRequestItem } from "../../renderer/src/math.js";
 
@@ -282,6 +282,17 @@ export class RuntimeServer {
           fail("not_found", "Session not found in the history index");
           return;
         }
+        let items: unknown[] = [];
+        let remoteError: string | undefined;
+        if (machine === "local") {
+          items = readSessionPreview(session, 120, this.home);
+        } else if (session.provider === "codex" && session.path) {
+          try {
+            items = await readRemoteCodexPreview(await this.sessions.coreConnection(), machine, session.path, 120);
+          } catch (error) {
+            remoteError = error instanceof Error ? error.message : String(error);
+          }
+        }
         reply({
           session: {
             id: session.id,
@@ -291,8 +302,9 @@ export class RuntimeServer {
             projectKey: session.projectKey,
             projectName: session.projectName,
           },
-          items: machine === "local" ? readSessionPreview(session, 120, this.home) : [],
+          items,
           ...(machine === "local" ? {} : { remote: true }),
+          ...(remoteError ? { remoteError } : {}),
         });
         return;
       }
