@@ -467,7 +467,14 @@ function renderRow(view, row, lastAssistantId) {
             : row.kind === "block"
               ? assistantBlockRow(view, row, lastAssistantId)
               : assistantRow(view, row);
-  return div().w_full().min_w(0).child(inner);
+  const ids = row.item ? [row.item.id] : Array.isArray(row.group) ? row.group.map((entry) => entry.id) : [];
+  const hit = ids.some((id) => view.searchHitIds && view.searchHitIds.has(id));
+  const current = ids.some((id) => id === view.searchCurrentId);
+  return div()
+    .w_full()
+    .min_w(0)
+    .when(hit, (el) => el.bg(current ? T.warnSoft : T.block).rounded(R.sm))
+    .child(inner);
 }
 
 /** The scrolling timeline, or a short status line when there is nothing yet. */

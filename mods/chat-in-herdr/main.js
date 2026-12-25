@@ -1,7 +1,7 @@
 // Chat in Herdr native page: DSH-style sidebar, timeline, composer and cards
 // over one local Runtime (transport.js) that drives official agents via Herdr.
 import { View, div, image } from "gpui-kit";
-import { h_flex, v_flex, InputState, TextareaState } from "gpui-base";
+import { h_flex, v_flex, Input, InputState, TextareaState } from "gpui-base";
 import { appHome, checking, hc, notify, pickFiles, pickFolder, readTextFile, terminals, window as herdrWindow } from "herdr";
 import { T, F, R, COLUMN, uiScale, applyTheme } from "./render/tokens.js";
 import { hasMath, mathParts, prose } from "./render/markdown.js";
@@ -169,6 +169,15 @@ export default class ChatInHerdr extends View {
     this.goalOpen = false;
     this.goalInput = InputState.new({ placeholder: "输入目标…" });
     this.search = InputState.new({ placeholder: "搜索对话或项目…" });
+    this.timelineSearchInput = InputState.new({ placeholder: "在对话中查找…" });
+    this.searchOpen = false;
+    this.searchHits = [];
+    this.searchIndex = 0;
+    this.searchCurrentId = null;
+    this.timelineSearchInput.on("change", () => {
+      this.applyTimelineSearch(this.timelineSearchInput.value());
+      this.changed();
+    });
     this.composer = TextareaState.new({ placeholder: "询问 Agent，或描述你想完成的任务…" });
     this.composer.set_auto_grow(1, 10);
     this.sentHistory = {};
@@ -201,6 +210,9 @@ export default class ChatInHerdr extends View {
       { keystroke: "ctrl-n", action: "cih_new_chat", context: "cih-root" },
       { keystroke: "ctrl-k", action: "cih_focus_search", context: "cih-root" },
       { keystroke: "ctrl-b", action: "cih_toggle_sidebar", context: "cih-root" },
+      { keystroke: "ctrl-f", action: "cih_find", context: "cih-root" },
+      { keystroke: "ctrl-up", action: "cih_turn_prev", context: "cih-root" },
+      { keystroke: "ctrl-down", action: "cih_turn_next", context: "cih-root" },
       { keystroke: "escape", action: "cih_escape", context: "cih-root" },
       ...Array.from({ length: 9 }, (_, i) => ({ keystroke: String(i + 1), action: `cih_ask_${i + 1}`, context: "cih-empty > Input" })),
     ]);
@@ -832,6 +844,10 @@ export default class ChatInHerdr extends View {
     this.stopArmedAt = 0;
     this.escHint = "";
     this.recall = null;
+    this.searchOpen = false;
+    this.searchHits = [];
+    this.searchIndex = 0;
+    this.searchCurrentId = null;
     const remembered = this.scrollMemory[key];
     if (remembered && !remembered.sticky) {
       this.timeline.sticky = false;
@@ -1217,6 +1233,10 @@ export default class ChatInHerdr extends View {
   }
 
   handleEscape(cx) {
+    if (this.searchOpen) {
+      this.closeTimelineSearch(cx);
+      return;
+    }
     if (this.commandMenu || this.fileMenu) {
       this.commandMenu = null;
       this.fileMenu = null;
@@ -1725,6 +1745,61 @@ export default class ChatInHerdr extends View {
     });
   }
 
+  openTimelineSearch(cx) {
+    this.searchOpen = true;
+    this.changed();
+    try {
+      this.timelineSearchInput.focus();
+    } catch {}
+  }
+
+  closeTimelineSearch(cx) {
+    this.searchOpen = false;
+    this.searchHits = [];
+    this.searchIndex = 0;
+    this.searchCurrentId = null;
+    this.changed();
+  }
+
+  applyTimelineSearch(query) {
+    const q = String(query || "").trim().toLowerCase();
+    const hits = [];
+    if (q) {
+      for (const item of this.items) {
+        const hay = [item.text, item.name, item.detail, item.output].filter(Boolean).join("\n").toLowerCase();
+        if (hay.includes(q)) hits.push(item.id);
+      }
+    }
+    this.searchHits = hits;
+    this.searchHitIds = new Set(hits);
+    this.searchIndex = 0;
+    this.searchCurrentId = hits[0] ?? null;
+    if (this.searchCurrentId) this.timeline.revealItem(this.searchCurrentId);
+  }
+
+  searchStep(delta, cx) {
+    this.applyTimelineSearch(this.timelineSearchInput.value());
+    if (!this.searchHits.length) return;
+    const next = (this.searchIndex + delta + this.searchHits.length) % this.searchHits.length;
+    this.searchIndex = next;
+    this.searchCurrentId = this.searchHits[next];
+    this.timeline.revealItem(this.searchCurrentId);
+    this.changed();
+  }
+
+  navigateTurn(delta, cx) {
+    const users = this.items.filter((item) => item.kind === "user");
+    if (!users.length) return;
+    const currentId = this.searchCurrentId;
+    const currentIndex = currentId ? users.findIndex((item) => item.id === currentId) : -1;
+    let next;
+    if (currentIndex >= 0) next = Math.max(0, Math.min(users.length - 1, currentIndex + delta));
+    else next = delta > 0 ? users.length - 1 : 0;
+    this.searchCurrentId = users[next].id;
+    this.timeline.revealItem(this.searchCurrentId);
+    this.changed();
+  }
+
   sessionHeader(cx) {
     const session = this.selected;
     const key = this.selectedKey;
@@ -1761,6 +1836,24 @@ export default class ChatInHerdr extends View {
       .bg(T.bg)
       .child(iconBtn("cip-sidebar-toggle", "panel", (c) => this.toggleSidebar(c), { color: T.ink3, box: 28, size: 15 }))
       .child(div().flex_1().min_w(0).whitespace_nowrap().truncate().text_size(F.body).line_height("22px").font_semibold().text_color(T.ink).child(title))
+      .when(this.searchOpen, (el) =>
+        el.child(
+          h_flex()
+            .id("cip-timeline-search")
+            .h(30)
+            .px(8)
+            .gap(4)
+            .items_center()
+            .rounded(R.sm)
+            .bg(T.control)
+            .child(icon("search", 13, T.caption))
+            .child(Input.new(this.timelineSearchInput).w(150).h(24).text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink).bg(T.control).border_1().border_color(T.control))
+            .child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink3).child(this.searchHits.length ? `${this.searchIndex + 1}/${this.searchHits.length}` : "无匹配"))
+            .child(iconBtn("cip-find-prev", "arrow-up", (c) => this.searchStep(-1, c), { color: T.ink3, box: 22, size: 12 }))
+            .child(iconBtn("cip-find-next", "arrow-down", (c) => this.searchStep(1, c), { color: T.ink3, box: 22, size: 12 }))
+            .child(iconBtn("cip-find-close", "x", (c) => this.closeTimelineSearch(c), { color: T.ink3, box: 22, size: 12 })),
+        ),
+      )
       .when(Boolean(statusNode), (el) => el.child(statusNode))
       .child(
         popover("cip-more-menu", "top_right", this.moreMenuOpen, (open, c) => {
@@ -1900,6 +1993,9 @@ export default class ChatInHerdr extends View {
       .on_action("cih_toggle_sidebar", (_e, c) => this.toggleSidebar(c))
       .on_action("cih_new_chat", (_e, c) => this.newSession(null, c))
       .on_action("cih_focus_search", () => this.search.focus())
+      .on_action("cih_find", (_e, c) => this.openTimelineSearch(c))
+      .on_action("cih_turn_prev", (_e, c) => this.navigateTurn(-1, c))
+      .on_action("cih_turn_next", (_e, c) => this.navigateTurn(1, c))
       .on_action("cih_escape", (_e, c) => this.handleEscape(c))
       .size_full()
       .min_h(0)
