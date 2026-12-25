@@ -107,6 +107,7 @@ export class TerminalStream {
   readonly attach: AttachResult;
   private readonly conn: CoreConnection;
   private dataListeners = new Set<(bytes: Buffer) => void>();
+  private bufferedData: Buffer[] = [];
   private closeListeners = new Set<(info: TerminalClose) => void>();
   private closedFlag = false;
   private closeInfo: TerminalClose = {};
@@ -124,6 +125,14 @@ export class TerminalStream {
 
   onData(listener: (bytes: Buffer) => void): () => void {
     this.dataListeners.add(listener);
+    if (this.bufferedData.length) {
+      const buffered = this.bufferedData;
+      this.bufferedData = [];
+      for (const bytes of buffered) {
+        listener(bytes);
+        if (!this.closedFlag) this.conn.sendFrame(this.channel, Kind.CREDIT, creditPayload(bytes.length));
+      }
+    }
     return () => this.dataListeners.delete(listener);
   }
 
@@ -167,6 +176,10 @@ export class TerminalStream {
   /** Called by CoreConnection when a frame for this channel arrives. */
   _deliver(frame: Frame): void {
     if (frame.kind === Kind.DATA) {
+      if (this.dataListeners.size === 0) {
+        this.bufferedData.push(frame.payload);
+        return;
+      }
       for (const listener of [...this.dataListeners]) listener(frame.payload);
       if (!this.closedFlag) this.conn.sendFrame(this.channel, Kind.CREDIT, creditPayload(frame.payload.length));
       return;
