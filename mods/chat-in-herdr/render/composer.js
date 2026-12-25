@@ -17,6 +17,25 @@ const PERMISSIONS = [
   ["full", "完全访问"],
 ];
 
+export const COMMANDS_BY_AGENT = {
+  codex: [
+    { name: "plan", label: "计划模式", hint: "进入或退出计划模式", action: "plan" },
+    { name: "goal", label: "设置目标", hint: "给当前对话设定持续目标", action: "goal" },
+    { name: "model", label: "切换模型", hint: "选择模型和推理强度", action: "model" },
+  ],
+  pi: [
+    { name: "model", label: "切换模型", hint: "选择 Pi 模型", action: "model" },
+    { name: "compact", label: "压缩上下文", hint: "让 Pi 压缩当前上下文" },
+  ],
+  cursor: [],
+};
+
+export function commandsFor(agent, query) {
+  const list = COMMANDS_BY_AGENT[agent] || [];
+  const q = String(query || "").toLowerCase();
+  return q ? list.filter((item) => item.name.startsWith(q) || item.label.includes(q)) : list;
+}
+
 const THINKING_LABEL = {
   minimal: "极简",
   low: "低",
@@ -368,6 +387,36 @@ function fileMenu(view, cx) {
     );
 }
 
+function commandMenu(view, cx) {
+  const menu = view.commandMenu;
+  if (!menu || !menu.items || !menu.items.length) return null;
+  return v_flex()
+    .w_full()
+    .mb(6)
+    .p(4)
+    .rounded(R.md)
+    .border_1()
+    .border_color(T.line2)
+    .bg(T.menu)
+    .shadow_md()
+    .children(
+      menu.items.slice(0, 10).map((item) =>
+        h_flex()
+          .id(`cip-cmd-${item.name}`)
+          .h(32)
+          .px(8)
+          .gap(8)
+          .items_center()
+          .rounded(R.sm)
+          .cursor_pointer()
+          .hover((s) => s.bg(T.hover))
+          .on_click((_e, c) => view.pickCommandMenuItem(item, c))
+          .child(div().w(92).text_size(F.sm).line_height(`${F.smLh}px`).font_medium().text_color(T.ink).child(`/${item.name}`))
+          .child(div().flex_1().min_w(0).truncate().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink3).child(item.label + (item.hint ? ` · ${item.hint}` : ""))),
+      ),
+    );
+}
+
 export function renderComposer(view, cx) {
   const attachments = (view.attachments || []).length;
   const card = v_flex()
@@ -417,6 +466,7 @@ export function renderComposer(view, cx) {
     .on_action("cih_ask_8", (_e, c) => view.askPick(7, c))
     .on_action("cih_ask_9", (_e, c) => view.askPick(8, c))
     .on_drop((event, c) => view.addDroppedFiles(event?.paths, c))
+    .when(Boolean(commandMenu(view, cx)), (el) => el.child(commandMenu(view, cx)))
     .when(Boolean(fileMenu(view, cx)), (el) => el.child(fileMenu(view, cx)))
     .when(Boolean(queueRows(view, cx)), (el) => el.child(queueRows(view, cx)))
     .child(card)

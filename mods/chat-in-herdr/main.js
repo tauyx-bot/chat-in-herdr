@@ -7,7 +7,7 @@ import { T, F, R, COLUMN, uiScale, applyTheme } from "./render/tokens.js";
 import { hasMath, mathParts, prose } from "./render/markdown.js";
 import { renderSidebar, AGENTS } from "./render/sidebar.js";
 import { timelineView } from "./render/timeline.js";
-import { renderComposer } from "./render/composer.js";
+import { renderComposer, commandsFor } from "./render/composer.js";
 import { renderCards } from "./render/cards.js";
 import { icon, iconBtn, linkBtn, menuShell, menuItem, popover, dot } from "./render/ui.js";
 import { Timeline } from "./render/vlist.js";
@@ -175,6 +175,8 @@ export default class ChatInHerdr extends View {
     this.recall = null;
     this.recallDraft = "";
     this.scrollMemory = {};
+    this.fileMenu = null;
+    this.commandMenu = null;
     this.search.on("change", () => {
       this.query = this.search.value();
       this.changed();
@@ -184,6 +186,7 @@ export default class ChatInHerdr extends View {
       this.checkTrigger();
       this.changed();
     });
+    this.composer.on("paste_other", (_event, cx) => this.pasteClipboardImage(cx));
     // Enter sends, Shift+Enter is a newline, Alt+Enter queues while the agent works,
     // and on an empty composer ↑ walks the prompts already sent in this session.
     cx.bind_keys([
@@ -812,6 +815,7 @@ export default class ChatInHerdr extends View {
     this.narrow = false;
     this.errorDetail = false;
     this.fileMenu = null;
+    this.commandMenu = null;
     this.fileSeq = 0;
     this.progress = null;
     this.progressOpen = false;
@@ -1049,12 +1053,22 @@ export default class ChatInHerdr extends View {
     }
   }
 
-  /** "@query" typed before the cursor opens the file picker for this session's project. */
+  /** "@query" opens the project file picker; a leading "/" opens the agent command menu. */
   checkTrigger() {
     const range = this.composer.selected_range ? this.composer.selected_range() : null;
     const text = String(this.composer.value() ?? "");
-    const at = range ? range.end : text.length;
-    const match = /(^|\s)@([^\s@]*)$/.exec(text.slice(0, at));
+    const at = range && Number(range.end) > 0 ? Number(range.end) : text.length;
+    const beforeCursor = text.slice(0, at);
+    const slash = /^\/([^\s]*)$/.exec(beforeCursor);
+    if (slash) {
+      if (this.fileMenu) this.fileMenu = null;
+      const items = commandsFor(this.activeAgent, slash[1]);
+      this.commandMenu = items.length ? { query: slash[1], start: 0, items } : null;
+      this.changed();
+      return;
+    }
+    if (this.commandMenu) this.commandMenu = null;
+    const match = /(^|\s)@([^\s@]*)$/.exec(beforeCursor);
     if (!match) {
       if (this.fileMenu) {
         this.fileMenu = null;
@@ -1083,6 +1097,39 @@ export default class ChatInHerdr extends View {
       .catch(() => {
         if (seq !== this.fileSeq || !this.fileMenu) return;
         this.fileMenu = { ...this.fileMenu, items: [] };
+        this.changed();
+      });
+  }
+
+  pickCommandMenuItem(item, cx) {
+    this.commandMenu = null;
+    this.setComposer("");
+    if (item.action === "plan") this.togglePlan(cx);
+    else if (item.action === "goal") this.toggleGoal(cx);
+    else if (item.action === "model") {
+      this.modelMenuOpen = true;
+      if (!this.models.length) this.loadModels(cx);
+    } else {
+      this.setComposer("/" + item.name + " ");
+    }
+    this.changed();
+  }
+
+  pasteClipboardImage(cx) {
+    const key = this.selectedKey;
+    if (!key || !this.ws) return;
+    this.request("attach.fromClipboard", {})
+      .then((out) => {
+        const path = out && out.path ? String(out.path) : "";
+        if (!path) throw new Error("剪贴板中没有图片");
+        const next = [...(this.attachmentDrafts[key] || []), path];
+        this.attachmentDrafts = { ...this.attachmentDrafts, [key]: next };
+        if (this.selectedKey === key) this.attachments = next;
+        this.error = null;
+        this.changed();
+      })
+      .catch((error) => {
+        this.error = messageOf(error);
         this.changed();
       });
   }
@@ -1170,7 +1217,8 @@ export default class ChatInHerdr extends View {
   }
 
   handleEscape(cx) {
-    if (this.fileMenu) {
+    if (this.commandMenu || this.fileMenu) {
+      this.commandMenu = null;
       this.fileMenu = null;
       this.changed();
       return;

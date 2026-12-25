@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { readdirSync } from "node:fs";
+import { mkdirSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Server } from "node:net";
@@ -40,6 +40,7 @@ import { EventBatcher } from "./event-batcher.js";
 import { listenTcp, type Peer, type PeerHandler } from "./peers.js";
 import { readBuildInfo } from "./build-info.js";
 import { renderMathBatch, type MathRequestItem } from "../../renderer/src/math.js";
+import { readClipboardImage } from "./clipboard.js";
 
 const PREVIEW_LIMIT = 120;
 
@@ -380,6 +381,17 @@ export class RuntimeServer {
           await new Promise((resolve) => setImmediate(resolve));
         }
         reply({ svgs });
+        return;
+      }
+      case "attach.fromClipboard": {
+        try {
+          const dir = join(this.stateDir, "attachments");
+          mkdirSync(dir, { recursive: true });
+          const path = await readClipboardImage(dir);
+          reply({ path });
+        } catch (error) {
+          fail("unavailable", error instanceof Error ? error.message : String(error));
+        }
         return;
       }
       case "files.search": {
