@@ -24,7 +24,13 @@ import { syncLocalHistory } from "../../storage/src/sync.js";
 import { HistoryStore } from "../../storage/src/history-store.js";
 import type { ProviderId } from "../../providers/src/types.js";
 import { readSessionPreview } from "../../history/src/preview.js";
-import { listMachines, readRemoteCodexHistory, readRemoteCodexPreview } from "../../history/src/remote.js";
+import {
+  listMachines,
+  readRemoteCodexHistory,
+  readRemoteCodexPreview,
+  readRemotePiHistory,
+  readRemotePiPreview,
+} from "../../history/src/remote.js";
 import { SessionManager } from "./sessions.js";
 import { renderMathBatch, type MathRequestItem } from "../../renderer/src/math.js";
 
@@ -226,8 +232,13 @@ export class RuntimeServer {
         if (machine === "local") this.ensureLocalHistory();
         else {
           try {
-            const remoteSessions = await readRemoteCodexHistory(await this.sessions.coreConnection(), machine);
-            this.history.replaceProfile(machine, "codex", remoteSessions);
+            const conn = await this.sessions.coreConnection();
+            if (!provider || provider === "codex") {
+              this.history.replaceProfile(machine, "codex", await readRemoteCodexHistory(conn, machine));
+            }
+            if (!provider || provider === "pi") {
+              this.history.replaceProfile(machine, "pi", await readRemotePiHistory(conn, machine));
+            }
           } catch (error) {
             fail("unavailable", error instanceof Error ? error.message : String(error));
             return;
@@ -289,6 +300,12 @@ export class RuntimeServer {
         } else if (session.provider === "codex" && session.path) {
           try {
             items = await readRemoteCodexPreview(await this.sessions.coreConnection(), machine, session.path, 120);
+          } catch (error) {
+            remoteError = error instanceof Error ? error.message : String(error);
+          }
+        } else if (session.provider === "pi" && session.path) {
+          try {
+            items = await readRemotePiPreview(await this.sessions.coreConnection(), machine, session.path, 120);
           } catch (error) {
             remoteError = error instanceof Error ? error.message : String(error);
           }

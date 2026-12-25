@@ -131,6 +131,112 @@ export async function readRemoteCodexPreview(
   return Array.isArray(payload.items) ? payload.items : [];
 }
 
+const REMOTE_PI_HISTORY_SCRIPT = `
+import os, json
+home = os.path.expanduser('~')
+root = os.path.join(home, '.pi', 'agent', 'sessions')
+rows = []
+for dirpath, _, files in os.walk(root):
+    for name in files:
+        if not name.endswith('.jsonl'): continue
+        path = os.path.join(dirpath, name)
+        try:
+            st = os.stat(path)
+            with open(path, 'rb') as f:
+                data = f.read(131072).decode('utf-8', 'replace')
+        except Exception:
+            continue
+        header = None; title = ''; first = ''; cwd = ''
+        for line in data.split('\\n'):
+            if not line.strip(): continue
+            try: e = json.loads(line)
+            except Exception: continue
+            if e.get('type') == 'session': header = e; cwd = str(e.get('cwd') or '')
+            elif e.get('type') == 'session_info' and e.get('name'): title = str(e.get('name'))
+            elif not first and e.get('type') == 'message' and (e.get('message') or {}).get('role') == 'user':
+                content = (e.get('message') or {}).get('content')
+                if isinstance(content, str): first = content
+                elif isinstance(content, list): first = ' '.join(str(b.get('text','')) for b in content if isinstance(b, dict) and b.get('type') == 'text')
+        if not header: continue
+        rows.append({'id': str(header.get('id') or name[:-6]), 'title': (title or first or header.get('id') or name)[:180], 'cwd': cwd, 'updatedAt': int(st.st_mtime * 1000), 'path': path})
+print(json.dumps({'home': home, 'rows': rows}))
+`;
+
+export async function readRemotePiHistory(conn: CoreConnection, machine: string): Promise<HistorySession[]> {
+  const result = await conn.request<any>(
+    "machine.exec",
+    { on: machine, argv: ["python3", "-c", REMOTE_PI_HISTORY_SCRIPT], timeout: 25 },
+    35_000,
+  );
+  if (result?.code !== 0) throw new Error("remote Pi history read failed");
+  const stdout = Buffer.from(result.stdout ?? "", "base64").toString("utf8");
+  const payload = JSON.parse(stdout) as { home?: string; rows?: any[] };
+  const home = payload.home ?? "/";
+  return (payload.rows ?? [])
+    .map((row) => {
+      const cwd = typeof row.cwd === "string" && row.cwd ? row.cwd : null;
+      const project = projectFromCwd(cwd, home);
+      return {
+        id: String(row.id),
+        provider: "pi" as const,
+        title: String(row.title || row.id).replace(/\s+/g, " ").trim().slice(0, 180),
+        cwd,
+        updatedAt: Number(row.updatedAt ?? 0),
+        pinned: false,
+        projectKey: project.projectKey,
+        projectName: project.projectName,
+        projectRank: 100000,
+        threadRank: null,
+        path: typeof row.path === "string" ? row.path : undefined,
+      };
+    })
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+const REMOTE_PI_PREVIEW_SCRIPT = `
+import json, os, sys
+path = sys.argv[1]; limit = int(sys.argv[2]); items = []
+try:
+    size = os.path.getsize(path); start = max(0, size - 4 * 1024 * 1024)
+    with open(path, 'rb') as f:
+        f.seek(start); text = f.read().decode('utf-8', 'replace')
+    if start > 0 and '\\n' in text: text = text.split('\\n', 1)[1]
+    for line in text.split('\\n'):
+        if not line.strip(): continue
+        try: e = json.loads(line)
+        except Exception: continue
+        if e.get('type') != 'message': continue
+        m = e.get('message') or {}; role = m.get('role')
+        if role not in ('user','assistant'): continue
+        content = m.get('content')
+        if isinstance(content, str):
+            if content: items.append({'id': role + '-' + str(len(items)), 'kind': role, 'text': content[:16000]})
+        elif isinstance(content, list):
+            for b in content:
+                if not isinstance(b, dict): continue
+                if b.get('type') == 'text' and isinstance(b.get('text'), str):
+                    items.append({'id': role + '-' + str(len(items)), 'kind': role, 'text': b['text'][:16000]})
+                elif b.get('type') == 'thinking' and isinstance(b.get('thinking'), str):
+                    items.append({'id': 'th-' + str(len(items)), 'kind': 'thinking', 'text': b['thinking'][:16000]})
+                elif b.get('type') == 'toolCall':
+                    items.append({'id': 'tl-' + str(len(items)), 'kind': 'tool', 'name': str(b.get('name') or 'tool'), 'text': json.dumps(b.get('arguments') or {})[:16000], 'status': 'completed'})
+except Exception as e:
+    print(json.dumps({'error': str(e)})); raise SystemExit(0)
+print(json.dumps({'items': items[-limit:]}))
+`;
+
+export async function readRemotePiPreview(conn: CoreConnection, machine: string, path: string, limit = 120): Promise<PreviewItem[]> {
+  const result = await conn.request<any>(
+    "machine.exec",
+    { on: machine, argv: ["python3", "-c", REMOTE_PI_PREVIEW_SCRIPT, path, String(limit)], timeout: 25 },
+    35_000,
+  );
+  if (result?.code !== 0) throw new Error("remote Pi preview read failed");
+  const payload = JSON.parse(Buffer.from(result.stdout ?? "", "base64").toString("utf8")) as { error?: string; items?: PreviewItem[] };
+  if (payload.error) throw new Error(payload.error);
+  return Array.isArray(payload.items) ? payload.items : [];
+}
+
 export async function listMachines(conn: CoreConnection): Promise<Array<{ name: string; label: string; state?: string }>> {
   const result = await conn.request<any>("machine.list", {}, 15_000);
   const rows: any[] = Array.isArray(result?.machines) ? result.machines : [];
