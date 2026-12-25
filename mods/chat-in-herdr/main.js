@@ -548,7 +548,7 @@ export default class ChatInHerdr extends View {
     const parts = mathParts(text);
     if (!parts.some((part) => part.kind === "math")) return this.markdown(`cip-md-${item.id}`, text);
     let n = 0;
-    return v_flex().min_w(0).gap(6).children(
+    return v_flex().w_full().min_w(0).gap(6).children(
       parts.map((part) => {
         if (part.kind === "math") {
           return div()
@@ -1186,6 +1186,7 @@ export default class ChatInHerdr extends View {
         .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.dim).child(String(item.text ?? "").slice(0, 240)));
     }
     return div()
+      .w_full()
       .min_w(0)
       .text_size(14)
       .text_color(t.foreground)
@@ -1194,7 +1195,7 @@ export default class ChatInHerdr extends View {
 
   markdown(id, text) {
     try {
-      return TextView.markdown(id, text || " ").selectable(true);
+      return TextView.markdown(id, text || " ").selectable(true).w_full();
     } catch {
       return div().text_size(14).line_height("23px").child(text);
     }
@@ -1300,6 +1301,7 @@ export default class ChatInHerdr extends View {
 
     return v_flex()
       .flex_1()
+      .min_w(0)
       .min_h(0)
       .h_full()
       .child(
@@ -1310,7 +1312,7 @@ export default class ChatInHerdr extends View {
           .items_center()
           .border_b(1)
           .border_color(t.border)
-          .child(div().flex_1().min_w(0).text_size(14).font_medium().child(String(session.title || session.id)))
+          .child(div().flex_1().min_w(0).overflow_hidden().whitespace_nowrap().truncate().text_size(14).font_medium().child(String(session.title || session.id)))
           .child(div().text_size(11).text_color(badgeColor).child(statusLabel(status)))
           .when(!connected, (el) => el.child(this.button("cip-connect", "连接", () => this.connectSelected(cx), false, t)))
           .child(this.button("cip-refresh", "刷新", () => this.refresh(cx), false, t)),
@@ -1319,6 +1321,7 @@ export default class ChatInHerdr extends View {
         v_flex()
           .id("cip-timeline")
           .flex_1()
+          .w_full()
           .min_h(0)
           .overflow_y_scrollbar()
           .px(20)
@@ -1453,6 +1456,6 @@ export default class ChatInHerdr extends View {
           .child(div().text_size(11).text_color(ready ? t.muted : this.state === "error" ? (t.blocked ?? "#d14343") : t.dim).child(ready ? "已连接" : this.detail)),
       )
       .when(this.state === "error", (el) => el.child(div().px(16).py(10).text_size(12).text_color(t.blocked ?? "#d14343").child(this.error || "Runtime 连接失败")))
-      .child(h_flex().flex_1().min_h(0).child(this.sidebar(cx, t)).child(this.rightPanel(cx, t)));
+      .child(h_flex().flex_1().min_w(0).min_h(0).child(this.sidebar(cx, t)).child(this.rightPanel(cx, t)));
   }
 }
