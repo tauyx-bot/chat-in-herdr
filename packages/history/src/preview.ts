@@ -12,6 +12,38 @@ export interface PreviewItem {
   text: string;
   name?: string;
   status?: string;
+  category?: string;
+  detail?: string;
+  exitCode?: number;
+  durationMs?: number;
+  output?: string;
+  time?: number;
+}
+
+function toolCategory(name: string): string {
+  const n = name.toLowerCase();
+  if (/bash|shell|exec|command|terminal|powershell|cmd\b/.test(n)) return "command";
+  if (/edit|write|patch|apply|create_file|replace|insert|delete_file/.test(n)) return "edit";
+  if (/read|view|open_file|cat\b|get_file/.test(n)) return "read";
+  if (/grep|search|find|glob|list_dir/.test(n)) return "search";
+  if (/web|fetch|http|browse/.test(n)) return "web";
+  return "unknown";
+}
+
+function toolDetail(args: unknown): string {
+  let value: any = args;
+  if (typeof args === "string") {
+    try {
+      value = JSON.parse(args);
+    } catch {
+      return String(args).replace(/\s+/g, " ").trim().slice(0, 160);
+    }
+  }
+  if (!value || typeof value !== "object") return "";
+  const pick = value.command ?? value.cmd ?? value.path ?? value.file_path ?? value.file ?? value.query ?? value.pattern;
+  if (typeof pick === "string") return pick.replace(/\s+/g, " ").trim().slice(0, 160);
+  if (Array.isArray(pick)) return pick.map(String).join(" ").replace(/\s+/g, " ").trim().slice(0, 160);
+  return "";
 }
 
 const MAX_TEXT = 16_000;
@@ -73,19 +105,26 @@ export function previewCodex(session: HistorySession, limit = 120): PreviewItem[
     }
     if (record.type !== "response_item") continue;
     const payload = record.payload ?? {};
+    const time = Date.parse(String(record.timestamp ?? "")) || undefined;
+    const at = time ? { time } : {};
     if (payload.type === "message" && (payload.role === "user" || payload.role === "assistant")) {
       const value = clip(blocksText(payload.content));
-      if (value) items.push({ id: String(payload.id ?? `m${items.length}`), kind: payload.role, text: value });
+      if (value) items.push({ id: String(payload.id ?? `m${items.length}`), kind: payload.role, text: value, ...at });
     } else if (payload.type === "reasoning") {
       const summary = blocksText(payload.summary);
-      if (summary) items.push({ id: String(payload.id ?? `r${items.length}`), kind: "thinking", text: clip(summary) });
+      if (summary) items.push({ id: String(payload.id ?? `r${items.length}`), kind: "thinking", text: clip(summary), ...at });
     } else if (payload.type === "function_call" || payload.type === "custom_tool_call") {
+      const name = String(payload.name ?? "tool");
+      const args = payload.arguments ?? payload.input ?? "";
       items.push({
         id: String(payload.call_id ?? payload.id ?? `t${items.length}`),
         kind: "tool",
-        name: String(payload.name ?? "tool"),
-        text: clip(String(payload.arguments ?? payload.input ?? "")),
+        name,
+        category: toolCategory(name),
+        detail: toolDetail(args),
+        text: clip(String(args)),
         status: "completed",
+        ...at,
       });
     }
   }
@@ -108,21 +147,27 @@ export function previewPi(session: HistorySession, limit = 120): PreviewItem[] {
     if (entry.type !== "message" || !entry.message) continue;
     const role = entry.message.role;
     if (role !== "user" && role !== "assistant") continue;
+    const time = Date.parse(String(entry.timestamp ?? "")) || undefined;
+    const at = time ? { time } : {};
     const content = entry.message.content;
     if (Array.isArray(content)) {
       for (const [index, block] of content.entries()) {
         if (!block || typeof block !== "object") continue;
         if (block.type === "text" && typeof block.text === "string") {
-          items.push({ id: `${role}-${items.length}-${index}`, kind: role, text: clip(block.text) });
+          items.push({ id: `${role}-${items.length}-${index}`, kind: role, text: clip(block.text), ...at });
         } else if (block.type === "thinking" && typeof block.thinking === "string") {
-          items.push({ id: `${role}-${items.length}-${index}`, kind: "thinking", text: clip(block.thinking) });
+          items.push({ id: `${role}-${items.length}-${index}`, kind: "thinking", text: clip(block.thinking), ...at });
         } else if (block.type === "toolCall") {
+          const name = String(block.name ?? "tool");
           items.push({
             id: `${role}-${items.length}-${index}`,
             kind: "tool",
-            name: String(block.name ?? "tool"),
+            name,
+            category: toolCategory(name),
+            detail: toolDetail(block.arguments),
             text: clip(JSON.stringify(block.arguments ?? {})),
             status: "completed",
+            ...at,
           });
         } else if (block.type === "toolResult") {
           items.push({

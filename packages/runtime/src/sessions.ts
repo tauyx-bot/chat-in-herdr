@@ -357,6 +357,7 @@ export class SessionManager {
         live.toolsStarted.set(id, Date.now());
         live.activeAssistantId = null;
         live.activeThinkingId = null;
+        const toolName = String(event.name ?? "tool");
         this.broadcast({
           t: "event",
           event: "session.item",
@@ -364,8 +365,10 @@ export class SessionManager {
           item: {
             id,
             kind: "tool",
-            name: String(event.name ?? "tool"),
-            text: clipText(typeof event.args === "string" ? event.args : JSON.stringify(event.args ?? {})),
+            name: toolName,
+            category: this.categorize(toolName),
+            detail: this.toolDetail(toolName, event.args),
+            text: typeof event.args === "string" ? event.args : JSON.stringify(event.args ?? {}),
             status: "running",
           },
         });
@@ -408,6 +411,7 @@ export class SessionManager {
             id,
             kind: "tool",
             name: String(event.name ?? "tool"),
+            category: this.categorize(String(event.name ?? "tool")),
             status,
             ...(status !== "running" && started ? { durationMs: Date.now() - started } : {}),
           },
@@ -475,6 +479,34 @@ export class SessionManager {
     }
   }
 
+  /** One of command / edit / read / search / web / unknown, from the tool's name or kind. */
+  private categorize(name: string): string {
+    const n = name.toLowerCase();
+    if (/bash|shell|exec|command|terminal|powershell|cmd\b/.test(n)) return "command";
+    if (/edit|write|patch|apply|create_file|replace|insert|delete_file/.test(n)) return "edit";
+    if (/read|view|open_file|cat\b|get_file/.test(n)) return "read";
+    if (/grep|search|find|glob|list_dir/.test(n)) return "search";
+    if (/web|fetch|http|browse/.test(n)) return "web";
+    return "unknown";
+  }
+
+  /** Short one-line detail for a tool row: the command, the file, the query… */
+  private toolDetail(name: string, args: unknown): string {
+    let value: any = args;
+    if (typeof args === "string") {
+      try {
+        value = JSON.parse(args);
+      } catch {
+        return String(args).replace(/\s+/g, " ").trim().slice(0, 160);
+      }
+    }
+    if (!value || typeof value !== "object") return "";
+    const pick = value.command ?? value.cmd ?? value.path ?? value.file_path ?? value.file ?? value.query ?? value.pattern ?? value.url ?? value.prompt;
+    if (typeof pick === "string") return pick.replace(/\s+/g, " ").trim().slice(0, 160);
+    if (Array.isArray(pick)) return pick.map(String).join(" ").replace(/\s+/g, " ").trim().slice(0, 160);
+    return "";
+  }
+
   /** Codex app-server item → our tool item, or null for items rendered elsewhere. */
   private codexToolItem(raw: unknown, started: boolean): Record<string, unknown> | null {
     if (!raw || typeof raw !== "object") return null;
@@ -490,18 +522,32 @@ export class SessionManager {
     if (typeof item.exitCode === "number") out.exitCode = item.exitCode;
     if (type === "commandExecution") {
       out.name = "命令";
+      out.category = "command";
       out.text = clipText(String(item.command ?? ""));
+      out.detail = String(item.command ?? "").replace(/\s+/g, " ").trim().slice(0, 160);
+      if (typeof item.cwd === "string" && item.cwd) out.cwd = item.cwd;
       if (typeof item.aggregatedOutput === "string" && item.aggregatedOutput) out.output = clipText(item.aggregatedOutput);
       return out;
     }
     if (type === "fileChange") {
       out.name = "文件修改";
+      out.category = "edit";
       const changes = Array.isArray(item.changes) ? item.changes : [];
       const paths = changes.map((c: any) => String(c?.path ?? c?.file ?? "")).filter(Boolean);
       out.text = paths.length ? paths.join("\n") : JSON.stringify(changes).slice(0, 2000);
+      out.changes = changes
+        .filter((c: any) => c && typeof c === "object")
+        .slice(0, 30)
+        .map((c: any) => ({
+          path: String(c.path ?? c.file ?? ""),
+          ...(typeof c.kind === "string" ? { kind: c.kind } : {}),
+          ...(typeof c.diff === "string" ? { diff: c.diff.slice(0, 8000) } : {}),
+        }));
+      out.detail = paths.length > 1 ? `${paths.length} 个文件` : paths[0] ?? "";
       return out;
     }
     if (type === "mcpToolCall") {
+      out.category = "unknown";
       out.name = String(item.tool ?? item.name ?? "MCP 工具");
       out.text = clipText(JSON.stringify(item.arguments ?? {}));
       if (item.error) {
@@ -514,7 +560,9 @@ export class SessionManager {
     }
     if (type === "webSearch") {
       out.name = "网络搜索";
+      out.category = "web";
       out.text = String(item.query ?? "");
+      out.detail = String(item.query ?? "").slice(0, 160);
       return out;
     }
     out.name = type || "工具";

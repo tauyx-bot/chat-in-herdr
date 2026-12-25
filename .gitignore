@@ -4,3 +4,4 @@ dist/
 *.tmp
 mods/*/gpui-kit.d.ts
 mods/*/jsconfig.json
+mods/*/render/gpui-kit.d.ts

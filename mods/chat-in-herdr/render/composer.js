@@ -3,7 +3,7 @@
 import { div } from "gpui-kit";
 import { h_flex, v_flex, Input, Textarea } from "gpui-base";
 import { T, F, R, COLUMN, fileName } from "./tokens.js";
-import { icon, spinner, menuShell, menuItem, popover } from "./ui.js";
+import { icon, spinner, menuShell, menuItem, popover, linkBtn } from "./ui.js";
 
 export const AGENT_CAPS = {
   codex: { models: true, thinking: true, permission: true, plan: true, goal: true },
@@ -297,6 +297,32 @@ function toolbar(view, cx) {
 }
 
 /** The composer card plus the quiet caption line below it. */
+function queueRows(view, cx) {
+  const state = view.stateByKey && view.stateByKey[view.selectedKey];
+  const queue = state && Array.isArray(state.queue) ? state.queue : [];
+  if (!queue.length) return null;
+  return v_flex()
+    .w_full()
+    .gap(2)
+    .pb(6)
+    .children(
+      queue.map((entry) =>
+        h_flex()
+          .h(28)
+          .px(8)
+          .gap(4)
+          .items_center()
+          .rounded(R.sm)
+          .bg(T.control)
+          .child(icon("clock", 12, T.ink3))
+          .child(div().flex_1().min_w(0).truncate().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink2).child(String(entry.text || "")))
+          .child(linkBtn(`q-edit-${entry.id}`, "编辑", (c) => view.editQueued(entry.id, String(entry.text || ""), c), T.ink3))
+          .child(linkBtn(`q-now-${entry.id}`, "优先", (c) => view.queueAction("promote", entry.id, undefined, c), T.ink3))
+          .child(linkBtn(`q-del-${entry.id}`, "删除", (c) => view.queueAction("remove", entry.id, undefined, c), T.ink3)),
+      ),
+    );
+}
+
 export function renderComposer(view, cx) {
   const attachments = (view.attachments || []).length;
   const card = v_flex()
@@ -333,6 +359,7 @@ export function renderComposer(view, cx) {
     .on_action("cih_queue", (_e, c) => view.queueCurrent(c))
     .on_action("cih_recall_prev", (_e, c) => view.recallHistory(-1, c))
     .on_action("cih_recall_next", (_e, c) => view.recallHistory(1, c))
+    .when(Boolean(queueRows(view, cx)), (el) => el.child(queueRows(view, cx)))
     .child(card)
     .child(
           h_flex()

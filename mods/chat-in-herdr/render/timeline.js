@@ -40,7 +40,7 @@ export function buildRows(view) {
       // One row per block: a streaming answer only rewrites its last block's row.
       const blocks = parseBlocks(item);
       if (!blocks.length) rows.push({ id: `b:${item.id}:0`, kind: "block", item, block: { type: "prose", text: "" }, bi: 0, first: true });
-      blocks.forEach((block, bi) => rows.push({ id: `b:${item.id}:${bi}`, kind: "block", item, block, bi, first: bi === 0 }));
+      blocks.forEach((block, bi) => rows.push({ id: `b:${item.id}:${bi}`, kind: "block", item, block, bi, first: bi === 0, last: bi === blocks.length - 1 }));
       i++;
       continue;
     }
@@ -131,21 +131,16 @@ function codeCard(view, item, idPrefix, block) {
   return v_flex()
     .w_full()
     .min_w(0)
-    .rounded(R.md)
-    .bg(T.block)
-    .border_1()
-    .border_color(T.line1)
-    .overflow_hidden()
     .child(
       h_flex()
-        .h(30)
+        .h(28)
         .px(6)
-        .pl(12)
+        .pl(2)
         .items_center()
         .child(div().flex_1().text_size(11).line_height("18px").text_color(T.ink3).child(block.lang || "code"))
         .child(linkBtn(`cc-${key}`, copied ? "已复制" : "复制", (cx) => view.copyText(key, block.code, cx), copied ? T.green : T.ink3)),
     )
-    .child(div().w_full().min_w(0).px(4).pb(4).text_size(F.code).line_height(`${F.codeLh}px`).child(body))
+    .child(div().w_full().min_w(0).text_size(F.code).line_height(`${F.codeLh}px`).child(body))
     .when(total > CODE_CAP && !expanded, (el) =>
       el.child(h_flex().px(4).child(linkBtn(`cm-${key}`, `展开全部 ${total} 行`, (cx) => view.toggleCode(key, cx), T.ink3))),
     )
@@ -194,8 +189,39 @@ function assistantRow(view, row) {
     );
 }
 
-function assistantBlockRow(view, row) {
-  const { item, block, bi, first } = row;
+function formatClock(ms) {
+  const value = Number(ms);
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+}
+
+function previousUserText(view, item) {
+  const index = view.items.findIndex((entry) => entry.id === item.id);
+  for (let i = index - 1; i >= 0; i--) {
+    const entry = view.items[i];
+    if (entry && entry.kind === "user" && entry.text) return String(entry.text);
+  }
+  return "";
+}
+
+function assistantActions(view, item) {
+  const key = `copy-a-${item.id}`;
+  const clock = formatClock(item.time);
+  const retry = previousUserText(view, item);
+  return h_flex()
+    .h(28)
+    .gap(4)
+    .items_center()
+    .child(linkBtn(key, view.copied === key ? "已复制" : "复制", (c) => view.copyText(key, String(item.text ?? ""), c), T.ink3))
+    .when(Boolean(retry), (el) => el.child(linkBtn(`retry-${item.id}`, "重试", (c) => view.retryText(retry, c), T.ink3)))
+    .when(Boolean(clock), (el) => el.child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.caption).child(clock)));
+}
+
+function assistantBlockRow(view, row, lastAssistantId) {
+  const { item, block, bi, first, last } = row;
+  const tail = last && item.id === lastAssistantId ? assistantActions(view, item) : null;
   return h_flex()
     .w_full()
     .justify_center()
@@ -207,7 +233,8 @@ function assistantBlockRow(view, row) {
         .min_w(0)
         .px(24)
         .gap(2)
-        .children(blockNodes(view, item, block, `a-${item.id}`, bi)),
+        .children(blockNodes(view, item, block, `a-${item.id}`, bi))
+        .when(Boolean(tail), (el) => el.child(tail)),
     );
 }
 
@@ -235,12 +262,63 @@ function noticeRow(view, row) {
 function processSummary(group) {
   const tools = group.filter((x) => x.kind === "tool");
   const thinking = group.length - tools.length;
-  const dur = tools.reduce((sum, t) => sum + (Number(t.durationMs) || 0), 0);
   if (!tools.length) return "思考过程";
-  let text = `已运行 ${tools.length} 条命令`;
+  const running = tools.find((t) => t.status === "running");
+  if (running) return `正在运行${running.detail ? " " + running.detail : ""}`;
+  const counts = { command: 0, edit: 0, read: 0, search: 0, web: 0, unknown: 0 };
+  for (const tool of tools) {
+    const category = tool.category in counts ? tool.category : "unknown";
+    counts[category] += 1;
+  }
+  const parts = [];
+  if (counts.read) parts.push(`读取 ${counts.read} 个文件`);
+  if (counts.edit) parts.push(`修改 ${counts.edit} 处`);
+  if (counts.command) parts.push(`运行 ${counts.command} 条命令`);
+  if (counts.search) parts.push(`搜索 ${counts.search} 次`);
+  if (counts.web) parts.push(`联网 ${counts.web} 次`);
+  if (counts.unknown) parts.push(`调用 ${counts.unknown} 个工具`);
+  let text = parts.join("，") || "已运行工具";
+  const dur = tools.reduce((sum, t) => sum + (Number(t.durationMs) || 0), 0);
   if (dur > 0) text += ` · ${fmtDur(dur)}`;
+  const failed = tools.filter((t) => t.status === "error" || (typeof t.exitCode === "number" && t.exitCode !== 0)).length;
+  if (failed) text += ` · ${failed} 步失败`;
   if (thinking) text += " · 含思考";
   return text;
+}
+
+const TOOL_ICON = { command: "terminal", edit: "file-text", read: "file-text", search: "search", web: "info", unknown: "wrench" };
+const TOOL_LABEL = { command: "运行了命令", edit: "修改了文件", read: "读取了文件", search: "搜索了内容", web: "联网查询", unknown: "" };
+
+function toolLabel(item) {
+  const category = item.category in TOOL_LABEL ? item.category : "unknown";
+  return TOOL_LABEL[category] || String(item.name || "工具");
+}
+
+function diffBlock(id, diff) {
+  const lines = String(diff).split("\n").slice(0, 200);
+  return v_flex()
+    .w_full()
+    .min_w(0)
+    .my(2)
+    .py(4)
+    .rounded(R.sm)
+    .bg(T.block)
+    .border_1()
+    .border_color(T.line1)
+    .overflow_hidden()
+    .children(
+      lines.map((line) =>
+        div()
+          .h(F.codeLh)
+          .px(10)
+          .whitespace_nowrap()
+          .font_family(monoFont())
+          .text_size(F.code)
+          .line_height(`${F.codeLh}px`)
+          .text_color(line.startsWith("+") ? T.green : line.startsWith("-") ? T.red : T.ink2)
+          .child(line.length ? line : " "),
+      ),
+    );
 }
 
 function thinkingRow(item) {
@@ -249,8 +327,9 @@ function thinkingRow(item) {
 }
 
 function toolTitle(item) {
-  const name = String(item.name || "工具");
-  const arg = String(item.text ?? "").replace(/\s+/g, " ").trim();
+  const name = toolLabel(item);
+  const raw = item.detail ?? (item.category === "unknown" ? item.text : "");
+  const arg = String(raw ?? "").replace(/\s+/g, " ").trim();
   return { name, arg };
 }
 
@@ -271,7 +350,7 @@ function toolRow(view, item) {
     .cursor_pointer()
     .hover((s) => s.bg(T.hover))
     .on_click((_e, cx) => view.toggleTool(key, cx))
-    .child(icon(item.name === "命令" || item.name === "bash" ? "terminal" : "wrench", 13, T.ink3))
+    .child(icon(TOOL_ICON[item.category in TOOL_ICON ? item.category : "unknown"] || "wrench", 13, T.ink3))
     .child(div().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink2).child(name))
     .when(Boolean(arg), (el) =>
       el.child(div().flex_1().min_w(0).whitespace_nowrap().truncate().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.caption).child(arg)),
@@ -283,7 +362,22 @@ function toolRow(view, item) {
     .child(icon(open ? "chevron-down" : "chevron-right", 12, T.caption));
   const nodes = [head];
   if (open) {
-    nodes.push(detailBlock(`td-${item.id}-args`, "参数", String(item.text ?? "")));
+    if (item.category === "command") {
+      if (item.text) nodes.push(detailBlock(`td-${item.id}-cmd`, item.cwd ? `命令 · ${item.cwd}` : "命令", String(item.text)));
+    } else if (item.category !== "edit") {
+      nodes.push(detailBlock(`td-${item.id}-args`, "参数", String(item.text ?? "")));
+    }
+    if (Array.isArray(item.changes) && item.changes.length) {
+      for (const [i, change] of item.changes.entries()) {
+        nodes.push(
+          h_flex().gap(6).items_center().px(2).pt(4)
+            .child(icon("file-text", 12, T.ink3))
+            .child(div().flex_1().min_w(0).truncate().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink).child(String(change.path || "")))
+            .when(Boolean(change.kind), (el) => el.child(div().text_size(F.cap).text_color(T.caption).child(String(change.kind)))),
+        );
+        if (change.diff) nodes.push(diffBlock(`td-${item.id}-diff-${i}`, change.diff));
+      }
+    }
     if (item.output) nodes.push(detailBlock(`td-${item.id}-out`, failed ? `输出 · 退出码 ${item.exitCode ?? ""}`.trim() : "输出", String(item.output)));
   }
   return v_flex().w_full().min_w(0).children(nodes);
@@ -335,7 +429,7 @@ function processRow(view, row) {
   return v_flex().w_full().min_w(0).children(nodes);
 }
 
-function renderRow(view, row) {
+function renderRow(view, row, lastAssistantId) {
   if (row.kind === "earlier") {
     return h_flex().w_full().justify_center().pt(10).child(
       h_flex().w_full().max_w(COLUMN).px(24).justify_center().child(
@@ -353,7 +447,7 @@ function renderRow(view, row) {
           : row.kind === "error"
             ? noticeRow(view, row)
             : row.kind === "block"
-              ? assistantBlockRow(view, row)
+              ? assistantBlockRow(view, row, lastAssistantId)
               : assistantRow(view, row);
   return div().w_full().min_w(0).child(inner);
 }
@@ -371,5 +465,12 @@ export function timelineView(view) {
     );
   }
   const rows = buildRows(view);
-  return view.timeline.view(rows, (row) => renderRow(view, row), { thumb: T.line3 });
+  let lastAssistantId = null;
+  for (let i = view.items.length - 1; i >= 0; i--) {
+    if (view.items[i].kind === "assistant") {
+      lastAssistantId = view.items[i].id;
+      break;
+    }
+  }
+  return view.timeline.view(rows, (row) => renderRow(view, row, lastAssistantId), { thumb: T.line3 });
 }

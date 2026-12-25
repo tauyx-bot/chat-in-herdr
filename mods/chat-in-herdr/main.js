@@ -901,6 +901,43 @@ export default class ChatInHerdr extends View {
     });
   }
 
+  retryText(text, cx) {
+    if (!this.selected || !this.ws) return;
+    const session = this.selected;
+    const clientId = `r-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
+    this.timeline.toBottom();
+    this.request("session.send", {
+      machine: session.machine || this.activeMachine,
+      provider: session.provider,
+      sessionId: session.id,
+      text: String(text ?? ""),
+      attachments: [],
+      clientId,
+    })
+      .then(() => this.changed())
+      .catch((error) => {
+        this.error = messageOf(error);
+        this.changed();
+      });
+  }
+
+  queueAction(action, id, text, cx) {
+    if (!this.selectedKey || !this.ws) return;
+    const extra = { key: this.selectedKey, action, id };
+    if (text !== undefined) extra.text = text;
+    this.request("session.queue", extra)
+      .then(() => this.changed())
+      .catch((error) => {
+        this.error = messageOf(error);
+        this.changed();
+      });
+  }
+
+  editQueued(id, text, cx) {
+    this.setComposer(text);
+    this.queueAction("remove", id, undefined, cx);
+  }
+
   composerContext() {
     return String(this.composer.value() ?? "").trim() ? "cih-composer" : "cih-empty";
   }
