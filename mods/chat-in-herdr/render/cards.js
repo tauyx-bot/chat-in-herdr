@@ -3,7 +3,7 @@
 import { div } from "gpui-kit";
 import { h_flex, v_flex, Input } from "gpui-base";
 import { T, F, R, COLUMN } from "./tokens.js";
-import { icon, primaryBtn, softBtn, linkBtn, spinner, menuShell, menuItem, popover } from "./ui.js";
+import { icon, primaryBtn, softBtn, linkBtn, spinner, menuShell, menuItem, popover, tabIndex, isActivationKey } from "./ui.js";
 import { prose } from "./markdown.js";
 
 function detailBox(id, text) {
@@ -113,6 +113,7 @@ function questionsCard(view, ask, cx) {
       nodes.push(
         h_flex()
           .id(`cip-ask-q-${view.askIndex}-${index}`)
+          .tab_index(tabIndex(`cip-ask-q-${view.askIndex}-${index}`))
           .gap(10)
           .items_start()
           .p(10)
@@ -121,6 +122,7 @@ function questionsCard(view, ask, cx) {
           .when(on, (el) => el.bg(T.blueSoft))
           .hover((s) => s.bg(on ? T.blueSoft : T.hover))
           .on_click((_e, c) => view.toggleAskOption(question, label, c))
+          .on_key_down((e, c) => { if (isActivationKey(e)) { view.toggleAskOption(question, label, c); c.stop_propagation(); } })
           .child(div().pt(1).child(question.multiSelect ? checkbox(on) : radio(on)))
           .child(
             v_flex()

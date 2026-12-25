@@ -3,7 +3,7 @@
 import { div } from "gpui-kit";
 import { h_flex, v_flex, Input, Textarea } from "gpui-base";
 import { T, F, R, COLUMN, fileName } from "./tokens.js";
-import { icon, spinner, menuShell, menuItem, popover, linkBtn } from "./ui.js";
+import { icon, spinner, menuShell, menuItem, popover, linkBtn, tabIndex, isActivationKey } from "./ui.js";
 
 export const AGENT_CAPS = {
   codex: { models: true, thinking: true, permission: true, plan: true, goal: true },
@@ -75,6 +75,7 @@ function thinkingLevels(view) {
 function chip(id, label, opts = {}) {
   return h_flex()
     .id(id)
+    .tab_index(tabIndex(id))
     .h(28)
     .px(8)
     .gap(4)
@@ -84,7 +85,7 @@ function chip(id, label, opts = {}) {
     .when(opts.active, (el) => el.bg(T.blueSoft))
     .when(opts.warn, (el) => el.bg(T.warnSoft))
     .hover((s) => s.bg(opts.active ? T.blueSoft : opts.warn ? T.warnSoft : T.hover))
-    .when(Boolean(opts.onClick), (el) => el.on_click((_e, cx) => opts.onClick(cx)))
+    .when(Boolean(opts.onClick), (el) => el.on_click((_e, cx) => opts.onClick(cx)).on_key_down((e, cx) => { if (isActivationKey(e)) { opts.onClick(cx); cx.stop_propagation(); } }))
     .when(Boolean(opts.icon), (el) => el.child(icon(opts.icon, 14, opts.warn ? T.amber : opts.active ? T.blue : T.ink3)))
     .child(
       div()
@@ -118,6 +119,7 @@ function attachmentChips(view, cx) {
     (view.attachments || []).map((path, index) =>
       h_flex()
         .id(`cip-att-${index}`)
+        .tab_index(tabIndex(`cip-att-${index}`))
         .h(24)
         .px(8)
         .gap(4)
@@ -127,6 +129,7 @@ function attachmentChips(view, cx) {
         .cursor_pointer()
         .hover((s) => s.bg(T.hover))
         .on_click((_e, c) => view.removeAttachment(index, c))
+        .on_key_down((e, c) => { if (isActivationKey(e)) { view.removeAttachment(index, c); c.stop_propagation(); } })
         .child(icon("image", 12, T.ink3))
         .child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink2).child(fileName(path)))
         .child(icon("x", 10, T.ink3)),

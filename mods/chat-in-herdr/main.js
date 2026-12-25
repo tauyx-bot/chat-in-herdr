@@ -9,7 +9,7 @@ import { renderSidebar, AGENTS } from "./render/sidebar.js";
 import { timelineView } from "./render/timeline.js";
 import { renderComposer, commandsFor } from "./render/composer.js";
 import { renderCards } from "./render/cards.js";
-import { icon, iconBtn, linkBtn, menuShell, menuItem, popover, dot, primaryBtn } from "./render/ui.js";
+import { icon, iconBtn, linkBtn, menuShell, menuItem, popover, dot, primaryBtn, tabIndex, isActivationKey } from "./render/ui.js";
 import { renderGallery } from "./render/components.js";
 import { Timeline } from "./render/vlist.js";
 import { DraftBook } from "./drafts.js";
@@ -2076,9 +2076,10 @@ export default class ChatInHerdr extends View {
                 v_flex().w_full().gap(4).pt(8).children(
                   [div().px(4).text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.caption).child("最近项目")].concat(
                     recent.map((project) =>
-                      h_flex().id(`cip-empty-project-${project.key}`).h(32).px(8).gap(6).items_center().rounded(R.sm).cursor_pointer()
+                      h_flex().id(`cip-empty-project-${project.key}`).tab_index(tabIndex(`cip-empty-project-${project.key}`)).h(32).px(8).gap(6).items_center().rounded(R.sm).cursor_pointer()
                         .hover((s) => s.bg(T.hover))
                         .on_click((_e, c) => this.newSession(project.key, c))
+                        .on_key_down((e, c) => { if (isActivationKey(e)) { this.newSession(project.key, c); c.stop_propagation(); } })
                         .child(icon("folder", 14, T.ink3))
                         .child(div().flex_1().min_w(0).truncate().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink2).child(String(project.name || "未命名项目"))),
                     ),

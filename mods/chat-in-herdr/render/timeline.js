@@ -4,7 +4,7 @@ import { div, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { T, F, R, COLUMN, monoFont } from "./tokens.js";
 import { hasMath, mathParts, prose, splitBlocks } from "./markdown.js";
-import { icon, spinner, linkBtn, dot } from "./ui.js";
+import { icon, spinner, linkBtn, dot, tabIndex, isActivationKey } from "./ui.js";
 
 const CODE_CAP = 30;
 const CODE_MAX = 600;
@@ -394,6 +394,7 @@ function toolRow(view, item) {
   const dur = fmtDur(Number(item.durationMs) || 0);
   const head = h_flex()
     .id(`td-${item.id}`)
+    .tab_index(tabIndex(`td-${item.id}`))
     .h(28)
     .px(6)
     .gap(6)
@@ -402,6 +403,7 @@ function toolRow(view, item) {
     .cursor_pointer()
     .hover((s) => s.bg(T.hover))
     .on_click((_e, cx) => view.toggleTool(key, cx))
+    .on_key_down((e, cx) => { if (isActivationKey(e)) { view.toggleTool(key, cx); cx.stop_propagation(); } })
     .child(icon(TOOL_ICON[item.category in TOOL_ICON ? item.category : "unknown"] || "wrench", 13, T.ink3))
     .child(div().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink2).child(name))
     .when(Boolean(arg), (el) =>
@@ -520,6 +522,7 @@ function processRow(view, row) {
   const failed = tools.some((t) => t.status === "error" || (typeof t.exitCode === "number" && t.exitCode !== 0));
   const head = h_flex()
     .id(`ph-${row.key}`)
+    .tab_index(tabIndex(`ph-${row.key}`))
     .h(30)
     .px(6)
     .gap(6)
@@ -528,6 +531,7 @@ function processRow(view, row) {
     .cursor_pointer()
     .hover((s) => s.bg(T.hover))
     .on_click((_e, cx) => view.toggleProcess(row.key, cx))
+    .on_key_down((e, cx) => { if (isActivationKey(e)) { view.toggleProcess(row.key, cx); cx.stop_propagation(); } })
     .child(icon(row.open ? "chevron-down" : "chevron-right", 12, T.caption))
     .when(running, (el) => el.child(spinner(12, T.blue)))
     .child(div().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink2).child(processSummary(row.group, view)))

@@ -3,7 +3,7 @@
 import { div } from "gpui-kit";
 import { h_flex, v_flex, Input } from "gpui-base";
 import { T, F, R } from "./tokens.js";
-import { icon, iconBtn, linkBtn, menuShell, menuItem, popover, dot, spinner } from "./ui.js";
+import { icon, iconBtn, linkBtn, menuShell, menuItem, popover, dot, spinner, tabIndex, isActivationKey } from "./ui.js";
 import { friendlyError } from "../store.js";
 
 export const AGENTS = [
@@ -137,6 +137,7 @@ function groupRow(view, group, cx) {
   const collapsed = view.collapsed.has(group.key);
   return h_flex()
     .id(`cip-project-${group.key}`)
+    .tab_index(tabIndex(`cip-project-${group.key}`))
     .h(32)
     .px(8)
     .gap(6)
@@ -145,6 +146,7 @@ function groupRow(view, group, cx) {
     .cursor_pointer()
     .hover((s) => s.bg(T.hover))
     .on_click((_e, c) => view.toggleGroup(group.key, c))
+    .on_key_down((e, c) => { if (isActivationKey(e)) { view.toggleGroup(group.key, c); c.stop_propagation(); } })
     .child(icon(collapsed ? "chevron-right" : "chevron-down", 12, T.caption))
     .child(icon(group.icon || "folder", 14, T.ink3))
     .child(div().flex_1().min_w(0).whitespace_nowrap().truncate().text_size(F.sm).line_height(`${F.smLh}px`).font_medium().text_color(T.ink).child(String(group.name || "未命名项目")))
@@ -204,6 +206,7 @@ function sessionRow(view, session, cx) {
   const time = relativeTime(session.updatedAt);
   return h_flex()
     .id(`cip-session-${session.provider}-${session.id}`)
+    .tab_index(tabIndex(`cip-session-${session.provider}-${session.id}`))
     .h(32)
     .pl(26)
     .pr(8)
@@ -214,6 +217,7 @@ function sessionRow(view, session, cx) {
     .when(selected, (el) => el.bg(T.selected))
     .hover((s) => s.bg(selected ? T.selected : T.hover))
     .on_click((_e, c) => view.selectSession(session, c))
+    .on_key_down((e, c) => { if (isActivationKey(e)) { view.selectSession(session, c); c.stop_propagation(); } })
     .on_hover((over, c) => {
       view.setHoverSession(over ? key : null, c);
       view.schedulePrefetch(session, over);
