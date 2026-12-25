@@ -83,12 +83,18 @@ function agentSeg(view) {
           .hover((s) => s.bg(on ? T.bg : T.hover))
           .on_click((_e, cx) => view.selectAgent(id, cx))
           .child(
-            div()
-              .text_size(F.sm)
-              .line_height(`${F.smLh}px`)
-              .when(on, (el) => el.font_medium())
-              .text_color(on ? T.ink : T.ink2)
-              .child(label),
+            h_flex()
+              .gap(5)
+              .items_center()
+              .child(icon(`providers/${id}`, 14, on ? T.ink : T.ink3))
+              .child(
+                div()
+                  .text_size(F.sm)
+                  .line_height(`${F.smLh}px`)
+                  .when(on, (el) => el.font_medium())
+                  .text_color(on ? T.ink : T.ink2)
+                  .child(label),
+              ),
           );
       }),
     );

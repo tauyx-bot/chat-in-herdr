@@ -167,19 +167,8 @@ function userRow(view, row) {
     );
 }
 
-function actionRow(view, item) {
-  const copy = `copy-${item.id}`;
-  return h_flex()
-    .h(28)
-    .gap(2)
-    .items_center()
-    .child(linkBtn(copy, view.copied === copy ? "已复制" : "复制", (c) => view.copyText(copy, String(item.text ?? ""), c), T.ink3))
-    .child(linkBtn(`copy-md-${item.id}`, "复制 Markdown", (c) => view.copyText(`copy-md-${item.id}`, String(item.text ?? ""), c), T.ink3));
-}
-
-function assistantRow(view, row, lastAssistantId) {
+function assistantRow(view, row) {
   const item = row.item;
-  const latest = item.id === lastAssistantId;
   return h_flex()
     .w_full()
     .justify_center()
@@ -191,8 +180,7 @@ function assistantRow(view, row, lastAssistantId) {
         .min_w(0)
         .px(24)
         .gap(2)
-        .children(richBlocks(view, item, `a-${item.id}`))
-        .when(latest, (el) => el.child(actionRow(view, item))),
+        .children(richBlocks(view, item, `a-${item.id}`)),
     );
 }
 
@@ -320,7 +308,7 @@ function processRow(view, row) {
   return v_flex().w_full().min_w(0).children(nodes);
 }
 
-function renderRow(view, row, lastAssistantId) {
+function renderRow(view, row) {
   if (row.kind === "earlier") {
     return h_flex().w_full().justify_center().pt(10).child(
       h_flex().w_full().max_w(COLUMN).px(24).justify_center().child(
@@ -337,7 +325,7 @@ function renderRow(view, row, lastAssistantId) {
           ? noticeRow(view, row)
           : row.kind === "error"
             ? noticeRow(view, row)
-            : assistantRow(view, row, lastAssistantId);
+            : assistantRow(view, row);
   return div().w_full().min_w(0).child(inner);
 }
 
@@ -354,12 +342,5 @@ export function timelineView(view) {
     );
   }
   const rows = buildRows(view);
-  let lastAssistantId = null;
-  for (let i = rows.length - 1; i >= 0; i--) {
-    if (rows[i].kind === "assistant") {
-      lastAssistantId = rows[i].item.id;
-      break;
-    }
-  }
-  return view.timeline.view(rows, (row) => renderRow(view, row, lastAssistantId), { thumb: T.line3 });
+  return view.timeline.view(rows, (row) => renderRow(view, row), { thumb: T.line3 });
 }

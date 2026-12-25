@@ -1,5 +1,5 @@
 // Restore the most recent backup made by scripts/install.mjs.
-import { cp, readFile, rm, stat } from "node:fs/promises";
+import { cp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -28,4 +28,15 @@ if (manifest.hadMod && (await exists(join(backupDir, "mod")))) {
 if (manifest.hadRuntime && (await exists(join(backupDir, "runtime")))) {
   await cp(join(backupDir, "runtime"), runtimeRoot, { recursive: true });
 }
+// Restore the tab strip layout edit made by the pinned-tab install, if any.
+try {
+  const strip = JSON.parse(await readFile(join(backupDir, "tabstrip.json"), "utf8"));
+  if (strip && strip.layoutPath && (await exists(join(backupDir, "layout.before.json")))) {
+    await cp(join(backupDir, "layout.before.json"), strip.layoutPath);
+  }
+  const clone = join(appHome, "mods", "chat-in-herdr-tabs");
+  if (strip && !strip.hadClone) await rm(clone, { recursive: true, force: true });
+  else if (strip && strip.hadClone && (await exists(join(backupDir, "tabstrip")))) await cp(join(backupDir, "tabstrip"), clone, { recursive: true });
+} catch {}
+
 console.log(JSON.stringify({ ok: true, restoredFrom: backupDir, hadMod: manifest.hadMod, hadRuntime: manifest.hadRuntime }, null, 2));
