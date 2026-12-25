@@ -6,7 +6,7 @@ import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex, InputState } from "gpui-base";
 import { appHome, hc, pickFiles, pickFolder, readTextFile, terminals } from "herdr";
 import { T, F, R, COLUMN, uiScale } from "./render/tokens.js";
-import { hasMath, mathParts } from "./render/markdown.js";
+import { hasMath, mathParts, prose } from "./render/markdown.js";
 import { renderSidebar, AGENTS } from "./render/sidebar.js";
 import { timelineView } from "./render/timeline.js";
 import { renderComposer } from "./render/composer.js";
@@ -283,10 +283,11 @@ export default class ChatInHerdr extends View {
   }
 
   async boot(cx) {
+    const tx = this.viewCx;
     this.state = "starting";
     this.error = null;
     this.detail = "正在连接本地 Runtime…";
-    cx.notify();
+    tx.notify();
     this.closeLink();
     const cfg = await this.config();
     try {
@@ -303,14 +304,14 @@ export default class ChatInHerdr extends View {
       }
       if (stale) {
         this.detail = "Runtime 版本过期，正在重启…";
-        cx.notify();
+        tx.notify();
         await this.stopOwnRuntime(cfg);
-        await wait(cx, 250);
+        await wait(tx, 250);
         record = null;
       }
       if (!connected) {
         this.detail = "正在启动本地 Runtime…";
-        cx.notify();
+        tx.notify();
         const started = await hc([
           "run", "--bg", "--json", "--no-parent",
           "--name", cfg.name,
@@ -328,7 +329,7 @@ export default class ChatInHerdr extends View {
               connected = null;
             }
           }
-          await wait(cx, 120);
+          await wait(tx, 120);
         }
         if (!connected) {
           const reason = String(started?.stderr || started?.stdout || "").trim().slice(-200);
@@ -337,28 +338,28 @@ export default class ChatInHerdr extends View {
       }
       this.runtime = record;
       this.ws = connected.ws;
-      this.startReadLoop(connected.ws, cx);
+      this.startReadLoop(connected.ws, tx);
       this.status = await this.request("status");
-      await this.loadMachines(cx);
-      await this.loadHistory(cx);
+      await this.loadMachines(tx);
+      await this.loadHistory(tx);
       if (this.error) throw new Error(this.error);
       this.state = "ready";
       this.detail = "已连接";
       if (!this.selectedKey) {
         const first = this.filteredSessions()[0];
-        if (first) this.selectSession(first, cx);
+        if (first) this.selectSession(first, tx);
       }
     } catch (error) {
       this.error = messageOf(error);
       this.state = "error";
       this.detail = "连接失败";
     }
-    cx.notify();
+    tx.notify();
   }
 
   async loadHistory(cx) {
     this.state = "loading";
-    cx.notify();
+    this.viewCx.notify();
     try {
       const out = await this.request("history.list", { machine: this.activeMachine });
       this.projects = out?.projects ?? [];
@@ -385,7 +386,7 @@ export default class ChatInHerdr extends View {
         if (!list.some((machine) => machine.name === this.activeMachine)) this.activeMachine = "local";
       }
     } catch {}
-    cx.notify();
+    this.viewCx.notify();
   }
 
   selectMachine(name, cx) {
@@ -462,7 +463,7 @@ export default class ChatInHerdr extends View {
     this.settingDraft = true;
     this.composer.set_value(this.drafts[key] ?? "");
     this.settingDraft = false;
-    cx.notify();
+    this.viewCx.notify();
 
     this.request("draft.get", { key })
       .then((out) => {
@@ -472,12 +473,12 @@ export default class ChatInHerdr extends View {
         this.settingDraft = true;
         this.composer.set_value(text);
         this.settingDraft = false;
-        cx.notify();
+        this.viewCx.notify();
       })
       .catch(() => {});
     if (session.fresh) {
       this.previewLoading = false;
-      cx.notify();
+      this.viewCx.notify();
     } else {
       this.request("preview.get", { machine: session.machine || this.activeMachine, provider: session.provider, sessionId: session.id })
         .then((out) => {
@@ -487,15 +488,15 @@ export default class ChatInHerdr extends View {
           if (this.previewCache.size > 16) this.previewCache.delete(this.previewCache.keys().next().value);
           this.previewLoading = false;
           this.timeline.toBottom();
-          this.prefetchMath(cx);
-          cx.notify();
+          this.prefetchMath(this.viewCx);
+          this.viewCx.notify();
         })
         .catch((error) => {
           if (seq !== this.previewSeq) return;
           this.items = [];
           this.previewLoading = false;
           this.error = messageOf(error);
-          cx.notify();
+          this.viewCx.notify();
         });
     }
   }
@@ -578,11 +579,11 @@ export default class ChatInHerdr extends View {
         missing.forEach((entry, index) => {
           this.math.set(entry.key, svgs[index] ?? null);
         });
-        cx.notify();
+        this.viewCx.notify();
       })
       .catch(() => {
         for (const entry of missing) this.math.set(entry.key, null);
-        cx.notify();
+        this.viewCx.notify();
       });
   }
 
@@ -750,7 +751,7 @@ export default class ChatInHerdr extends View {
       .then((out) => {
         if (this.selected !== session) return;
         this.models = Array.isArray(out?.models) ? out.models : [];
-        cx.notify();
+        this.viewCx.notify();
       })
       .catch(() => {});
   }
@@ -816,11 +817,11 @@ export default class ChatInHerdr extends View {
         .then((out) => {
           if (this.selected !== session) return;
           this.goal = out?.goal ?? null;
-          cx.notify();
+          this.viewCx.notify();
         })
         .catch(() => {});
     }
-    cx.notify();
+    this.viewCx.notify();
   }
 
   goalObjective() {
@@ -1079,7 +1080,7 @@ export default class ChatInHerdr extends View {
               .gap(6)
               .items_center()
               .child(icon("alert", 13, T.red))
-              .child(div().flex_1().min_w(0).text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.red).child(String(this.error))),
+              .child(div().flex_1().min_w(0).text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.red).child(prose("cip-error", String(this.error)))),
           ),
         ),
       )

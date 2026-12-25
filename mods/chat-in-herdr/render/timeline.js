@@ -100,16 +100,8 @@ function codeCard(view, item, idPrefix, block) {
   const expanded = view.expandedCode.has(key);
   const shown = expanded ? lines.slice(0, CODE_MAX) : lines.slice(0, CODE_CAP);
   const copied = view.copied === key;
-  const rows = shown.map((line) =>
-    div()
-      .h(F.codeLh)
-      .whitespace_nowrap()
-      .text_size(F.code)
-      .line_height(`${F.codeLh}px`)
-      .font_family(monoFont())
-      .text_color(T.ink)
-      .child(line.length ? line : " "),
-  );
+  const codeText = "```" + (block.lang || "") + "\n" + shown.join("\n") + "\n```";
+  const body = prose(`cb-${key}`, codeText);
   return v_flex()
     .w_full()
     .min_w(0)
@@ -127,15 +119,7 @@ function codeCard(view, item, idPrefix, block) {
         .child(div().flex_1().text_size(11).line_height("18px").text_color(T.ink3).child(block.lang || "code"))
         .child(linkBtn(`cc-${key}`, copied ? "已复制" : "复制", (cx) => view.copyText(key, block.code, cx), copied ? T.green : T.ink3)),
     )
-    .child(
-      v_flex()
-        .id(`cb-${key}`)
-        .w_full()
-        .px(12)
-        .pb(8)
-        .overflow_x_scrollbar()
-        .children(rows),
-    )
+    .child(div().w_full().min_w(0).px(4).pb(4).text_size(F.code).line_height(`${F.codeLh}px`).child(body))
     .when(total > CODE_CAP && !expanded, (el) =>
       el.child(h_flex().px(4).child(linkBtn(`cm-${key}`, `展开全部 ${total} 行`, (cx) => view.toggleCode(key, cx), T.ink3))),
     )
@@ -190,17 +174,18 @@ function noticeText(item) {
 
 function noticeRow(view, row) {
   const item = row.item;
+  const el = prose(`nt-${item.id}`, noticeText(item));
   if (row.kind === "error" || item.status === "error") {
     return h_flex().w_full().justify_center().pt(6).child(
       h_flex().w_full().max_w(COLUMN).px(24).gap(6).items_start()
         .child(icon("alert", 14, T.red))
-        .child(div().flex_1().min_w(0).text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.red).child(noticeText(item))),
+        .child(div().flex_1().min_w(0).text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.red).child(el)),
     );
   }
   return h_flex().w_full().justify_center().pt(4).child(
     h_flex().w_full().max_w(COLUMN).px(24).gap(6).items_start()
       .child(icon("info", 13, T.caption))
-      .child(div().flex_1().min_w(0).text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink3).child(noticeText(item))),
+      .child(div().flex_1().min_w(0).text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink3).child(el)),
   );
 }
 
@@ -216,9 +201,8 @@ function processSummary(group) {
 }
 
 function thinkingRow(item) {
-  return h_flex().w_full().min_w(0).pl(2).py(2).child(
-    div().flex_1().min_w(0).text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink3).child(String(item.text ?? "").trim() || "…"),
-  );
+  const el = prose(`th-${item.id}`, String(item.text ?? "").trim() || "…");
+  return div().w_full().min_w(0).pl(2).py(2).text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink3).child(el);
 }
 
 function toolTitle(item) {
@@ -263,9 +247,9 @@ function toolRow(view, item) {
 }
 
 function detailBlock(id, label, text) {
-  const lines = String(text).split("\n").slice(0, 200).map((line) =>
-    div().h(F.codeLh).whitespace_nowrap().font_family(monoFont()).text_size(F.code).line_height(`${F.codeLh}px`).text_color(T.ink).child(line.length ? line : " "),
-  );
+  const lines = String(text).split("\n");
+  const capped = lines.length > 80 ? lines.slice(0, 80).join("\n") + "\n…" : lines.join("\n");
+  const el = prose(`db-${id}`, "```\n" + capped.slice(0, 12000) + "\n```");
   return v_flex()
     .w_full()
     .min_w(0)
@@ -276,7 +260,7 @@ function detailBlock(id, label, text) {
     .border_color(T.line1)
     .overflow_hidden()
     .child(div().px(10).pt(6).text_size(11).line_height("18px").text_color(T.ink3).child(label))
-    .child(v_flex().id(`db-${id}`).max_h(260).overflow_y_scrollbar().px(10).pb(6).children(lines));
+    .child(div().w_full().min_w(0).px(4).pb(4).text_size(F.code).line_height(`${F.codeLh}px`).child(el));
 }
 
 function processRow(view, row) {
