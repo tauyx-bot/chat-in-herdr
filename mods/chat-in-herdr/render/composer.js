@@ -8,7 +8,7 @@ import { icon, spinner, menuShell, menuItem, popover, linkBtn } from "./ui.js";
 export const AGENT_CAPS = {
   codex: { models: true, thinking: true, permission: true, plan: true, goal: true },
   pi: { models: true, thinking: true, permission: false, plan: false, goal: false },
-  cursor: { models: true, thinking: false, permission: false, plan: false, goal: false },
+  cursor: { models: false, thinking: false, permission: false, plan: false, goal: false },
 };
 
 const PERMISSIONS = [

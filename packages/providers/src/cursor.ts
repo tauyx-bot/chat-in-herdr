@@ -78,7 +78,7 @@ export class CursorAdapter implements AgentAdapter {
   }
 
   capabilities(): Capabilities {
-    return { models: true, thinking: false, plans: true, goals: false, asks: false, approvals: true, images: true, interrupt: true };
+    return { models: false, thinking: false, plans: false, goals: false, asks: false, approvals: true, images: true, interrupt: true };
   }
 
   onEvent(listener: (event: AgentEvent) => void): () => void {

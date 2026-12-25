@@ -149,3 +149,40 @@ test("Cursor adapter: ACP initialize, session list/new/load, prompt chunks and c
   assert.deepEqual(tr.sent.find((m) => m.method === "session/cancel")?.params, { sessionId: "s2" });
   await adapter.close();
 });
+
+
+test("provider capabilities match the adapter methods they expose", async () => {
+  const mk = async () => {
+    const tr = new FakeTransport();
+    tr.onSent = (m) => {
+      if (m.method === "initialize") tr.reply(m.id, { userAgent: "codex/test" });
+      else if (m.jsonrpc === "2.0" && m.method === "initialize") tr.reply(m.id, { protocolVersion: 1 });
+      else if (m.type === "get_state") queueMicrotask(() => tr.receive({ id: m.id, type: "response", command: "get_state", success: true, data: {} }));
+    };
+    return tr;
+  };
+  const cTr = await mk();
+  const codex = await CodexAdapter.start({ transport: cTr, cwd: "/work" });
+  const cc = codex.capabilities();
+  assert.equal(cc.models, typeof codex.setModel === "function");
+  assert.equal(cc.thinking, typeof codex.setThinking === "function");
+  assert.equal(cc.goals, typeof codex.goal === "function");
+  assert.equal(cc.approvals, typeof codex.answer === "function");
+  await codex.close();
+  const pTr = await mk();
+  const pi = await PiAdapter.start({ transport: pTr, cwd: "/work" });
+  const pc = pi.capabilities();
+  assert.equal(pc.models, typeof pi.setModel === "function");
+  assert.equal(pc.thinking, typeof pi.setThinking === "function");
+  assert.equal(pc.plans, typeof (pi as any).goal === "function");
+  assert.equal(pc.asks, true);
+  assert.equal(pc.approvals, false);
+  await pi.close();
+  const uTr = await mk();
+  const cursor = await CursorAdapter.start({ transport: uTr, cwd: "/work" });
+  const uc = cursor.capabilities();
+  assert.equal(uc.models, typeof (cursor as any).setModel === "function");
+  assert.equal(uc.plans, typeof (cursor as any).goal === "function");
+  assert.equal(uc.approvals, typeof cursor.answer === "function");
+  await cursor.close();
+});

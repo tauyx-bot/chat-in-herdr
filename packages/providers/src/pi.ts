@@ -52,7 +52,7 @@ export class PiAdapter implements AgentAdapter {
   }
 
   capabilities(): Capabilities {
-    return { models: true, thinking: true, plans: false, goals: false, asks: false, approvals: false, images: true, interrupt: true };
+    return { models: true, thinking: true, plans: false, goals: false, asks: true, approvals: false, images: true, interrupt: true };
   }
 
   onEvent(listener: (event: AgentEvent) => void): () => void {

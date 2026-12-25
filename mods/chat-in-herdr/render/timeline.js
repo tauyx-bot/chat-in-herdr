@@ -74,7 +74,6 @@ function parseBlocks(item) {
   const blocks = splitBlocks(text);
   for (const block of blocks) {
     if (block.type === "code") block.lines = block.code.split("\n");
-    else block.parts = hasMath(block.text) ? mathParts(block.text) : null;
   }
   parsed.set(item.id, { text, blocks });
   if (parsed.size > 80) parsed.delete(parsed.keys().next().value);
@@ -88,6 +87,7 @@ function blockNodes(view, item, block, idPrefix, bi) {
     nodes.push(codeCard(view, item, idPrefix, block));
     return nodes;
   }
+  if (block.parts === undefined) block.parts = hasMath(block.text) ? mathParts(block.text) : null;
   if (!block.parts) {
     const el = prose(`${idPrefix}-p${bi}`, block.text);
     nodes.push(div().w_full().min_w(0).text_size(F.body).line_height(`${F.bodyLh}px`).text_color(T.ink).overflow_x_scrollbar().child(el ?? block.text));
