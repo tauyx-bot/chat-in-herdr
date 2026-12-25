@@ -17,6 +17,8 @@ export interface InstanceRecord {
   runtimeId: string;
   startedAt: number;
   stateDir: string;
+  buildId: string;
+  version: string;
 }
 
 export class AlreadyRunningError extends Error {
@@ -149,7 +151,15 @@ export async function removeInstanceRecordIfOwned(stateDir: string, pid: number)
   }
 }
 
-export function newInstanceRecord(port: number, token: string, runtimeId: string, epoch: string, stateDir: string): InstanceRecord {
+export function newInstanceRecord(
+  port: number,
+  token: string,
+  runtimeId: string,
+  epoch: string,
+  stateDir: string,
+  buildId: string,
+  version: string,
+): InstanceRecord {
   return {
     pid: process.pid,
     port,
@@ -159,5 +169,7 @@ export function newInstanceRecord(port: number, token: string, runtimeId: string
     runtimeId,
     startedAt: Date.now(),
     stateDir,
+    buildId,
+    version,
   };
 }

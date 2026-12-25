@@ -160,6 +160,86 @@ export class SessionManager {
     return { key, status: "connected" };
   }
 
+  private async remoteHome(conn: CoreConnection, machine: string): Promise<string> {
+    try {
+      const result = await conn.request<any>("machine.exec", {
+        on: machine,
+        argv: ["sh", "-c", 'printf %s "$HOME"'],
+        timeout: 10,
+      });
+      const home = Buffer.from(result?.stdout ?? "", "base64").toString("utf8").trim();
+      return home.startsWith("/") ? home : "/";
+    } catch {
+      return "/";
+    }
+  }
+
+  async create(
+    machine: string,
+    provider: ProviderId,
+    projectKey?: string,
+    cwd?: string,
+  ): Promise<{ key: string; id: string; status: SessionStatus }> {
+    const conn = await this.core();
+    const targetMachine = machine === "local" ? null : machine;
+    let requestedCwd = typeof cwd === "string" && cwd ? cwd : undefined;
+    if (!requestedCwd && projectKey) {
+      const found = this.store.listSessions(machine, provider).find((session) => session.projectKey === projectKey && session.cwd);
+      requestedCwd = found?.cwd ?? undefined;
+    }
+    if (!requestedCwd) requestedCwd = targetMachine ? await this.remoteHome(conn, targetMachine) : process.cwd();
+    let launchCwd = requestedCwd;
+    if (!targetMachine) {
+      try {
+        launchCwd = existsSync(requestedCwd) && statSync(requestedCwd).isDirectory() ? requestedCwd : process.cwd();
+      } catch {
+        launchCwd = process.cwd();
+      }
+    }
+    const launched = await launchAgent(conn, {
+      provider,
+      machine: targetMachine,
+      cwd: launchCwd,
+      name: `cip-${provider}-${randomUUID().slice(0, 8)}`,
+    });
+    let adapter: AgentAdapter;
+    let opened: { sessionId: string };
+    try {
+      if (provider === "codex") {
+        adapter = await CodexAdapter.start({ transport: launched.transport, cwd: launchCwd });
+        opened = await adapter.openSession(undefined, launchCwd);
+      } else if (provider === "pi") {
+        adapter = await PiAdapter.start({ transport: launched.transport, cwd: launchCwd });
+        opened = await adapter.openSession(undefined, launchCwd);
+      } else {
+        adapter = await CursorAdapter.start({ transport: launched.transport, cwd: launchCwd });
+        opened = await adapter.openSession(undefined, launchCwd);
+      }
+    } catch (error) {
+      await launched.transport.close().catch(() => {});
+      throw error;
+    }
+    const id = opened.sessionId;
+    const key = sessionKey(machine, provider, id);
+    const old = this.sessions.get(key);
+    if (old) await old.adapter.close().catch(() => {});
+    const live: LiveSession = {
+      key,
+      machine,
+      provider,
+      id,
+      adapter,
+      status: "connected",
+      activeAssistantId: null,
+      queue: [],
+    };
+    this.sessions.set(key, live);
+    adapter.onEvent((event) => this.onEvent(live, event));
+    this.setStatus(live, "connected");
+    this.broadcast({ t: "event", event: "session.created", key, machine, provider, id });
+    return { key, id, status: "connected" };
+  }
+
   private onEvent(live: LiveSession, event: AgentEvent): void {
     switch (event.type) {
       case "turn-started":

@@ -11,6 +11,7 @@ const stateDir = process.env.CHAT_IN_HERDR_HOME || join(homedir(), ".config", "c
 const installedMod = join(appHome, "mods", "chat-in-herdr");
 const runtimeRoot = join(stateDir, "runtime");
 const dist = join(root, "dist");
+const buildInfo = JSON.parse(await readFile(join(dist, "build-info.json"), "utf8"));
 
 async function exists(path) {
   try {
@@ -50,6 +51,7 @@ const config = {
   runtime: runtimeEntry,
   stateDir,
   runtimeName: "chat-in-herdr-runtime",
+  buildId: buildInfo.buildId,
 };
 await writeFile(join(installedMod, "config.json"), JSON.stringify(config, null, 2) + "\n", "utf8");
 

@@ -32,6 +32,7 @@ import {
   readRemotePiPreview,
 } from "../../history/src/remote.js";
 import { SessionManager } from "./sessions.js";
+import { readBuildInfo } from "./build-info.js";
 import { renderMathBatch, type MathRequestItem } from "../../renderer/src/math.js";
 
 export interface RuntimeOptions {
@@ -72,6 +73,7 @@ export class RuntimeServer {
   private closeResolve!: () => void;
   private readonly closedPromise: Promise<void>;
   readonly record: InstanceRecord;
+  private readonly buildInfo = readBuildInfo();
 
   private constructor(
     stateDir: string,
@@ -92,7 +94,15 @@ export class RuntimeServer {
     this.appHome = appHome ?? join(homedir(), ".config", "herdr-app");
     this.history = new HistoryStore(stateDir);
     this.sessions = new SessionManager(this.history, home, (message) => this.broadcast(message));
-    this.record = newInstanceRecord(port, randomBytes(32).toString("hex"), this.runtimeId, this.epoch, stateDir);
+    this.record = newInstanceRecord(
+      port,
+      randomBytes(32).toString("hex"),
+      this.runtimeId,
+      this.epoch,
+      stateDir,
+      this.buildInfo.buildId,
+      this.buildInfo.version,
+    );
     this.closedPromise = new Promise((resolve) => {
       this.closeResolve = resolve;
     });
@@ -179,6 +189,7 @@ export class RuntimeServer {
           runtimeId: this.runtimeId,
           epoch: this.epoch,
           pid: process.pid,
+          buildId: this.buildInfo.buildId,
         });
         return;
       }
@@ -353,6 +364,18 @@ export class RuntimeServer {
         reply(await this.sessions.connect(machine, provider, sessionId));
         return;
       }
+      case "session.new": {
+        const machine = typeof request.machine === "string" && request.machine ? request.machine : "local";
+        const provider = typeof request.provider === "string" ? (request.provider as ProviderId) : null;
+        if (!provider) {
+          fail("invalid_params", "session.new needs provider");
+          return;
+        }
+        const projectKey = typeof request.projectKey === "string" && request.projectKey ? request.projectKey : undefined;
+        const cwd = typeof request.cwd === "string" && request.cwd ? request.cwd : undefined;
+        reply(await this.sessions.create(machine, provider, projectKey, cwd));
+        return;
+      }
       case "session.send": {
         const machine = typeof request.machine === "string" && request.machine ? request.machine : "local";
         const provider = typeof request.provider === "string" ? (request.provider as ProviderId) : null;
@@ -469,6 +492,8 @@ export class RuntimeServer {
       startedAt: this.record.startedAt,
       clients: this.clients.size,
       stateDir: this.stateDir,
+      buildId: this.buildInfo.buildId,
+      version: this.buildInfo.version,
     };
   }
 

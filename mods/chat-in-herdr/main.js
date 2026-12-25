@@ -4,7 +4,7 @@ import { Buffer } from "buffer";
 import { WebSocket } from "websocket";
 import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, TextView } from "gpui-base";
-import { appHome, hc, pickFiles, readTextFile, theme } from "herdr";
+import { appHome, hc, pickFiles, pickFolder, readTextFile, terminals, theme } from "herdr";
 
 const MOD = "chat-in-herdr";
 const PROTOCOL = 1;
@@ -165,6 +165,7 @@ export default class ChatInHerdr extends View {
       node: cfg.node || "node",
       runtime: cfg.runtime || `${appHome()}/mods/${MOD}/runtime/main.js`,
       name: cfg.runtimeName || "chat-in-herdr-runtime",
+      buildId: cfg.buildId || null,
     };
   }
 
@@ -177,7 +178,7 @@ export default class ChatInHerdr extends View {
     return typeof raw === "string" ? raw : Buffer.from(raw).toString("utf8");
   }
 
-  async connect(record) {
+  async connect(record, expectedBuildId) {
     const ws = await WebSocket.connect(`ws://127.0.0.1:${record.port}/`);
     await ws.write(JSON.stringify({ t: "hello", v: PROTOCOL, token: record.token, client: "mod" }));
     const welcome = parseJson(await this.readMessage(ws));
@@ -185,7 +186,25 @@ export default class ChatInHerdr extends View {
       await ws.close();
       throw new Error("Runtime 拒绝了连接");
     }
+    if (expectedBuildId && welcome.buildId !== expectedBuildId) {
+      await ws.close().catch(() => {});
+      const error = new Error("Runtime 版本过期");
+      error.stale = true;
+      throw error;
+    }
     return { ws, welcome };
+  }
+
+  async stopOwnRuntime(cfg) {
+    try {
+      const list = terminals();
+      for (const terminal of list) {
+        if (terminal?.name !== cfg.name || terminal?.state !== "live") continue;
+        const argv = Array.isArray(terminal.argv) ? terminal.argv : [];
+        if (argv.length && !argv.some((value) => String(value).replace(/\\/g, "/").toLowerCase() === String(cfg.runtime).replace(/\\/g, "/").toLowerCase())) continue;
+        await hc(["kill", terminal.address]).catch(() => {});
+      }
+    } catch {}
   }
 
   closeLink() {
@@ -260,7 +279,6 @@ export default class ChatInHerdr extends View {
       this.askAnswers = {};
       this.askCustom = {};
       this.askInput.set_value("");
-    this.attachments = this.attachmentDrafts[key] ? [...this.attachmentDrafts[key]] : [];
       cx.notify();
       return;
     }
@@ -299,12 +317,21 @@ export default class ChatInHerdr extends View {
     try {
       let record = await this.readRecord(cfg.stateDir);
       let connected = null;
+      let stale = false;
       if (record) {
         try {
-          connected = await this.connect(record);
-        } catch {
+          connected = await this.connect(record, cfg.buildId);
+        } catch (error) {
+          if (error?.stale) stale = true;
           connected = null;
         }
+      }
+      if (stale) {
+        this.detail = "Runtime 版本过期，正在重启…";
+        cx.notify();
+        await this.stopOwnRuntime(cfg);
+        await wait(cx, 250);
+        record = null;
       }
       if (!connected) {
         this.detail = "正在启动本地 Runtime…";
@@ -320,7 +347,7 @@ export default class ChatInHerdr extends View {
           record = await this.readRecord(cfg.stateDir);
           if (record) {
             try {
-              connected = await this.connect(record);
+              connected = await this.connect(record, cfg.buildId);
               if (connected) break;
             } catch {
               connected = null;
@@ -445,6 +472,8 @@ export default class ChatInHerdr extends View {
     this.plan = null;
     this.goal = null;
     this.goalOpen = false;
+    this.attachments = this.attachmentDrafts[key] ? [...this.attachmentDrafts[key]] : [];
+    this.timelineLimit = 240;
     this.previewLoading = true;
     this.error = null;
     this.settingDraft = true;
@@ -463,21 +492,58 @@ export default class ChatInHerdr extends View {
         cx.notify();
       })
       .catch(() => {});
-    this.request("preview.get", { machine: session.machine || this.activeMachine, provider: session.provider, sessionId: session.id })
-      .then((out) => {
-        if (seq !== this.previewSeq) return;
-        this.items = Array.isArray(out?.items) ? out.items : [];
-        this.previewLoading = false;
-        this.prefetchMath(cx);
-        cx.notify();
-      })
-      .catch((error) => {
-        if (seq !== this.previewSeq) return;
-        this.items = [];
-        this.previewLoading = false;
+    if (session.fresh) {
+      this.previewLoading = false;
+      cx.notify();
+    } else {
+      this.request("preview.get", { machine: session.machine || this.activeMachine, provider: session.provider, sessionId: session.id })
+        .then((out) => {
+          if (seq !== this.previewSeq) return;
+          this.items = Array.isArray(out?.items) ? out.items : [];
+          this.previewLoading = false;
+          this.prefetchMath(cx);
+          cx.notify();
+        })
+        .catch((error) => {
+          if (seq !== this.previewSeq) return;
+          this.items = [];
+          this.previewLoading = false;
+          this.error = messageOf(error);
+          cx.notify();
+        });
+    }
+  }
+
+  newSession(projectKey, cx) {
+    if (!this.ws) return;
+    const machine = this.activeMachine;
+    const provider = this.activeAgent;
+    const project = projectKey || (this.selected && this.selected.projectKey) || null;
+    cx.spawn(async (cx) => {
+      const extra = { machine, provider };
+      if (project) extra.projectKey = project;
+      else if (machine === "local") {
+        const folder = await pickFolder({ prompt: "选择新对话工作目录" });
+        if (!folder) return;
+        extra.cwd = folder;
+      }
+      try {
+        const out = await this.request("session.new", extra);
+        await this.loadHistory(cx);
+        let session = this.sessions.find(
+          (item) => item.id === out.id && item.provider === provider && (item.machine || "local") === machine,
+        );
+        if (!session) {
+          session = { id: out.id, provider, machine, title: "新对话", projectKey: project || "", projectName: "", fresh: true };
+          this.sessions = [session, ...this.sessions];
+        }
+        this.selectSession(session, cx);
+        this.error = null;
+      } catch (error) {
         this.error = messageOf(error);
-        cx.notify();
-      });
+      }
+      cx.notify();
+    });
   }
 
   onComposerChange() {
@@ -1144,6 +1210,12 @@ export default class ChatInHerdr extends View {
                 .child(String(machine.label || machine.name)),
             ),
           ),
+      )
+      .child(
+        h_flex()
+          .px(8)
+          .py(4)
+          .child(this.button("cip-new-chat", "＋ 新对话", () => this.newSession(null, cx), false, t)),
       )
       .child(div().px(8).py(6).child(Input.new(this.search).h(30).px(9).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(12)))
       .child(div().flex_1().min_h(0).overflow_y_scrollbar().px(6).pb(8).children(rows.length ? rows : [div().p(12).text_size(12).text_color(t.dim).child(this.state === "loading" ? "正在读取历史…" : "没有匹配的对话")]));

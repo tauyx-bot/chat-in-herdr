@@ -166,7 +166,14 @@ export class PiAdapter implements AgentAdapter {
     const result: any = sessionId
       ? await this.request("switch_session", { sessionPath: sessionId }, 30_000)
       : await this.request("new_session", {}, 30_000);
-    this.sessionFile = typeof result?.sessionFile === "string" ? result.sessionFile : sessionId ?? null;
+    if (result?.cancelled) throw new Error("Pi cancelled the session change");
+    const state: any = await this.request("get_state", {}, 15_000);
+    this.sessionFile =
+      typeof state?.sessionFile === "string"
+        ? state.sessionFile
+        : typeof result?.sessionFile === "string"
+          ? result.sessionFile
+          : sessionId ?? this.sessionFile;
     return { sessionId: this.sessionFile ?? "current" };
   }
 

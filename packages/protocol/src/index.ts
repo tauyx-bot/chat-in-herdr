@@ -14,6 +14,7 @@ export type ServerWelcome = {
   runtimeId: string;
   epoch: string;
   pid: number;
+  buildId?: string;
 };
 
 export type ClientRequest = {
