@@ -18,9 +18,13 @@ import {
   type InstanceLock,
   type InstanceRecord,
 } from "./instance.js";
+import { syncLocalHistory } from "../../storage/src/sync.js";
+import { HistoryStore } from "../../storage/src/history-store.js";
+import type { ProviderId } from "../../providers/src/types.js";
 
 export interface RuntimeOptions {
   stateDir?: string;
+  home?: string;
   idleMs?: number;
   port?: number;
   log?: (message: string) => void;
@@ -38,6 +42,7 @@ export interface RuntimeHandle {
 export class RuntimeServer {
   readonly stateDir: string;
   readonly idleMs: number;
+  private readonly home: string | undefined;
   private readonly log: (message: string) => void;
   private readonly lock: InstanceLock;
   private readonly wss: WebSocketServer;
@@ -45,6 +50,8 @@ export class RuntimeServer {
   private readonly clients = new Set<WebSocket>();
   private readonly epoch = randomUUID();
   private readonly runtimeId = randomUUID();
+  private readonly history: HistoryStore;
+  private historySynced = false;
   private idleTimer: NodeJS.Timeout | null = null;
   private closed = false;
   private closeResolve!: () => void;
@@ -58,12 +65,15 @@ export class RuntimeServer {
     wss: WebSocketServer,
     port: number,
     log: (message: string) => void,
+    home?: string,
   ) {
     this.stateDir = stateDir;
     this.idleMs = idleMs;
     this.lock = lock;
     this.wss = wss;
     this.log = log;
+    this.home = home;
+    this.history = new HistoryStore(stateDir);
     this.record = newInstanceRecord(port, randomBytes(32).toString("hex"), this.runtimeId, this.epoch, stateDir);
     this.closedPromise = new Promise((resolve) => {
       this.closeResolve = resolve;
@@ -92,7 +102,7 @@ export class RuntimeServer {
       });
       const address = wss.address();
       if (!address || typeof address === "string") throw new Error("runtime WebSocket server has no TCP address");
-      const server = new RuntimeServer(stateDir, options.idleMs ?? 10 * 60_000, lock, wss, address.port, options.log ?? (() => {}));
+      const server = new RuntimeServer(stateDir, options.idleMs ?? 10 * 60_000, lock, wss, address.port, options.log ?? (() => {}), options.home);
       await writeInstanceRecord(stateDir, server.record);
       wss.on("connection", (socket, req) => server.onConnection(socket, req));
       server.scheduleIdle();
@@ -189,9 +199,84 @@ export class RuntimeServer {
       case "status":
         reply(this.status());
         return;
+      case "history.list": {
+        const machine = typeof request.machine === "string" && request.machine ? request.machine : "local";
+        const provider = typeof request.provider === "string" ? (request.provider as ProviderId) : undefined;
+        if (machine !== "local") {
+          reply({ machine, available: false, projects: [], sessions: [] });
+          return;
+        }
+        this.ensureLocalHistory();
+        reply({
+          machine,
+          available: true,
+          projects: this.history.listProjects(machine, provider).map((project) => ({
+            key: project.key,
+            provider: project.provider,
+            name: project.name,
+            rank: project.rank,
+            pinned: project.pinned,
+            sessionCount: project.sessionCount,
+            pinnedCount: project.pinnedCount,
+          })),
+          sessions: this.history.listSessions(machine, provider).map((session) => ({
+            id: session.id,
+            provider: session.provider,
+            title: session.title,
+            updatedAt: session.updatedAt,
+            pinned: session.pinned,
+            projectKey: session.projectKey,
+            projectName: session.projectName,
+          })),
+        });
+        return;
+      }
+      case "history.refresh": {
+        const counts = syncLocalHistory(this.history, this.home);
+        this.historySynced = true;
+        reply({ counts });
+        return;
+      }
+      case "draft.get": {
+        const key = typeof request.key === "string" ? request.key : "";
+        reply({ key, text: key ? this.history.getDraft(key) : null });
+        return;
+      }
+      case "draft.set": {
+        const key = typeof request.key === "string" ? request.key : "";
+        const text = typeof request.text === "string" ? request.text : "";
+        if (!key) {
+          fail("invalid_params", "draft.set needs a key");
+          return;
+        }
+        this.history.setDraft(key, text);
+        reply({ ok: true });
+        return;
+      }
+      case "pref.get": {
+        const key = typeof request.key === "string" ? request.key : "";
+        reply({ key, value: key ? this.history.getPreference(key) : null });
+        return;
+      }
+      case "pref.set": {
+        const key = typeof request.key === "string" ? request.key : "";
+        if (!key) {
+          fail("invalid_params", "pref.set needs a key");
+          return;
+        }
+        this.history.setPreference(key, request.value);
+        reply({ ok: true });
+        return;
+      }
       default:
         fail("unsupported", `Unsupported operation: ${op}`);
     }
+  }
+
+  private ensureLocalHistory(): void {
+    if (this.historySynced) return;
+    syncLocalHistory(this.history, this.home);
+    this.historySynced = true;
   }
 
   private status(): Record<string, unknown> {
@@ -244,6 +329,7 @@ export class RuntimeServer {
     await new Promise<void>((resolve) => this.wss.close(() => resolve()));
     await removeInstanceRecordIfOwned(this.stateDir, process.pid);
     await this.lock.release();
+    this.history.close();
     this.closeResolve();
   }
 }
