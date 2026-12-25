@@ -115,6 +115,9 @@ export default class ChatInHerdr extends View {
     this.ask = null;
     this.askBusy = false;
     this.askInput = InputState.new({ placeholder: "输入回答…" });
+    this.askIndex = 0;
+    this.askAnswers = {};
+    this.askCustom = {};
     this.models = [];
     this.modelId = null;
     this.thinking = null;
@@ -131,6 +134,10 @@ export default class ChatInHerdr extends View {
     });
     this.composer.on("change", () => {
       this.onComposerChange();
+    });
+    this.askInput.on("change", () => {
+      const question = this.currentAskQuestion();
+      if (question) this.askCustom[question.id] = this.askInput.value();
     });
     cx.spawn(async (cx) => {
       await this.boot(cx);
@@ -235,12 +242,17 @@ export default class ChatInHerdr extends View {
     if (msg.event === "session.ask" && msg.key === this.selectedKey) {
       this.ask = msg.ask;
       this.askBusy = false;
+      this.askIndex = 0;
+      this.askAnswers = {};
+      this.askCustom = {};
+      this.askInput.set_value("");
       cx.notify();
       return;
     }
     if (msg.event === "session.ask-resolved" && this.ask && String(this.ask.id) === String(msg.requestId)) {
       this.ask = null;
       this.askBusy = false;
+      this.askIndex = 0;
       cx.notify();
       return;
     }
@@ -371,6 +383,9 @@ export default class ChatInHerdr extends View {
     this.items = [];
     this.ask = null;
     this.askBusy = false;
+    this.askIndex = 0;
+    this.askAnswers = {};
+    this.askCustom = {};
     this.models = [];
     this.modelId = null;
     this.thinking = null;
@@ -562,6 +577,41 @@ export default class ChatInHerdr extends View {
     });
   }
 
+  currentAskQuestion() {
+    const questions = this.ask && Array.isArray(this.ask.questions) ? this.ask.questions : [];
+    return questions[this.askIndex] ?? null;
+  }
+
+  toggleAskOption(question, label, cx) {
+    const selected = Array.isArray(this.askAnswers[question.id]) ? this.askAnswers[question.id] : [];
+    let next;
+    if (question.multiSelect) next = selected.includes(label) ? selected.filter((item) => item !== label) : [...selected, label];
+    else next = [label];
+    this.askAnswers = { ...this.askAnswers, [question.id]: next };
+    cx.notify();
+  }
+
+  askNavigate(delta, cx) {
+    const questions = this.ask && Array.isArray(this.ask.questions) ? this.ask.questions : [];
+    const next = Math.max(0, Math.min(questions.length - 1, this.askIndex + delta));
+    if (next === this.askIndex) return;
+    this.askIndex = next;
+    const question = questions[next];
+    this.askInput.set_value(question ? this.askCustom[question.id] ?? "" : "");
+    cx.notify();
+  }
+
+  askSubmit(cx) {
+    const questions = this.ask && Array.isArray(this.ask.questions) ? this.ask.questions : [];
+    const answers = {};
+    for (const question of questions) {
+      const custom = String(this.askCustom[question.id] ?? "").trim();
+      const selected = Array.isArray(this.askAnswers[question.id]) ? this.askAnswers[question.id] : [];
+      answers[question.id] = custom ? [custom] : selected.length ? selected : [""];
+    }
+    this.answerAsk({ answers }, cx);
+  }
+
   loadModels(cx) {
     if (!this.selected || !this.ws) return;
     const session = this.selected;
@@ -646,42 +696,48 @@ export default class ChatInHerdr extends View {
           ),
       );
     } else if (Array.isArray(ask.questions) && ask.questions.length) {
-      for (const [qIndex, question] of ask.questions.entries()) {
-        rows.push(div().text_size(12.5).font_medium().child(String(question.question || question.header || "")));
+      const question = this.currentAskQuestion();
+      const selected = question && Array.isArray(this.askAnswers[question.id]) ? this.askAnswers[question.id] : [];
+      rows.push(div().text_size(11).text_color(t.dim).child(`问题 ${this.askIndex + 1} / ${ask.questions.length}${question?.multiSelect ? " · 多选" : ""}`));
+      if (question) {
+        rows.push(div().text_size(13).font_medium().child(String(question.question || question.header || "")));
         if (Array.isArray(question.options) && question.options.length) {
           rows.push(
             h_flex()
               .gap(6)
               .flex_wrap()
               .children(
-                question.options.map((option, index) =>
-                  this.button(
-                    `cip-ask-q-${qIndex}-${index}`,
-                    String(option.label),
-                    () => this.answerAsk({ answers: { [question.id]: [String(option.label)] } }, cx),
-                    false,
+                question.options.map((option, index) => {
+                  const label = String(option.label);
+                  return this.button(
+                    `cip-ask-q-${this.askIndex}-${index}`,
+                    label + (selected.includes(label) ? " ✓" : ""),
+                    () => this.toggleAskOption(question, label, cx),
+                    selected.includes(label),
                     t,
-                  ),
-                ),
+                  );
+                }),
               ),
           );
-        } else {
+        }
+        if (question.allowOther || !Array.isArray(question.options) || !question.options.length) {
           rows.push(
             h_flex()
               .gap(6)
               .items_center()
-              .child(div().flex_1().min_w(0).child(Input.new(this.askInput).h(30).px(9).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(12)))
-              .child(
-                this.button(
-                  `cip-ask-submit-${qIndex}`,
-                  "提交",
-                  () => this.answerAsk({ answers: { [question.id]: [this.askInput.value()] } }, cx),
-                  false,
-                  t,
-                ),
-              ),
+              .child(div().flex_1().min_w(0).child(Input.new(this.askInput).h(30).px(9).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(12))),
           );
         }
+        const last = this.askIndex === ask.questions.length - 1;
+        rows.push(
+          h_flex()
+            .gap(8)
+            .items_center()
+            .child(div().flex_1())
+            .when(this.askIndex > 0, (el) => el.child(this.button("cip-ask-prev", "上一题", () => this.askNavigate(-1, cx), false, t)))
+            .when(!last, (el) => el.child(this.button("cip-ask-next", "下一题", () => this.askNavigate(1, cx), false, t)))
+            .when(last, (el) => el.child(this.button("cip-ask-submit", "提交", () => this.askSubmit(cx), true, t))),
+        );
       }
     } else if (Array.isArray(ask.options) && ask.options.length) {
       rows.push(
