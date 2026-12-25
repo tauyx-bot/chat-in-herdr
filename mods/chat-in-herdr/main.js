@@ -163,6 +163,14 @@ export default class ChatInHerdr extends View {
       this.changed();
     });
     this.composer.on("paste_other", (_event, cx) => this.pasteClipboardImage(cx));
+    this.composer.on("focus", () => {
+      this.composerFocused = true;
+      this.changed();
+    });
+    this.composer.on("blur", () => {
+      this.composerFocused = false;
+      this.changed();
+    });
     // Enter sends, Shift+Enter is a newline, Alt+Enter queues while the agent works,
     // and on an empty composer ↑ walks the prompts already sent in this session.
     cx.bind_keys([

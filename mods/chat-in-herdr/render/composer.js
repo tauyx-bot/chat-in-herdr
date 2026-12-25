@@ -432,7 +432,7 @@ export function renderComposer(view, cx) {
     .rounded(R.panel)
     .bg(T.bg)
     .border_1()
-    .border_color(T.line2)
+    .border_color(view.composerFocused ? T.blue : T.line2)
     .shadow_xs()
     .overflow_hidden()
     .when(attachments > 0, (el) => el.child(attachmentChips(view, cx)))
