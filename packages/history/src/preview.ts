@@ -79,6 +79,46 @@ function readTail(path: string, maxBytes = MAX_PREVIEW_BYTES): string {
   }
 }
 
+function readWindow(path: string, maxBytes: number, endOffset: number): { text: string; start: number; size: number } {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, "r");
+    const size = fstatSync(fd).size;
+    const end = Math.max(0, Math.min(size, endOffset));
+    const start = Math.max(0, end - maxBytes);
+    const buffer = Buffer.alloc(end - start);
+    const read = readSync(fd, buffer, 0, buffer.length, start);
+    let bytes = buffer.subarray(0, read);
+    let consumed = 0;
+    if (start > 0) {
+      const nl = bytes.indexOf(0x0a);
+      if (nl >= 0) {
+        consumed = nl + 1;
+        bytes = bytes.subarray(consumed);
+      }
+    }
+    if (end < size) {
+      const nl = bytes.lastIndexOf(0x0a);
+      bytes = nl >= 0 ? bytes.subarray(0, nl + 1) : Buffer.alloc(0);
+    }
+    return { text: bytes.toString("utf8"), start: start + consumed, size };
+  } catch {
+    return { text: "", start: 0, size: 0 };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
+export interface PreviewWindow {
+  items: PreviewItem[];
+  start: number;
+  size: number;
+}
+
 function blocksText(content: unknown): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
@@ -115,7 +155,7 @@ function patchChanges(input: string): Array<{ path: string; kind?: string; diff?
 }
 
 /** Read one Codex rollout read-only. Returns at most `limit` recent timeline items. */
-function parseCodexText(text: string): PreviewItem[] {
+function parseCodexText(text: string, idPrefix = ""): PreviewItem[] {
   const items: PreviewItem[] = [];
   const tools = new Map<string, PreviewItem>();
   let turnStart = -1;
@@ -146,10 +186,10 @@ function parseCodexText(text: string): PreviewItem[] {
     if (payload.type === "message" && (payload.role === "user" || payload.role === "assistant")) {
       if (payload.role === "user") turnStart = items.length;
       const value = clip(blocksText(payload.content));
-      if (value) items.push({ id: String(payload.id ?? `m${items.length}`), kind: payload.role, text: value, ...at });
+      if (value) items.push({ id: String(payload.id ?? `${idPrefix}m${items.length}`), kind: payload.role, text: value, ...at });
     } else if (payload.type === "reasoning") {
       const summary = blocksText(payload.summary);
-      if (summary) items.push({ id: String(payload.id ?? `r${items.length}`), kind: "thinking", text: clip(summary), ...at });
+      if (summary) items.push({ id: String(payload.id ?? `${idPrefix}r${items.length}`), kind: "thinking", text: clip(summary), ...at });
     } else if (payload.type === "function_call" || payload.type === "custom_tool_call") {
       const name = String(payload.name ?? "tool");
       const args = payload.arguments ?? payload.input ?? "";
@@ -198,7 +238,14 @@ export function previewCodexAll(session: HistorySession): PreviewItem[] {
   return parseCodexText(readTail(session.path));
 }
 
-function parsePiText(text: string): PreviewItem[] {
+/** One file-offset window of a Codex rollout; older pages pass endOffset = previous window.start. */
+export function previewCodexWindow(session: HistorySession, maxBytes = MAX_PREVIEW_BYTES, endOffset = Number.MAX_SAFE_INTEGER, idPrefix = ""): PreviewWindow {
+  if (!session.path || !existsSync(session.path)) return { items: [], start: 0, size: 0 };
+  const window = readWindow(session.path, maxBytes, endOffset);
+  return { items: parseCodexText(window.text, idPrefix), start: window.start, size: window.size };
+}
+
+function parsePiText(text: string, idPrefix = ""): PreviewItem[] {
   const items: PreviewItem[] = [];
   const tools = new Map<string, PreviewItem>();
   for (const line of text.split("\n")) {
@@ -223,7 +270,7 @@ function parsePiText(text: string): PreviewItem[] {
         if (time && tool.time && time >= tool.time) tool.durationMs = time - tool.time;
       } else if (content || entry.message.toolName) {
         items.push({
-          id: `tr-${items.length}`,
+          id: `${idPrefix}tr-${items.length}`,
           kind: "tool",
           name: String(entry.message.toolName ?? "tool"),
           text: clip(content),
@@ -240,12 +287,12 @@ function parsePiText(text: string): PreviewItem[] {
       for (const [index, block] of content.entries()) {
         if (!block || typeof block !== "object") continue;
         if (block.type === "text" && typeof block.text === "string") {
-          items.push({ id: `${role}-${items.length}-${index}`, kind: role as PreviewKind, text: clip(block.text), ...at });
+          items.push({ id: `${idPrefix}${role}-${items.length}-${index}`, kind: role as PreviewKind, text: clip(block.text), ...at });
         } else if (block.type === "thinking" && typeof block.thinking === "string") {
-          items.push({ id: `${role}-${items.length}-${index}`, kind: "thinking", text: clip(block.thinking), ...at });
+          items.push({ id: `${idPrefix}${role}-${items.length}-${index}`, kind: "thinking", text: clip(block.thinking), ...at });
         } else if (block.type === "toolCall") {
           const name = String(block.name ?? "tool");
-          const id = String(block.id ?? `${role}-${items.length}-${index}`);
+          const id = String(block.id ?? `${idPrefix}${role}-${items.length}-${index}`);
           const item: PreviewItem = {
             id,
             kind: "tool",
@@ -267,7 +314,7 @@ function parsePiText(text: string): PreviewItem[] {
             if (block.isError === true) tool.status = "error";
           } else {
             items.push({
-              id: `tr-${items.length}`,
+              id: `${idPrefix}tr-${items.length}`,
               kind: "tool",
               name: String(block.toolName ?? "tool"),
               text: clip(out),
@@ -280,7 +327,7 @@ function parsePiText(text: string): PreviewItem[] {
       }
     } else {
       const value = clip(blocksText(content));
-      if (value) items.push({ id: `${role}-${items.length}`, kind: role as PreviewKind, text: value, ...at });
+      if (value) items.push({ id: `${idPrefix}${role}-${items.length}`, kind: role as PreviewKind, text: value, ...at });
     }
   }
   // Derive per-turn duration from user message to the last record before the next user message.
@@ -307,6 +354,12 @@ export function previewPi(session: HistorySession, limit = 120): PreviewItem[] {
 export function previewPiAll(session: HistorySession): PreviewItem[] {
   if (!session.path || !existsSync(session.path)) return [];
   return parsePiText(readTail(session.path, 2 * 1024 * 1024));
+}
+
+export function previewPiWindow(session: HistorySession, maxBytes = 2 * 1024 * 1024, endOffset = Number.MAX_SAFE_INTEGER, idPrefix = ""): PreviewWindow {
+  if (!session.path || !existsSync(session.path)) return { items: [], start: 0, size: 0 };
+  const window = readWindow(session.path, maxBytes, endOffset);
+  return { items: parsePiText(window.text, idPrefix), start: window.start, size: window.size };
 }
 
 /**

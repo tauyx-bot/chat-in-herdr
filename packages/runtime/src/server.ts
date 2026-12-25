@@ -26,7 +26,7 @@ import { syncLocalHistory } from "../../storage/src/sync.js";
 import { HistoryStore, type StoredSession } from "../../storage/src/history-store.js";
 import type { ProviderId } from "../../providers/src/types.js";
 import { PreviewCache, type Preview } from "../../history/src/preview-cache.js";
-import { previewCodexAll, previewPiAll, type PreviewItem } from "../../history/src/preview.js";
+import { previewCodexWindow, previewPiWindow, type PreviewItem, type PreviewWindow } from "../../history/src/preview.js";
 import {
   listMachines,
   readRemoteCodexHistory,
@@ -77,7 +77,7 @@ export class RuntimeServer {
   /** Session keys each client has open (gets patches for) — everything else gets summaries only. */
   private readonly opened = new WeakMap<Peer, Set<string>>();
   private readonly previews = new PreviewCache();
-  private readonly fullPreviews = new Map<string, PreviewItem[]>();
+  private readonly fullPreviews = new Map<string, PreviewWindow>();
   private readonly remotePreviews = new Map<string, Promise<Preview>>();
   private readonly remoteHistory = new Map<string, Promise<boolean>>();
   private readonly modelCache = new Map<ProviderId, Array<{ id: string; name?: string; reasoning?: string[] }>>();
@@ -476,31 +476,68 @@ export class RuntimeServer {
           return;
         }
         const pageKey = `${machine}:${session.provider}:${session.id}`;
-        let all = this.fullPreviews.get(pageKey);
-        if (!all) {
-          if (machine === "local") {
-            all = session.provider === "codex" ? previewCodexAll(session) : session.provider === "pi" ? previewPiAll(session) : [];
-          } else if (session.path && (session.provider === "codex" || session.provider === "pi")) {
-            const conn = await this.sessions.coreConnection();
-            const preview = session.provider === "codex"
-              ? await readRemoteCodexPreview(conn, machine, session.path, 5000)
-              : await readRemotePiPreview(conn, machine, session.path, 5000);
-            all = preview.items;
-          } else {
-            all = [];
-          }
-          this.fullPreviews.set(pageKey, all);
-          if (this.fullPreviews.size > 12) this.fullPreviews.delete(this.fullPreviews.keys().next().value as string);
-        }
         const before = typeof request.before === "string" ? request.before : "";
         const limit = Math.min(100, Math.max(1, Number(request.limit) || 50));
-        let end = all.length;
+        if (machine !== "local") {
+          let win = this.fullPreviews.get(pageKey);
+          if (!win) {
+            let items: PreviewItem[] = [];
+            if (session.path && (session.provider === "codex" || session.provider === "pi")) {
+              try {
+                const conn = await this.sessions.coreConnection();
+                const preview = session.provider === "codex"
+                  ? await readRemoteCodexPreview(conn, machine, session.path, 5000)
+                  : await readRemotePiPreview(conn, machine, session.path, 5000);
+                items = preview.items;
+              } catch {
+                items = [];
+              }
+            }
+            win = { items, start: 0, size: 0 };
+            this.fullPreviews.set(pageKey, win);
+            if (this.fullPreviews.size > 12) this.fullPreviews.delete(this.fullPreviews.keys().next().value as string);
+          }
+          let end = win.items.length;
+          if (before) {
+            const index = win.items.findIndex((item) => item.id === before);
+            end = index >= 0 ? index : 0;
+          }
+          const start = Math.max(0, end - limit);
+          reply({ items: win.items.slice(start, end), more: start > 0 });
+          return;
+        }
+        if (session.provider !== "codex" && session.provider !== "pi") {
+          reply({ items: [], more: false });
+          return;
+        }
+        const chunkSize = session.provider === "codex" ? 4 * 1024 * 1024 : 2 * 1024 * 1024;
+        const load = (endOffset: number, prefix: string): PreviewWindow =>
+          session.provider === "codex"
+            ? previewCodexWindow(session, chunkSize, endOffset, prefix)
+            : previewPiWindow(session, chunkSize, endOffset, prefix);
+        let win = this.fullPreviews.get(pageKey);
+        if (!win) {
+          win = load(Number.MAX_SAFE_INTEGER, "");
+          this.fullPreviews.set(pageKey, win);
+          if (this.fullPreviews.size > 12) this.fullPreviews.delete(this.fullPreviews.keys().next().value as string);
+        }
+        let end = win.items.length;
         if (before) {
-          const index = all.findIndex((item) => item.id === before);
+          let index = win.items.findIndex((item) => item.id === before);
+          // Reaching the start of the current file window: read the previous chunk by byte offset.
+          while (index === 0 && win.start > 0) {
+            const previousStart = win.start;
+            const prev = load(previousStart, `${previousStart}:`);
+            if (prev.items.length) win.items = [...prev.items, ...win.items];
+            win.start = prev.start;
+            if (prev.start >= previousStart) break;
+            index = win.items.findIndex((item) => item.id === before);
+          }
           end = index >= 0 ? index : 0;
+          this.fullPreviews.set(pageKey, win);
         }
         const start = Math.max(0, end - limit);
-        reply({ items: all.slice(start, end), more: start > 0 });
+        reply({ items: win.items.slice(start, end), more: start > 0 || win.start > 0 });
         return;
       }
       case "session.list": {

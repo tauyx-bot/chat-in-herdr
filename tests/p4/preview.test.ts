@@ -184,3 +184,43 @@ test("Pi preview merges tool results and derives turn duration", async () => {
     await removeDir(home);
   }
 });
+
+
+test("Codex preview windows page older items by file byte offset without gaps", async () => {
+  const home = await mkdtemp(join(tmpdir(), "cip-preview-"));
+  try {
+    const rollout = join(home, "rollout.jsonl");
+    const lines = [];
+    for (let i = 1; i <= 120; i++) {
+      lines.push(JSON.stringify({
+        timestamp: new Date(1700000000000 + i * 1000).toISOString(),
+        type: "response_item",
+        payload: { type: "message", id: `w${i}`, role: i % 2 ? "user" : "assistant", content: [{ type: "output_text", text: `消息内容 ${i} ${"x".repeat(60)}` }] },
+      }));
+    }
+    await writeFile(rollout, lines.join("\n") + "\n", "utf8");
+    const session = {
+      id: "t1", provider: "codex", title: "Window", cwd: null, updatedAt: 0, pinned: false,
+      projectKey: "", projectName: "", projectRank: 0, threadRank: null, path: rollout,
+    } as HistorySession;
+    const mod = await import("../../packages/history/src/preview.js");
+    const seen: string[] = [];
+    let window = mod.previewCodexWindow(session, 700, Number.MAX_SAFE_INTEGER, "");
+    seen.unshift(...window.items.map((item: any) => item.id));
+    let guard = 0;
+    while (window.start > 0 && guard++ < 200) {
+      const previousStart = window.start;
+      window = mod.previewCodexWindow(session, 700, previousStart, `${previousStart}:`);
+      seen.unshift(...window.items.map((item: any) => item.id));
+      assert.ok(window.start < previousStart, "cursor moves toward the file start");
+    }
+    assert.equal(window.start, 0);
+    assert.equal(seen.length, 120);
+    assert.equal(new Set(seen).size, 120);
+    assert.equal(seen[0], "w1");
+    assert.equal(seen[seen.length - 1], "w120");
+  } finally {
+    await removeDir(home);
+  }
+});
+

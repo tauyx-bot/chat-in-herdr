@@ -101,6 +101,9 @@ export default class ChatInHerdr extends View {
     this.sidebarTimeline.sticky = false;
     this.sidebarTimeline.top = 0;
     this.hoverItem = null;
+    this.narrow = false;
+    this.sidebarCollapsed = false;
+    this.sidebarWideCollapsed = false;
     this.hoverSession = null;
     this.processDetail = "standard";
     this.fontSize = 14;
@@ -862,6 +865,7 @@ export default class ChatInHerdr extends View {
     this.searchHits = [];
     this.searchIndex = 0;
     this.searchCurrentId = null;
+    if (this.narrow) this.sidebarCollapsed = true;
     const remembered = this.scrollMemory[key];
     if (remembered && !remembered.sticky) {
       this.timeline.sticky = false;
@@ -1280,6 +1284,7 @@ export default class ChatInHerdr extends View {
 
   toggleSidebar(cx) {
     this.sidebarCollapsed = !this.sidebarCollapsed;
+    if (!this.narrow) this.sidebarWideCollapsed = this.sidebarCollapsed;
     this.changed();
   }
 
@@ -2202,6 +2207,7 @@ export default class ChatInHerdr extends View {
       .on_action("cih_turn_prev", (_e, c) => this.navigateTurn(-1, c))
       .on_action("cih_turn_next", (_e, c) => this.navigateTurn(1, c))
       .on_action("cih_escape", (_e, c) => this.handleEscape(c))
+      .relative()
       .size_full()
       .min_h(0)
       .bg(T.bg)
@@ -2210,10 +2216,19 @@ export default class ChatInHerdr extends View {
         const narrow = size.width / uiScale() < 760;
         if (narrow !== this.narrow) {
           this.narrow = narrow;
+          if (narrow) {
+            this.sidebarWideCollapsed = this.sidebarCollapsed;
+            this.sidebarCollapsed = true;
+          } else {
+            this.sidebarCollapsed = this.sidebarWideCollapsed;
+          }
           this.changed();
         }
       })
       .when(!this.sidebarCollapsed && !this.narrow, (el) => el.child(this.sidebar))
-      .child(this.panel);
+      .child(this.panel)
+      .when(this.narrow && !this.sidebarCollapsed, (el) =>
+        el.child(div().absolute().left(0).top(0).bottom(0).shadow_md().child(this.sidebar)),
+      );
   }
 }
