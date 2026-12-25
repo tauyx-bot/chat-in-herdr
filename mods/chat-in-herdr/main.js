@@ -2,8 +2,8 @@
 // on-demand connection + drafts + live session events from the single Runtime.
 import { Buffer } from "buffer";
 import { WebSocket } from "websocket";
-import { View, div, image } from "gpui-kit";
-import { h_flex, v_flex, InputState, Input, TextView } from "gpui-base";
+import { View, div, image, list } from "gpui-kit";
+import { h_flex, v_flex, InputState, Input, Scrollbar, VirtualListScrollHandle } from "gpui-base";
 import { appHome, hc, pickFiles, pickFolder, readTextFile, terminals, theme } from "herdr";
 import { fileName, isLight, normalizeInk, statusLabel } from "./render/theme.js";
 import { createMarkdown, hasMath, mathParts } from "./render/markdown.js";
@@ -78,7 +78,10 @@ export default class ChatInHerdr extends View {
     this.askCustom = {};
     this.attachments = [];
     this.attachmentDrafts = {};
-    this.timelineLimit = 240;
+    this.timelineLimit = 30;
+    this.previewCache = new Map();
+    this.timelineScroll = VirtualListScrollHandle.new();
+    this.selectedItemId = null;
     this.models = [];
     this.modelId = null;
     this.thinking = null;
@@ -87,7 +90,7 @@ export default class ChatInHerdr extends View {
     this.plan = null;
     this.goal = null;
     this.goalOpen = false;
-    this.timelineLimit = 240;
+    this.timelineLimit = 30;
     this.goalInput = InputState.new({ placeholder: "输入目标…" });
     this.search = InputState.new({ placeholder: "搜索标题或项目…" });
     this.composer = InputState.new({ placeholder: "询问 Agent，输入消息开始实时对话…" });
@@ -414,7 +417,8 @@ export default class ChatInHerdr extends View {
     const seq = ++this.previewSeq;
     this.selected = session;
     this.selectedKey = key;
-    this.items = [];
+    const cachedItems = this.previewCache.get(key);
+    this.items = cachedItems ? cachedItems.slice() : [];
     this.ask = null;
     this.askBusy = false;
     this.askIndex = 0;
@@ -429,8 +433,9 @@ export default class ChatInHerdr extends View {
     this.goal = null;
     this.goalOpen = false;
     this.attachments = this.attachmentDrafts[key] ? [...this.attachmentDrafts[key]] : [];
-    this.timelineLimit = 240;
-    this.previewLoading = true;
+    this.timelineLimit = 30;
+    this.selectedItemId = null;
+    this.previewLoading = !cachedItems;
     this.error = null;
     this.settingDraft = true;
     this.composer.set_value(this.drafts[key] ?? "");
@@ -456,7 +461,10 @@ export default class ChatInHerdr extends View {
         .then((out) => {
           if (seq !== this.previewSeq) return;
           this.items = Array.isArray(out?.items) ? out.items : [];
+          this.previewCache.set(key, this.items);
+          if (this.previewCache.size > 16) this.previewCache.delete(this.previewCache.keys().next().value);
           this.previewLoading = false;
+          this.timelineScroll.scroll_to_bottom();
           this.prefetchMath(cx);
           cx.notify();
         })
@@ -521,7 +529,7 @@ export default class ChatInHerdr extends View {
     const ink = normalizeInk(t.foreground);
     const missing = [];
     const seen = new Set();
-    for (const item of this.items) {
+    for (const item of this.items.slice(-this.timelineLimit)) {
       if (item.kind !== "assistant" && item.kind !== "user") continue;
       const text = String(item.text ?? "");
       if (!hasMath(text)) continue;
@@ -1177,7 +1185,7 @@ export default class ChatInHerdr extends View {
       .child(div().flex_1().min_h(0).overflow_y_scrollbar().px(6).pb(8).children(rows.length ? rows : [div().p(12).text_size(12).text_color(t.dim).child(this.state === "loading" ? "正在读取历史…" : "没有匹配的对话")]));
   }
 
-  renderItem(item, t, cx) {
+  renderItem(item, t, cx, interactive = true) {
     if (item.kind === "user") {
       const light = isLight(t.background);
       return h_flex()
@@ -1213,14 +1221,15 @@ export default class ChatInHerdr extends View {
         .child(div().text_size(12).text_color(t.dim).child(`▸ ${item.name || "tool"}`))
         .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.dim).child(String(item.text ?? "").slice(0, 240)));
     }
-    return v_flex()
+    const body = v_flex()
       .w_full()
       .min_w(0)
       .gap(4)
       .text_size(14)
       .text_color(t.foreground)
-      .child(this.richText(item, t))
-      .child(
+      .child(this.richText(item, t));
+    if (!interactive) return body;
+    return body.child(
         h_flex()
           .gap(10)
           .opacity(0.55)
@@ -1255,30 +1264,10 @@ export default class ChatInHerdr extends View {
     cx.notify();
   }
 
-  timelineNodes(cx, t) {
-    if (this.previewLoading) return [div().text_size(12).text_color(t.dim).child("正在读取预览…")];
-    if (!this.items.length) return [div().text_size(12).text_color(t.dim).child("暂无可用预览；可以点击连接，让 Agent 恢复该会话。")];
-    const nodes = [];
+  buildTimelineRows() {
+    const rows = [];
     const hidden = Math.max(0, this.items.length - this.timelineLimit);
-    if (hidden > 0) {
-      nodes.push(
-        h_flex()
-          .id("cip-show-earlier")
-          .h(28)
-          .justify_center()
-          .items_center()
-          .rounded(6)
-          .cursor_pointer()
-          .hover((style) => style.bg(t.hover))
-          .text_size(11.5)
-          .text_color(t.dim)
-          .on_click((_event, cx) => {
-            this.timelineLimit += 240;
-            cx.notify();
-          })
-          .child(`显示更早的 ${hidden} 条`),
-      );
-    }
+    if (hidden > 0) rows.push({ type: "earlier", key: "e", count: hidden });
     const visible = hidden > 0 ? this.items.slice(-this.timelineLimit) : this.items;
     let i = 0;
     while (i < visible.length) {
@@ -1290,42 +1279,88 @@ export default class ChatInHerdr extends View {
           group.push(visible[i]);
           i++;
         }
-        const key = `${this.selectedKey}:${start + hidden}`;
+        const key = `p:${hidden + start}`;
         const open = this.expandedGroups.has(key);
-        const tools = group.filter((x) => x.kind === "tool").length;
-        const summary = tools > 0 ? `已运行 ${tools} 条命令${group.length > tools ? " · 含思考" : ""}` : "思考过程";
-        nodes.push(
-          v_flex()
-            .gap(6)
-            .child(
-              h_flex()
-                .id(`cip-process-${start}`)
-                .h(30)
-                .px(8)
-                .gap(6)
-                .items_center()
-                .rounded(6)
-                .cursor_pointer()
-                .hover((style) => style.bg(t.hover))
-                .on_click((_event, cx) => this.toggleProcess(key, cx))
-                .child(div().text_size(11).text_color(t.dim).child(open ? "▾" : "▸"))
-                .child(div().text_size(12).text_color(t.muted).child(summary)),
-            ),
-        );
+        rows.push({ type: "process", key, group, open });
         if (open) {
-          nodes.push(
-            v_flex()
-              .pl(22)
-              .gap(6)
-              .children(group.map((child) => this.renderItem(child, t, cx))),
-          );
+          for (let j = 0; j < group.length; j++) {
+            rows.push({ type: "item", key: `i:${hidden + start + j}`, item: group[j], child: true });
+          }
         }
         continue;
       }
-      nodes.push(this.renderItem(item, t, cx));
+      rows.push({ type: "item", key: `i:${hidden + i}`, item });
       i++;
     }
-    return nodes;
+    return rows;
+  }
+
+  renderTimelineRow(row, t) {
+    if (row.type === "earlier") {
+      return h_flex()
+        .h(28)
+        .justify_center()
+        .items_center()
+        .rounded(6)
+        .text_size(11.5)
+        .text_color(t.dim)
+        .child(`显示更早的 ${row.count} 条`);
+    }
+    if (row.type === "process") {
+      const tools = row.group.filter((item) => item.kind === "tool").length;
+      const summary = tools > 0 ? `已运行 ${tools} 条命令${row.group.length > tools ? " · 含思考" : ""}` : "思考过程";
+      return h_flex()
+        .h(30)
+        .px(8)
+        .gap(6)
+        .items_center()
+        .rounded(6)
+        .child(div().text_size(11).text_color(t.dim).child(row.open ? "▾" : "▸"))
+        .child(div().text_size(12).text_color(t.muted).child(summary));
+    }
+    const inner = this.renderItem(row.item, t, null, false);
+    return row.child ? v_flex().pl(22).child(inner) : inner;
+  }
+
+  onTimelineItemClick(key, cx) {
+    if (key === "e") {
+      this.timelineLimit += 30;
+      this.timelineScroll.scroll_to_item(0);
+      cx.notify();
+      return;
+    }
+    if (String(key).startsWith("p:")) {
+      this.toggleProcess(String(key), cx);
+      return;
+    }
+    if (String(key).startsWith("i:")) {
+      const item = this.items[Number(String(key).slice(2))];
+      if (item) {
+        this.selectedItemId = item.id;
+        cx.notify();
+      }
+    }
+  }
+
+  timelineView(cx, t) {
+    if (this.previewLoading) {
+      return v_flex().flex_1().min_h(0).px(20).py(14).child(div().text_size(12).text_color(t.dim).child("正在读取预览…"));
+    }
+    if (!this.items.length) {
+      return v_flex().flex_1().min_h(0).px(20).py(14).child(div().text_size(12).text_color(t.dim).child("暂无可用预览；可以点击连接，让 Agent 恢复该会话。"));
+    }
+    const rows = this.buildTimelineRows();
+    return v_flex()
+      .relative()
+      .flex_1()
+      .w_full()
+      .min_h(0)
+      .child(
+        list("cip-timeline-list", rows.length, (index) => rows[index].key, (index) => this.renderTimelineRow(rows[index], t))
+          .track_scroll(this.timelineScroll)
+          .on_item_click((key, cx) => this.onTimelineItemClick(key, cx)),
+      )
+      .child(Scrollbar.vertical("cip-timeline-list").absolute().inset_0());
   }
 
   rightPanel(cx, t) {
@@ -1344,6 +1379,7 @@ export default class ChatInHerdr extends View {
     const status = this.live[key];
     const connected = status === "connected" || status === "working" || status === "connecting";
     const badgeColor = status === "connected" ? (t.done ?? "#22a06b") : status === "working" ? t.accent : status === "error" ? (t.blocked ?? "#d14343") : t.muted;
+    const selectedItem = this.selectedItemId ? this.items.find((item) => item.id === this.selectedItemId) : null;
 
     return v_flex()
       .flex_1()
@@ -1363,18 +1399,22 @@ export default class ChatInHerdr extends View {
           .when(!connected, (el) => el.child(this.button("cip-connect", "连接", () => this.connectSelected(cx), false, t)))
           .child(this.button("cip-refresh", "刷新", () => this.refresh(cx), false, t)),
       )
-      .child(
-        v_flex()
-          .id("cip-timeline")
-          .flex_1()
-          .w_full()
-          .min_h(0)
-          .overflow_y_scrollbar()
-          .px(20)
-          .py(14)
-          .gap(12)
-          .children(this.timelineNodes(cx, t)),
+      .when(Boolean(selectedItem), (el) =>
+        el.child(
+          h_flex()
+            .h(28)
+            .px(16)
+            .gap(10)
+            .items_center()
+            .border_b(1)
+            .border_color(t.border)
+            .child(div().flex_1().text_size(11).text_color(t.dim).child("已选消息"))
+            .child(div().text_size(11).cursor_pointer().on_click((_event, cx) => cx.write_to_clipboard(String(selectedItem.text ?? ""))).child("复制"))
+            .child(div().text_size(11).cursor_pointer().on_click((_event, cx) => cx.write_to_clipboard(String(selectedItem.text ?? ""))).child("复制 Markdown"))
+            .child(div().text_size(11).text_color(t.dim).cursor_pointer().on_click((_event, cx) => { this.selectedItemId = null; cx.notify(); }).child("取消")),
+        ),
       )
+      .child(this.timelineView(cx, t))
       .when(Boolean(this.error), (el) => el.child(div().px(16).pb(6).text_size(11.5).text_color(t.blocked ?? "#d14343").child(this.error)))
       .when(Boolean(this.ask), (el) => el.child(this.renderAsk(cx, t)))
       .when(Boolean(this.plan), (el) => el.child(this.renderPlan(cx, t)))
