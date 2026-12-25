@@ -18,6 +18,9 @@ export interface PreviewItem {
   durationMs?: number;
   output?: string;
   time?: number;
+  cwd?: string;
+  turnMs?: number;
+  changes?: Array<{ path: string; kind?: string; diff?: string }>;
 }
 
 function toolCategory(name: string): string {
@@ -89,23 +92,59 @@ function blocksText(content: unknown): string {
   return parts.join("\n").trim();
 }
 
+function parseExitCode(output: string): number | undefined {
+  const match = output.match(/(?:Process exited with code|Exit code:|exited with code)\s*(-?\d+)/i);
+  if (!match) return undefined;
+  const value = Number(match[1]);
+  return Number.isFinite(value) ? value : undefined;
+}
+
+function patchChanges(input: string): Array<{ path: string; kind?: string; diff?: string }> {
+  const changes: Array<{ path: string; kind?: string; diff?: string }> = [];
+  let current: { path: string; kind?: string; diff?: string } | undefined;
+  for (const line of input.split("\n")) {
+    const header = line.match(/^\*\*\* (Update|Add|Delete) File: (.+)$/);
+    if (header) {
+      current = { path: header[2]!.trim(), kind: header[1]!.toLowerCase(), diff: "" };
+      changes.push(current);
+    } else if (current && (line.startsWith("+") || line.startsWith("-") || line.startsWith("@@") || line.startsWith(" "))) {
+      current.diff = (current.diff ? current.diff + "\n" : "") + line;
+    }
+  }
+  return changes.map((change) => ({ ...change, ...(change.diff ? {} : { diff: undefined }) }));
+}
+
 /** Read one Codex rollout read-only. Returns at most `limit` recent timeline items. */
 function parseCodexText(text: string): PreviewItem[] {
   const items: PreviewItem[] = [];
+  const tools = new Map<string, PreviewItem>();
+  let turnStart = -1;
   for (const line of text.split("\n")) {
-    // Tool outputs are most of a rollout's bytes and are never shown: skip them unparsed.
-    if (!line.includes('"response_item"') || line.includes('"type":"function_call_output"') || line.includes('"type":"custom_tool_call_output"')) continue;
+    if (!line.includes('"response_item"') && !line.includes('"event_msg"')) continue;
     let record: any;
     try {
       record = JSON.parse(line);
     } catch {
       continue;
     }
-    if (record.type !== "response_item") continue;
     const payload = record.payload ?? {};
     const time = Date.parse(String(record.timestamp ?? "")) || undefined;
+    if (record.type === "event_msg") {
+      if (payload.type === "task_started") {
+        if (turnStart < 0) turnStart = items.length;
+      } else if (payload.type === "task_complete") {
+        const raw = Number(payload.duration_ms ?? payload.durationMs);
+        if (Number.isFinite(raw) && raw >= 0 && turnStart >= 0) {
+          for (let i = turnStart; i < items.length; i++) items[i]!.turnMs = Math.round(raw);
+        }
+        turnStart = -1;
+      }
+      continue;
+    }
+    if (record.type !== "response_item") continue;
     const at = time ? { time } : {};
     if (payload.type === "message" && (payload.role === "user" || payload.role === "assistant")) {
+      if (payload.role === "user") turnStart = items.length;
       const value = clip(blocksText(payload.content));
       if (value) items.push({ id: String(payload.id ?? `m${items.length}`), kind: payload.role, text: value, ...at });
     } else if (payload.type === "reasoning") {
@@ -114,16 +153,35 @@ function parseCodexText(text: string): PreviewItem[] {
     } else if (payload.type === "function_call" || payload.type === "custom_tool_call") {
       const name = String(payload.name ?? "tool");
       const args = payload.arguments ?? payload.input ?? "";
-      items.push({
-        id: String(payload.call_id ?? payload.id ?? `t${items.length}`),
+      const argsText = String(args);
+      const id = String(payload.call_id ?? payload.id ?? `t${items.length}`);
+      const changes = /apply_patch|patch/i.test(name) ? patchChanges(argsText) : [];
+      const item: PreviewItem = {
+        id,
         kind: "tool",
         name,
-        category: toolCategory(name),
+        category: toolCategory(/apply_patch|patch/i.test(name) ? "edit" : name),
         detail: toolDetail(args),
-        text: clip(String(args)),
+        text: clip(argsText),
         status: "completed",
+        ...(changes.length ? { changes } : {}),
         ...at,
-      });
+      };
+      tools.set(id, item);
+      items.push(item);
+    } else if (payload.type === "function_call_output" || payload.type === "custom_tool_call_output") {
+      const id = String(payload.call_id ?? payload.id ?? "");
+      const tool = tools.get(id);
+      if (tool) {
+        const output = clip(blocksText(payload.output ?? payload.content ?? ""));
+        if (output) tool.output = output;
+        const exitCode = parseExitCode(output);
+        if (exitCode !== undefined) {
+          tool.exitCode = exitCode;
+          tool.status = exitCode === 0 ? "completed" : "error";
+        }
+        if (time && tool.time && time >= tool.time) tool.durationMs = time - tool.time;
+      }
     }
   }
   return items;
@@ -142,6 +200,7 @@ export function previewCodexAll(session: HistorySession): PreviewItem[] {
 
 function parsePiText(text: string): PreviewItem[] {
   const items: PreviewItem[] = [];
+  const tools = new Map<string, PreviewItem>();
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
     let entry: any;
@@ -152,43 +211,89 @@ function parsePiText(text: string): PreviewItem[] {
     }
     if (entry.type !== "message" || !entry.message) continue;
     const role = entry.message.role;
-    if (role !== "user" && role !== "assistant") continue;
-    const time = Date.parse(String(entry.timestamp ?? "")) || undefined;
+    const time = Date.parse(String(entry.timestamp ?? entry.message.timestamp ?? "")) || undefined;
     const at = time ? { time } : {};
+    if (role === "toolResult") {
+      const id = String(entry.message.toolCallId ?? entry.message.tool_call_id ?? "");
+      const content = blocksText(entry.message.content ?? entry.message.result ?? "");
+      const tool = tools.get(id);
+      if (tool) {
+        if (content) tool.output = clip(content);
+        if (entry.message.isError === true) tool.status = "error";
+        if (time && tool.time && time >= tool.time) tool.durationMs = time - tool.time;
+      } else if (content || entry.message.toolName) {
+        items.push({
+          id: `tr-${items.length}`,
+          kind: "tool",
+          name: String(entry.message.toolName ?? "tool"),
+          text: clip(content),
+          output: clip(content),
+          status: entry.message.isError === true ? "error" : "completed",
+          ...at,
+        });
+      }
+      continue;
+    }
+    if (role !== "user" && role !== "assistant") continue;
     const content = entry.message.content;
     if (Array.isArray(content)) {
       for (const [index, block] of content.entries()) {
         if (!block || typeof block !== "object") continue;
         if (block.type === "text" && typeof block.text === "string") {
-          items.push({ id: `${role}-${items.length}-${index}`, kind: role, text: clip(block.text), ...at });
+          items.push({ id: `${role}-${items.length}-${index}`, kind: role as PreviewKind, text: clip(block.text), ...at });
         } else if (block.type === "thinking" && typeof block.thinking === "string") {
           items.push({ id: `${role}-${items.length}-${index}`, kind: "thinking", text: clip(block.thinking), ...at });
         } else if (block.type === "toolCall") {
           const name = String(block.name ?? "tool");
-          items.push({
-            id: `${role}-${items.length}-${index}`,
+          const id = String(block.id ?? `${role}-${items.length}-${index}`);
+          const item: PreviewItem = {
+            id,
             kind: "tool",
             name,
             category: toolCategory(name),
             detail: toolDetail(block.arguments),
-            text: clip(JSON.stringify(block.arguments ?? {})),
+            text: clip(typeof block.arguments === "string" ? block.arguments : JSON.stringify(block.arguments ?? {})),
             status: "completed",
             ...at,
-          });
+          };
+          tools.set(id, item);
+          items.push(item);
         } else if (block.type === "toolResult") {
-          items.push({
-            id: `${role}-${items.length}-${index}`,
-            kind: "tool",
-            name: String(block.toolName ?? "tool"),
-            text: clip(blocksText(block.result ?? block.content ?? "")),
-            status: "completed",
-          });
+          const id = String(block.toolCallId ?? "");
+          const out = blocksText(block.result ?? block.content ?? "");
+          const tool = tools.get(id);
+          if (tool) {
+            if (out) tool.output = clip(out);
+            if (block.isError === true) tool.status = "error";
+          } else {
+            items.push({
+              id: `tr-${items.length}`,
+              kind: "tool",
+              name: String(block.toolName ?? "tool"),
+              text: clip(out),
+              output: clip(out),
+              status: block.isError === true ? "error" : "completed",
+              ...at,
+            });
+          }
         }
       }
     } else {
       const value = clip(blocksText(content));
-      if (value) items.push({ id: `${role}-${items.length}`, kind: role, text: value });
+      if (value) items.push({ id: `${role}-${items.length}`, kind: role as PreviewKind, text: value, ...at });
     }
+  }
+  // Derive per-turn duration from user message to the last record before the next user message.
+  for (let i = 0; i < items.length; ) {
+    if (items[i]!.kind !== "user") { i++; continue; }
+    let j = i + 1;
+    while (j < items.length && items[j]!.kind !== "user") j++;
+    const startTime = items[i]!.time;
+    const endTime = items[j - 1]?.time;
+    if (startTime && endTime && endTime >= startTime) {
+      for (let k = i; k < j; k++) items[k]!.turnMs = endTime - startTime;
+    }
+    i = j;
   }
   return items;
 }

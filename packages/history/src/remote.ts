@@ -93,8 +93,29 @@ try:
             if isinstance(block, dict) and isinstance(block.get('text'), str):
                 parts.append(block['text'])
         return '\\n'.join(parts).strip()
+    def tool_category(name):
+        n = (name or '').lower()
+        if any(k in n for k in ('bash','shell','exec','command','terminal','powershell')): return 'command'
+        if any(k in n for k in ('edit','write','patch','apply','create_file','replace','delete_file')): return 'edit'
+        if any(k in n for k in ('read','view','open_file','cat','get_file')): return 'read'
+        if any(k in n for k in ('grep','search','find','glob','list_dir')): return 'search'
+        if any(k in n for k in ('web','fetch','http','browse')): return 'web'
+        return 'unknown'
+    def tool_detail(args):
+        if isinstance(args, str):
+            try: args = json.loads(args)
+            except Exception: return ' '.join(args.split())[:160]
+        if not isinstance(args, dict): return ''
+        v = args.get('command') or args.get('cmd') or args.get('path') or args.get('file_path') or args.get('query') or args.get('pattern') or ''
+        if isinstance(v, list): v = ' '.join(str(x) for x in v)
+        return ' '.join(str(v).split())[:160]
+    def exit_code(output):
+        import re
+        m = re.search(r'(?:Process exited with code|Exit code:|exited with code)\\s*(-?\\d+)', output or '', re.I)
+        return int(m.group(1)) if m else None
+    tools = {}
     for line in text.split('\\n'):
-        if '"response_item"' not in line:
+        if '"response_item"' not in line and '"event_msg"' not in line:
             continue
         try:
             rec = json.loads(line)
@@ -113,7 +134,22 @@ try:
             if value:
                 items.append({'id': str(p.get('id') or ('r' + str(len(items)))), 'kind': 'thinking', 'text': value})
         elif t in ('function_call','custom_tool_call'):
-            items.append({'id': str(p.get('call_id') or p.get('id') or ('t' + str(len(items)))), 'kind': 'tool', 'name': str(p.get('name') or 'tool'), 'text': str(p.get('arguments') or p.get('input') or '')[:16000], 'status': 'completed'})
+            name = str(p.get('name') or 'tool')
+            args = p.get('arguments') if p.get('arguments') is not None else p.get('input')
+            cid = str(p.get('call_id') or p.get('id') or ('t' + str(len(items))))
+            item = {'id': cid, 'kind': 'tool', 'name': name, 'category': tool_category(name), 'detail': tool_detail(args), 'text': (args if isinstance(args, str) else json.dumps(args or {}))[:16000], 'status': 'completed'}
+            tools[cid] = item
+            items.append(item)
+        elif t in ('function_call_output','custom_tool_call_output'):
+            cid = str(p.get('call_id') or p.get('id') or '')
+            tool = tools.get(cid)
+            if tool:
+                out = blocks_text(p.get('output') or p.get('content') or '')[:16000]
+                if out: tool['output'] = out
+                code = exit_code(out)
+                if code is not None:
+                    tool['exitCode'] = code
+                    tool['status'] = 'completed' if code == 0 else 'error'
 except Exception as e:
     print(json.dumps({'error': str(e)}))
     raise SystemExit(0)

@@ -123,3 +123,64 @@ test("Codex preview keeps every item for paging and tags tool categories", async
     await removeDir(home);
   }
 });
+
+
+test("Codex preview merges tool output, exit code, duration and apply_patch changes", async () => {
+  const home = await mkdtemp(join(tmpdir(), "cip-preview-"));
+  try {
+    const rollout = join(home, "rollout.jsonl");
+    const records = [
+      { timestamp: "2026-12-25T01:00:00.000Z", type: "response_item", payload: { type: "message", id: "u1", role: "user", content: [{ type: "input_text", text: "run" }] } },
+      { timestamp: "2026-12-25T01:00:00.500Z", type: "event_msg", payload: { type: "task_started" } },
+      { timestamp: "2026-12-25T01:00:01.000Z", type: "response_item", payload: { type: "function_call", call_id: "f1", name: "shell", arguments: '{"command":"false"}' } },
+      { timestamp: "2026-12-25T01:00:03.500Z", type: "response_item", payload: { type: "function_call_output", call_id: "f1", output: "Process exited with code 2\nOutput:\nboom" } },
+      { timestamp: "2026-12-25T01:00:04.000Z", type: "response_item", payload: { type: "custom_tool_call", call_id: "p1", name: "apply_patch", input: "*** Begin Patch\n*** Update File: src/a.ts\n@@\n-old\n+new\n*** End Patch" } },
+      { timestamp: "2026-12-25T01:00:05.000Z", type: "response_item", payload: { type: "message", id: "a1", role: "assistant", content: [{ type: "output_text", text: "done" }] } },
+      { timestamp: "2026-12-25T01:00:08.000Z", type: "event_msg", payload: { type: "task_complete", duration_ms: 7500 } },
+    ];
+    await writeFile(rollout, records.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+    const session = {
+      id: "t1", provider: "codex", title: "Preview", cwd: null, updatedAt: 0, pinned: false,
+      projectKey: "", projectName: "", projectRank: 0, threadRank: null, path: rollout,
+    } as HistorySession;
+    const all = previewCodexAll(session);
+    const tool = all.find((item) => item.id === "f1")!;
+    assert.equal(tool.status, "error");
+    assert.equal(tool.exitCode, 2);
+    assert.equal(tool.durationMs, 2500);
+    assert.match(tool.output ?? "", /boom/);
+    const patch = all.find((item) => item.id === "p1")!;
+    assert.equal(patch.category, "edit");
+    assert.equal(patch.changes?.[0]?.path, "src/a.ts");
+    assert.match(patch.changes?.[0]?.diff ?? "", /-old/);
+    assert.ok(all.every((item) => item.turnMs === 7500));
+  } finally {
+    await removeDir(home);
+  }
+});
+
+test("Pi preview merges tool results and derives turn duration", async () => {
+  const home = await mkdtemp(join(tmpdir(), "cip-preview-"));
+  try {
+    const root = join(home, ".pi", "agent", "sessions", "x");
+    await mkdir(root, { recursive: true });
+    const path = join(root, "s2.jsonl");
+    const lines = [
+      { type: "session", id: "s2", cwd: "/work/proj" },
+      { timestamp: "2026-12-25T01:00:00.000Z", type: "message", message: { role: "user", content: [{ type: "text", text: "go" }] } },
+      { timestamp: "2026-12-25T01:00:01.000Z", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "tc1", name: "bash", arguments: { command: "ls" } }] } },
+      { timestamp: "2026-12-25T01:00:03.000Z", type: "message", message: { role: "toolResult", toolCallId: "tc1", toolName: "bash", content: [{ type: "text", text: "a.txt" }], isError: false } },
+      { timestamp: "2026-12-25T01:00:05.000Z", type: "message", message: { role: "assistant", content: [{ type: "text", text: "ok" }] } },
+    ];
+    await writeFile(path, lines.map((l) => JSON.stringify(l)).join("\n") + "\n", "utf8");
+    const session = readPiHistory(home)[0]!;
+    const items = readSessionPreview(session);
+    const tool = items.find((item) => item.id === "tc1")!;
+    assert.equal(tool.output, "a.txt");
+    assert.equal(tool.durationMs, 2000);
+    assert.equal(tool.category, "command");
+    assert.ok(items.every((item) => item.turnMs === 5000));
+  } finally {
+    await removeDir(home);
+  }
+});
