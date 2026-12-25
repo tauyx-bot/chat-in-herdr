@@ -21,6 +21,7 @@ import {
 import { syncLocalHistory } from "../../storage/src/sync.js";
 import { HistoryStore } from "../../storage/src/history-store.js";
 import type { ProviderId } from "../../providers/src/types.js";
+import { readSessionPreview } from "../../history/src/preview.js";
 
 export interface RuntimeOptions {
   stateDir?: string;
@@ -235,6 +236,33 @@ export class RuntimeServer {
         const counts = syncLocalHistory(this.history, this.home);
         this.historySynced = true;
         reply({ counts });
+        return;
+      }
+      case "preview.get": {
+        const machine = typeof request.machine === "string" && request.machine ? request.machine : "local";
+        const provider = typeof request.provider === "string" ? (request.provider as ProviderId) : null;
+        const id = typeof request.id === "string" ? request.id : "";
+        if (machine !== "local") {
+          fail("unsupported", "This machine's history preview is not available yet");
+          return;
+        }
+        this.ensureLocalHistory();
+        const session = (provider ? this.history.listSessions(machine, provider) : this.history.listSessions(machine)).find((row) => row.id === id);
+        if (!session) {
+          fail("not_found", "Session not found in the history index");
+          return;
+        }
+        reply({
+          session: {
+            id: session.id,
+            provider: session.provider,
+            title: session.title,
+            pinned: session.pinned,
+            projectKey: session.projectKey,
+            projectName: session.projectName,
+          },
+          items: readSessionPreview(session, 120, this.home),
+        });
         return;
       }
       case "draft.get": {
