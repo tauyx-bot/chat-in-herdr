@@ -74,6 +74,7 @@ export function iconBtn(id, name, onClick, opts = {}) {
     .rounded(R.sm)
     .flex_none()
     .child(icon(name, size, color));
+  if (opts.tip) el.tooltip(String(opts.tip));
   if (!onClick) return el;
   return el
     .cursor_pointer()

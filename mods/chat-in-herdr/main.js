@@ -1959,6 +1959,7 @@ export default class ChatInHerdr extends View {
             : null;
     const trigger = h_flex()
       .id("cip-more-trigger")
+      .tooltip("更多操作")
       .w(28)
       .h(28)
       .items_center()
@@ -1983,7 +1984,7 @@ export default class ChatInHerdr extends View {
       .border_b(1)
       .border_color(T.line1)
       .bg(T.bg)
-      .child(iconBtn("cip-sidebar-toggle", "panel", (c) => this.toggleSidebar(c), { color: T.ink3, box: 28, size: 15 }))
+      .child(iconBtn("cip-sidebar-toggle", "panel", (c) => this.toggleSidebar(c), { color: T.ink3, box: 28, size: 15, tip: this.sidebarCollapsed ? "展开侧栏" : "收起侧栏" }))
       .child(div().flex_1().min_w(0).whitespace_nowrap().truncate().text_size(F.body).line_height("22px").font_semibold().text_color(T.ink).child(title))
       .when(this.searchOpen, (el) =>
         el.child(
@@ -1998,9 +1999,9 @@ export default class ChatInHerdr extends View {
             .child(icon("search", 13, T.caption))
             .child(Input.new(this.timelineSearchInput).w(150).h(24).text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink).bg(T.control).border_1().border_color(T.control))
             .child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink3).child(this.searchHits.length ? `${this.searchIndex + 1}/${this.searchHits.length}` : "无匹配"))
-            .child(iconBtn("cip-find-prev", "arrow-up", (c) => this.searchStep(-1, c), { color: T.ink3, box: 22, size: 12 }))
-            .child(iconBtn("cip-find-next", "arrow-down", (c) => this.searchStep(1, c), { color: T.ink3, box: 22, size: 12 }))
-            .child(iconBtn("cip-find-close", "x", (c) => this.closeTimelineSearch(c), { color: T.ink3, box: 22, size: 12 })),
+            .child(iconBtn("cip-find-prev", "arrow-up", (c) => this.searchStep(-1, c), { color: T.ink3, box: 22, size: 12, tip: "上一处" }))
+            .child(iconBtn("cip-find-next", "arrow-down", (c) => this.searchStep(1, c), { color: T.ink3, box: 22, size: 12, tip: "下一处" }))
+            .child(iconBtn("cip-find-close", "x", (c) => this.closeTimelineSearch(c), { color: T.ink3, box: 22, size: 12, tip: "关闭查找" })),
         ),
       )
       .when(Boolean(statusNode), (el) => el.child(statusNode))

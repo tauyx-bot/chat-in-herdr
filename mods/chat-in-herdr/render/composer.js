@@ -109,6 +109,7 @@ function attachButton(view, cx) {
     .cursor_pointer()
     .hover((s) => s.bg(T.hover))
     .on_click((_e, c) => view.pickAttachments(c))
+    .tooltip("添加附件")
     .child(icon("plus", 16, T.ink2));
 }
 
@@ -201,6 +202,7 @@ function sendButton(view, cx) {
       .bg(T.blue)
       .cursor_pointer()
       .hover((s) => s.opacity(0.9))
+      .tooltip("停止")
       .on_click((_e, c) => view.stopSelected(c))
       .child(div().w(10).h(10).rounded(2).bg(T.white));
   }
@@ -238,6 +240,7 @@ function sendButton(view, cx) {
     .bg(T.blue)
     .cursor_pointer()
     .hover((s) => s.opacity(0.9))
+    .tooltip("发送")
     .on_click((_e, c) => view.send(c))
     .child(icon("arrow-up", 16, T.white));
 }
@@ -353,7 +356,7 @@ function queueRows(view, cx) {
           .child(icon("clock", 12, T.ink3))
           .child(div().flex_1().min_w(0).truncate().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink2).child(String(entry.text || "")))
           .child(linkBtn(`q-edit-${entry.id}`, "编辑", (c) => view.editQueued(entry.id, String(entry.text || ""), c), T.ink3))
-          .child(linkBtn(`q-now-${entry.id}`, "立即发送", (c) => view.queueAction("promote", entry.id, undefined, c), T.ink3))
+          .child(linkBtn(`q-now-${entry.id}`, state && state.phase === "working" ? "置顶" : "立即发送", (c) => view.queueAction("promote", entry.id, undefined, c), T.ink3))
           .child(linkBtn(`q-del-${entry.id}`, "删除", (c) => view.queueAction("remove", entry.id, undefined, c), T.ink3)),
       ),
     );

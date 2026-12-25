@@ -737,7 +737,16 @@ export class SessionManager {
     else if (action === "update") live.queue = live.queue.map((q) => (q.id === id ? { ...q, text: text ?? q.text } : q));
     else if (action === "promote") {
       const index = live.queue.findIndex((q) => q.id === id);
-      if (index > 0) {
+      if (index >= 0 && live.status !== "working") {
+        if (live.status === "error") this.setStatus(live, "connected");
+        const entry = live.queue.splice(index, 1)[0];
+        this.broadcast({ t: "event", event: "session.queue", key: live.key, list: live.queue.map((q) => ({ id: q.id, text: q.text })) });
+        if (entry) {
+          void this.send(live.machine, live.provider, live.id, entry.text, entry.attachments, undefined, true).catch((error) => {
+            this.setStatus(live, "error", error instanceof Error ? error.message : String(error));
+          });
+        }
+      } else if (index > 0) {
         const entry = live.queue.splice(index, 1)[0];
         if (entry) live.queue.unshift(entry);
       }

@@ -63,9 +63,10 @@ function topRow(view, cx) {
         color: T.ink3,
         box: 28,
         size: 15,
+        tip: "切换分组方式",
       }),
     )
-    .child(iconBtn("cip-new-chat", "plus", (c) => view.newSession(null, c), { color: T.ink2, box: 28, size: 16 }));
+    .child(iconBtn("cip-new-chat", "plus", (c) => view.newSession(null, c), { color: T.ink2, box: 28, size: 16, tip: "新对话" }));
 }
 
 function agentSeg(view) {
