@@ -16,7 +16,10 @@
     "test:p3": "npm run build && node --test dist/tests/p3/*.test.js",
     "test:p4": "npm run build && node --test dist/tests/p4/*.test.js",
     "test:p5": "npm run build && node --test dist/tests/p5/*.test.js",
-    "test:p6": "npm run build && node --test dist/tests/p6/*.test.js"
+    "test:p6": "npm run build && node --test dist/tests/p6/*.test.js",
+    "install:local": "node scripts/install.mjs",
+    "rollback:local": "node scripts/rollback.mjs",
+    "uninstall:local": "node scripts/uninstall.mjs"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
