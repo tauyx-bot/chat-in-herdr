@@ -82,11 +82,14 @@ test("Codex adapter: initialize, list, resume, send, stream, interrupt", async (
 test("Pi adapter: state, new session, prompt stream, tool events and abort", async () => {
   const tr = new FakeTransport();
   const events: AgentEvent[] = [];
+  let sessionFile = "/tmp/s.json";
   tr.onSent = (m) => {
     if (m.type === "get_state")
-      queueMicrotask(() => tr.receive({ id: m.id, type: "response", command: "get_state", success: true, data: { sessionFile: "/tmp/s.json" } }));
-    else if (m.type === "new_session")
+      queueMicrotask(() => tr.receive({ id: m.id, type: "response", command: "get_state", success: true, data: { sessionFile } }));
+    else if (m.type === "new_session") {
+      sessionFile = "/tmp/n.json";
       queueMicrotask(() => tr.receive({ id: m.id, type: "response", command: "new_session", success: true, data: { sessionFile: "/tmp/n.json" } }));
+    }
     else if (m.type === "abort")
       queueMicrotask(() => tr.receive({ id: m.id, type: "response", command: "abort", success: true, data: {} }));
   };
