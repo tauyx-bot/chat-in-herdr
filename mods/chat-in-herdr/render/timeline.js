@@ -339,7 +339,7 @@ function processSummary(group, view) {
 }
 
 const TOOL_ICON = { command: "terminal", edit: "file-text", read: "file-text", search: "search", web: "info", unknown: "wrench" };
-const TOOL_LABEL = { command: "运行了命令", edit: "修改了文件", read: "读取了文件", search: "搜索了内容", web: "联网查询", unknown: "" };
+const TOOL_LABEL = { command: "运行", edit: "修改", read: "读取", search: "搜索", web: "联网", unknown: "" };
 
 function toolLabel(item) {
   const category = item.category in TOOL_LABEL ? item.category : "unknown";
@@ -407,9 +407,14 @@ function toolRow(view, item) {
     .when(Boolean(arg), (el) =>
       el.child(div().flex_1().min_w(0).whitespace_nowrap().truncate().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.caption).child(arg)),
     )
+    .when(item.category === "edit" && Array.isArray(item.changes) && item.changes.length, (el) => {
+      const added = item.changes.reduce((sum, change) => sum + String(change.diff || "").split("\n").filter((l) => l.startsWith("+")).length, 0);
+      const removed = item.changes.reduce((sum, change) => sum + String(change.diff || "").split("\n").filter((l) => l.startsWith("-")).length, 0);
+      return el.child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.green).child(`+${added}`)).child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.red).child(`−${removed}`));
+    })
     .when(!arg, (el) => el.child(div().flex_1()))
     .when(running, (el) => el.child(spinner(12, T.blue)))
-    .when(failed, (el) => el.child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.red).child("失败")))
+    .when(failed, (el) => el.child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.red).child(typeof item.exitCode === "number" && item.exitCode !== 0 ? `失败 · 退出码 ${item.exitCode}` : "失败")))
     .when(Boolean(dur) && !running, (el) => el.child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.caption).child(dur)))
     .child(icon(open ? "chevron-down" : "chevron-right", 12, T.caption));
   const nodes = [head];
@@ -503,6 +508,8 @@ function detailBlock(id, label, text) {
     .border_1()
     .border_color(T.line1)
     .overflow_hidden()
+    .max_h(260)
+    .overflow_y_scrollbar()
     .child(div().px(10).pt(6).text_size(11).line_height("18px").text_color(T.ink3).child(label))
     .child(colored);
 }
