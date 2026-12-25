@@ -2,8 +2,8 @@
 // over one local Runtime (transport.js) that drives official agents via Herdr.
 import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex, InputState, TextareaState } from "gpui-base";
-import { appHome, checking, hc, pickFiles, pickFolder, readTextFile, terminals } from "herdr";
-import { T, F, R, COLUMN, uiScale } from "./render/tokens.js";
+import { appHome, checking, hc, pickFiles, pickFolder, readTextFile, terminals, window as herdrWindow } from "herdr";
+import { T, F, R, COLUMN, uiScale, applyTheme } from "./render/tokens.js";
 import { hasMath, mathParts, prose } from "./render/markdown.js";
 import { renderSidebar, AGENTS } from "./render/sidebar.js";
 import { timelineView } from "./render/timeline.js";
@@ -86,8 +86,10 @@ export default class ChatInHerdr extends View {
   init(_props, cx) {
     this.viewCx = cx;
     this.sidebarSeen = [];
-    this.sidebar = cx.new(pane((c) => renderSidebar(this, c)));
-    this.panel = cx.new(pane((c) => this.rightPanel(c)));
+    this.appearance = "auto";
+    this.sidebarMode = "time";
+    this.sidebar = cx.new(pane((c) => { applyTheme(this.appearance); return renderSidebar(this, c); }));
+    this.panel = cx.new(pane((c) => { applyTheme(this.appearance); return this.rightPanel(c); }));
     this.state = "starting";
     this.detail = "正在连接本地 Runtime…";
     this.runtime = null;
@@ -196,7 +198,7 @@ export default class ChatInHerdr extends View {
     // Everything the sidebar reads. These are replaced, never mutated, so comparing references is enough.
     const seen = [
       this.machines, this.activeMachine, this.machineMenuOpen, this.activeAgent, this.query, this.projects, this.sessions,
-      this.collapsed, this.selectedKey, this.live, this.state, this.error, this.detail, this.asksByKey,
+      this.collapsed, this.selectedKey, this.live, this.state, this.error, this.detail, this.asksByKey, this.appearance, this.summaries, this.sidebarMode,
     ];
     if (seen.some((value, i) => value !== this.sidebarSeen[i]) || !this.sidebarSeen.length) {
       this.sidebarSeen = seen;
@@ -207,6 +209,27 @@ export default class ChatInHerdr extends View {
 
   close() {
     this.closeLink();
+  }
+
+  toggleSidebarMode(cx) {
+    this.sidebarMode = this.sidebarMode === "project" ? "time" : "project";
+    this.request("pref.set", { key: "sidebarMode", value: this.sidebarMode }).catch(() => {});
+    this.changed();
+  }
+
+  /** Every 30 s (and when the window comes back) look for sessions created in a terminal. */
+  scheduleHistorySync() {
+    const tick = () => {
+      const visible = !herdrWindow || herdrWindow()?.visible !== false;
+      if (visible && this.ws && this.state === "ready" && this.activeMachine === "local") {
+        this.request("history.refresh")
+          .then(() => this.loadHistory(this.viewCx, { cached: true }))
+          .then(() => this.changed())
+          .catch(() => {});
+      }
+      this.viewCx.timer.after(30000, tick);
+    };
+    this.viewCx.timer.after(30000, tick);
   }
 
   /** The ask waiting in front of a session (default: the selected one). */
@@ -559,6 +582,23 @@ export default class ChatInHerdr extends View {
       // Asking for the machines reaches herdr-core; this computer's list needn't wait for it.
       if (this.activeMachine !== "local") await machines;
       await this.loadSummaries(tx);
+      this.request("pref.get", { key: "sidebarMode" })
+        .then((out) => {
+          if (out && (out.value === "time" || out.value === "project")) {
+            this.sidebarMode = out.value;
+            this.changed();
+          }
+        })
+        .catch(() => {});
+      this.scheduleHistorySync();
+      this.request("pref.get", { key: "appearance" })
+        .then((out) => {
+          if (out && (out.value === "light" || out.value === "dark")) {
+            this.appearance = out.value;
+            this.changed();
+          }
+        })
+        .catch(() => {});
       await this.loadHistory(tx);
       if (this.error) throw new Error(this.error);
       this.state = "ready";
@@ -1496,7 +1536,7 @@ export default class ChatInHerdr extends View {
               .gap(6)
               .items_center()
               .child(icon("alert", 13, T.red))
-              .child(div().flex_1().min_w(0).text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.red).child(prose("cip-error", String(this.error)))),
+              .child(div().flex_1().min_w(0).text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.red).child(prose("cip-error", String(this.error), T.red))),
           ),
         ),
       )
@@ -1520,6 +1560,7 @@ export default class ChatInHerdr extends View {
   }
 
   render(cx) {
+    applyTheme(this.appearance);
     return h_flex()
       .id("chat-in-herdr")
       .size_full()

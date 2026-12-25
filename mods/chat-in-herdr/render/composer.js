@@ -63,8 +63,8 @@ function chip(id, label, opts = {}) {
     .rounded(R.sm)
     .cursor_pointer()
     .when(opts.active, (el) => el.bg(T.blueSoft))
-    .when(opts.warn, (el) => el.bg("#fdf2e3"))
-    .hover((s) => s.bg(opts.active ? T.blueSoft : opts.warn ? "#fdf2e3" : T.hover))
+    .when(opts.warn, (el) => el.bg(T.warnSoft))
+    .hover((s) => s.bg(opts.active ? T.blueSoft : opts.warn ? T.warnSoft : T.hover))
     .when(Boolean(opts.onClick), (el) => el.on_click((_e, cx) => opts.onClick(cx)))
     .when(Boolean(opts.icon), (el) => el.child(icon(opts.icon, 14, opts.warn ? T.amber : opts.active ? T.blue : T.ink3)))
     .child(

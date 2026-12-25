@@ -1,30 +1,92 @@
-// DSH Web light tokens (ui-theme design-platform.css / base.css), frozen to
-// light: this mod does not follow Herdr's dark themes.
-import { settings } from "herdr";
+// Semantic colour tokens for the chat page, light and dark (plan2 §6.1).
+// Every component reads T at render time; applyTheme() swaps the palette in place.
+import { settings, theme } from "herdr";
 
-export const T = {
+const LIGHT = {
   bg: "#ffffff",
-  sidebar: "#f9fafb", // neutral-bluish-50
-  selected: "#ebeef2", // neutral-bluish-100
-  hover: "#2631480f", // rgba(38,49,72,.06)
-  bubble: "#edf3fe", // deepseek-50
-  block: "#f9fafb",
-  control: "#f5f6f7", // neutral-bluish-60
+  sidebar: "#f8f9fb",
+  surface: "#ffffff",
+  selected: "#e9edf5",
+  hover: "#f0f2f5",
+  bubble: "#edf3fe",
+  block: "#f6f7f9",
+  control: "#f3f5f8",
   menu: "#f8f9fa",
-  ink: "#0f1115", // neutral-bluish-1000
-  ink2: "#61666b", // neutral-bluish-700
-  ink3: "#81858c", // neutral-bluish-600
-  caption: "#adb2b8", // neutral-bluish-400
+  ink: "#1a1c20",
+  ink2: "#5b616b",
+  ink3: "#737985",
+  caption: "#9aa1ac",
   line1: "#0000000a",
   line2: "#0000001a",
   line3: "#0000001f",
-  blue: "#4176e6", // deepseek-500
+  border: "#e6e8ec",
+  blue: "#3b6ee8",
   blueSoft: "#edf3fe",
-  green: "#22c55e",
-  red: "#ef4444",
-  amber: "#f59e0b",
+  green: "#23804a",
+  red: "#c93a3a",
+  amber: "#b26a00",
+  warnSoft: "#fdf2e3",
   white: "#ffffff",
 };
+
+const DARK = {
+  bg: "#17181a",
+  sidebar: "#1d1e21",
+  surface: "#222327",
+  selected: "#30343d",
+  hover: "#2a2c31",
+  bubble: "#27364f",
+  block: "#1e1f23",
+  control: "#24262b",
+  menu: "#222327",
+  ink: "#ecedef",
+  ink2: "#a9aeb8",
+  ink3: "#8a909b",
+  caption: "#6f7580",
+  line1: "#ffffff0f",
+  line2: "#ffffff1f",
+  line3: "#ffffff2e",
+  border: "#33353b",
+  blue: "#6e97ff",
+  blueSoft: "#253352",
+  green: "#62c08a",
+  red: "#f07c7c",
+  amber: "#e5a84b",
+  warnSoft: "#3a2f1c",
+  white: "#ffffff",
+};
+
+/** The one object every render reads. Its keys are swapped by applyTheme(). */
+export const T = { ...LIGHT };
+
+function luminance(hex) {
+  const match = /^#([0-9a-f]{6})/i.exec(String(hex || ""));
+  if (!match) return 1;
+  const value = parseInt(match[1], 16);
+  const r = (value >> 16) & 255;
+  const g = (value >> 8) & 255;
+  const b = value & 255;
+  return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+}
+
+let applied = "";
+/** appearance: "auto" (follow Herdr's theme) | "light" | "dark". */
+export function applyTheme(appearance) {
+  let dark;
+  if (appearance === "dark") dark = true;
+  else if (appearance === "light") dark = false;
+  else {
+    let background = "";
+    try {
+      background = String(theme().background ?? (settings()?.background ?? ""));
+    } catch {}
+    dark = luminance(background) < 0.45;
+  }
+  const want = dark ? "dark" : "light";
+  if (applied === want) return;
+  applied = want;
+  Object.assign(T, dark ? DARK : LIGHT);
+}
 
 export const F = { body: 14, bodyLh: 24, sm: 13, smLh: 20, cap: 12, capLh: 18, code: 13, codeLh: 20 };
 export const R = { xs: 4, sm: 8, md: 12, lg: 16, xl: 20, panel: 28 };

@@ -57,6 +57,13 @@ function topRow(view, cx) {
       }, trigger, menu),
     )
     .child(div().flex_1())
+    .child(
+      iconBtn("cip-sidebar-mode", view.sidebarMode === "project" ? "folder" : "clock", (c) => view.toggleSidebarMode(c), {
+        color: T.ink3,
+        box: 28,
+        size: 15,
+      }),
+    )
     .child(iconBtn("cip-new-chat", "plus", (c) => view.newSession(null, c), { color: T.ink2, box: 28, size: 16 }));
 }
 
@@ -67,7 +74,7 @@ function agentSeg(view) {
     .h(30)
     .p(2)
     .rounded(R.sm)
-    .bg("#0000000a")
+    .bg(T.hover)
     .children(
       AGENTS.map(([id, label]) => {
         const on = id === view.activeAgent;
@@ -137,7 +144,7 @@ function groupRow(view, group, cx) {
     .hover((s) => s.bg(T.hover))
     .on_click((_e, c) => view.toggleGroup(group.key, c))
     .child(icon(collapsed ? "chevron-right" : "chevron-down", 12, T.caption))
-    .child(icon("folder", 14, T.ink3))
+    .child(icon(group.icon || "folder", 14, T.ink3))
     .child(div().flex_1().min_w(0).whitespace_nowrap().truncate().text_size(F.sm).line_height(`${F.smLh}px`).font_medium().text_color(T.ink).child(String(group.name || "未命名项目")))
     .when(group.pinnedCount > 0, (el) =>
       el
@@ -199,9 +206,55 @@ function sessionRow(view, session, cx) {
     .when(Boolean(color), (el) => el.child(dot(color, 6)));
 }
 
+function startOfDay(ts) {
+  const date = new Date(ts);
+  date.setHours(0, 0, 0, 0);
+  return date.getTime();
+}
+
+/** 需要你处理 → 收藏 → 今天 / 昨天 / 近 7 天 / 更早, the default sidebar view. */
+export function timeGroups(view) {
+  const sessions = view.filteredSessions();
+  const attention = [];
+  const pinned = [];
+  const today = [];
+  const yesterday = [];
+  const week = [];
+  const older = [];
+  const todayStart = startOfDay(Date.now());
+  const yesterdayStart = todayStart - 86400000;
+  const weekStart = todayStart - 6 * 86400000;
+  for (const session of sessions) {
+    const key = sessionLiveKey(session.provider, session.id, session.machine || view.activeMachine);
+    const waiting =
+      Boolean(view.asksByKey && (view.asksByKey[key] || []).length) ||
+      Boolean(view.summaries && view.summaries[key] && view.summaries[key].asks > 0);
+    if (waiting) attention.push(session);
+    if (session.pinned) {
+      pinned.push(session);
+      continue;
+    }
+    if (attention.includes(session)) continue;
+    const at = Number(session.updatedAt) || 0;
+    if (at >= todayStart) today.push(session);
+    else if (at >= yesterdayStart) yesterday.push(session);
+    else if (at >= weekStart) week.push(session);
+    else older.push(session);
+  }
+  const groups = [];
+  if (attention.length) groups.push({ key: "tg:attention", name: "需要你处理", icon: "alert", sessions: attention });
+  if (pinned.length) groups.push({ key: "tg:pinned", name: "收藏", icon: "star", sessions: pinned });
+  if (today.length) groups.push({ key: "tg:today", name: "今天", icon: "clock", sessions: today });
+  if (yesterday.length) groups.push({ key: "tg:yesterday", name: "昨天", icon: "clock", sessions: yesterday });
+  if (week.length) groups.push({ key: "tg:week", name: "近 7 天", icon: "clock", sessions: week });
+  if (older.length) groups.push({ key: "tg:older", name: "更早", icon: "clock", sessions: older });
+  return groups;
+}
+
 function listArea(view, cx) {
   const rows = [];
-  for (const group of view.groups()) {
+  const groups = view.sidebarMode === "project" ? view.groups() : timeGroups(view);
+  for (const group of groups) {
     rows.push(groupRow(view, group, cx));
     if (view.collapsed.has(group.key)) continue;
     for (const session of group.sessions) rows.push(sessionRow(view, session, cx));

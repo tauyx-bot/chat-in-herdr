@@ -244,8 +244,9 @@ function noticeText(item) {
 
 function noticeRow(view, row) {
   const item = row.item;
-  const el = prose(`nt-${item.id}`, noticeText(item));
-  if (row.kind === "error" || item.status === "error") {
+  const error = row.kind === "error" || item.status === "error";
+  const el = prose(`nt-${item.id}`, noticeText(item), error ? T.red : T.ink3);
+  if (error) {
     return h_flex().w_full().justify_center().pt(6).child(
       h_flex().w_full().max_w(COLUMN).px(24).gap(6).items_start()
         .child(icon("alert", 14, T.red))
@@ -322,7 +323,7 @@ function diffBlock(id, diff) {
 }
 
 function thinkingRow(item) {
-  const el = prose(`th-${item.id}`, String(item.text ?? "").trim() || "…");
+  const el = prose(`th-${item.id}`, String(item.text ?? "").trim() || "…", T.ink3);
   return div().w_full().min_w(0).pl(2).py(2).text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink3).child(el);
 }
 

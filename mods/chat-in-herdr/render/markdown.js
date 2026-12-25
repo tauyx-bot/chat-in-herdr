@@ -1,4 +1,5 @@
 import { TextView } from "gpui-base";
+import { T } from "./tokens.js";
 
 const MATH_TOKEN =
   /(`+)([^`]*?)\1|\\\[([\s\S]*?)\\\]|\\\((.+?)\\\)|\$\$([\s\S]*?)\$\$|(?<![\\$])\$(?![\s$])([^\n$]+?)(?<!\s)\$(?!\d)/g;
@@ -25,9 +26,10 @@ export function hasMath(text) {
 }
 
 /** Prose markdown through Herdr's own renderer. */
-export function prose(id, text) {
+export function prose(id, text, color) {
   try {
-    return TextView.markdown(id, text || " ").selectable(true).w_full();
+    // The markdown renderer paints its own ink, so the colour must sit on it, not on a parent.
+    return TextView.markdown(id, text || " ").selectable(true).w_full().text_color(color || T.ink);
   } catch {
     return null;
   }
