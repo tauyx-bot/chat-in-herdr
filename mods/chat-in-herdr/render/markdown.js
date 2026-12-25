@@ -49,14 +49,30 @@ export function splitBlocks(text) {
   let codeIndex = 0;
   const flush = () => {
     const value = buf.join("\n");
-    if (value.trim()) blocks.push({ type: "prose", text: value });
+    if (value.trim()) blocks.push({ type: "prose", text: value.trim() });
     buf = [];
+  };
+  // A blank line is a stable streaming boundary unless the buffered block is a list,
+  // table, quote or display formula whose continuation could follow.
+  const safeBoundary = () => {
+    const value = buf.join("\n").trim();
+    if (!value) return false;
+    if (/^\s*(?:[-*+]|\d+[.)])\s+/m.test(value)) return false;
+    if (/^\s*>/m.test(value)) return false;
+    if (/^\s*\|/m.test(value) || /\|\s*\|/.test(value)) return false;
+    if (/\$\$|\\\[/.test(value)) return false;
+    return true;
   };
   let i = 0;
   while (i < lines.length) {
     const line = lines[i];
     const open = FENCE.exec(line);
     if (!open) {
+      if (!line.trim() && safeBoundary()) {
+        flush();
+        i++;
+        continue;
+      }
       buf.push(line);
       i++;
       continue;

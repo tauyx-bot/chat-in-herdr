@@ -99,6 +99,8 @@ export default class ChatInHerdr extends View {
     this.sidebarTimeline.top = 0;
     this.hoverItem = null;
     this.hoverSession = null;
+    this.processDetail = "standard";
+    this.codeWrap = false;
     this.prefetchTimers = {};
     this.copied = null;
     this.expandedCode = new Set();
@@ -542,6 +544,14 @@ export default class ChatInHerdr extends View {
           }
         })
         .catch(() => {});
+      this.request("pref.get", { key: "processDetail" })
+        .then((out) => {
+          if (out && ["minimal", "standard", "complete"].includes(out.value)) {
+            this.processDetail = out.value;
+            this.changed();
+          }
+        })
+        .catch(() => {});
       this.request("pref.get", { key: "sidebarWidth" })
         .then((out) => {
           const width = Number(out?.value);
@@ -675,6 +685,25 @@ export default class ChatInHerdr extends View {
     const preview = { items: Array.isArray(out?.items) ? out.items : [], rev: out?.rev || null, stale: Boolean(out?.stale) };
     if (!out?.remoteError) this.keepPreview(this.keyOf(session), preview);
     return preview;
+  }
+
+  setHoverItem(key, cx) {
+    if (this.hoverItem === key) return;
+    this.hoverItem = key;
+    this.changed();
+  }
+
+  toggleCodeWrap(cx) {
+    this.codeWrap = !this.codeWrap;
+    this.changed();
+  }
+
+  cycleProcessDetail(cx) {
+    const order = ["minimal", "standard", "complete"];
+    const next = order[(order.indexOf(this.processDetail) + 1) % order.length];
+    this.processDetail = next;
+    this.request("pref.set", { key: "processDetail", value: next }).catch(() => {});
+    this.changed();
   }
 
   setHoverSession(key, cx) {
@@ -1828,7 +1857,11 @@ export default class ChatInHerdr extends View {
       .cursor_pointer()
       .hover((s) => s.bg(T.hover))
       .child(icon("more", 16, T.ink3));
-    const items = [menuItem("cip-menu-refresh", "刷新", false, (c) => { this.moreMenuOpen = false; this.refresh(c); })];
+    const detailLabel = { minimal: "简洁", standard: "标准", complete: "完整" }[this.processDetail] || "标准";
+    const items = [
+      menuItem("cip-menu-refresh", "刷新", false, (c) => { this.moreMenuOpen = false; this.refresh(c); }),
+      menuItem("cip-menu-detail", `过程详细程度：${detailLabel}`, false, (c) => { this.moreMenuOpen = false; this.cycleProcessDetail(c); }),
+    ];
     if (status === "working") items.push(menuItem("cip-menu-stop", "停止", false, (c) => { this.moreMenuOpen = false; this.stopSelected(c); }));
     if (status === "error") items.push(menuItem("cip-menu-reconnect", "重新连接", false, (c) => { this.moreMenuOpen = false; this.connectSelected(c); }));
     return h_flex()

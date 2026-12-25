@@ -90,7 +90,7 @@ function blockNodes(view, item, block, idPrefix, bi) {
   }
   if (!block.parts) {
     const el = prose(`${idPrefix}-p${bi}`, block.text);
-    nodes.push(div().w_full().min_w(0).text_size(F.body).line_height(`${F.bodyLh}px`).text_color(T.ink).child(el ?? block.text));
+    nodes.push(div().w_full().min_w(0).text_size(F.body).line_height(`${F.bodyLh}px`).text_color(T.ink).overflow_x_scrollbar().child(el ?? block.text));
     return nodes;
   }
   // Display math keeps its own centered line; inline math stays inside the sentence
@@ -156,9 +156,10 @@ function codeCard(view, item, idPrefix, block) {
         .pl(2)
         .items_center()
         .child(div().flex_1().text_size(11).line_height("18px").text_color(T.ink3).child(block.lang || "code"))
+        .child(linkBtn(`cw-${key}`, view.codeWrap ? "不换行" : "换行", (cx) => view.toggleCodeWrap(cx), T.ink3))
         .child(linkBtn(`cc-${key}`, copied ? "已复制" : "复制", (cx) => view.copyText(key, block.code, cx), copied ? T.green : T.ink3)),
     )
-    .child(div().w_full().min_w(0).text_size(F.code).line_height(`${F.codeLh}px`).child(body))
+    .child(div().w_full().min_w(0).text_size(F.code).line_height(`${F.codeLh}px`).when(!view.codeWrap, (el) => el.overflow_x_scrollbar()).child(body))
     .when(total > CODE_CAP && !expanded, (el) =>
       el.child(h_flex().px(4).child(linkBtn(`cm-${key}`, `展开全部 ${total} 行`, (cx) => view.toggleCode(key, cx), T.ink3))),
     )
@@ -167,6 +168,11 @@ function codeCard(view, item, idPrefix, block) {
 
 function userRow(view, row) {
   const item = row.item;
+  const lines = String(item.text ?? "").split("\n");
+  const long = lines.length > 12;
+  const open = view.expandedMsgs && view.expandedMsgs.has(item.id);
+  const shownItem = long && !open ? { ...item, text: lines.slice(0, 12).join("\n") + "\n…" } : item;
+  const collapseAction = long ? h_flex().pt(2).child(linkBtn(`umore-${item.id}`, open ? "收起" : `展开全部 ${lines.length} 行`, (c) => view.toggleMsg(item.id, c), T.ink3)) : null;
   const meta = item.failed
     ? h_flex()
         .gap(4)
@@ -200,8 +206,9 @@ function userRow(view, row) {
                 .bg(T.bubble)
                 .px(16)
                 .py(10)
-                .children(richBlocks(view, item, `u-${item.id}`)),
+                .children(richBlocks(view, shownItem, `u-${item.id}`)),
             )
+            .when(Boolean(collapseAction), (el) => el.child(collapseAction))
             .when(Boolean(meta), (el) => el.child(meta)),
         ),
     );
@@ -241,14 +248,16 @@ function previousUserText(view, item) {
   return "";
 }
 
-function assistantActions(view, item) {
+function assistantActions(view, item, latest) {
   const key = `copy-a-${item.id}`;
   const clock = formatClock(item.time);
   const retry = previousUserText(view, item);
+  const visible = latest || view.hoverItem === item.id;
   return h_flex()
     .h(28)
     .gap(4)
     .items_center()
+    .opacity(visible ? 1 : 0)
     .child(linkBtn(key, view.copied === key ? "已复制" : "复制", (c) => view.copyText(key, String(item.text ?? ""), c), T.ink3))
     .when(Boolean(retry), (el) => el.child(linkBtn(`retry-${item.id}`, "重试", (c) => view.retryText(retry, c), T.ink3)))
     .when(Boolean(clock), (el) => el.child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.caption).child(clock)));
@@ -256,11 +265,12 @@ function assistantActions(view, item) {
 
 function assistantBlockRow(view, row, lastAssistantId) {
   const { item, block, bi, first, last } = row;
-  const tail = last && item.id === lastAssistantId ? assistantActions(view, item) : null;
+  const tail = last ? assistantActions(view, item, item.id === lastAssistantId) : null;
   return h_flex()
     .w_full()
     .justify_center()
     .pt(first ? 18 : 6)
+    .on_hover((over, c) => view.setHoverItem(over ? item.id : null, c))
     .child(
       v_flex()
         .w_full()
@@ -295,9 +305,10 @@ function noticeRow(view, row) {
   );
 }
 
-function processSummary(group) {
+function processSummary(group, view) {
   const tools = group.filter((x) => x.kind === "tool");
   const thinking = group.length - tools.length;
+  const mode = view && view.processDetail ? view.processDetail : "standard";
   if (!tools.length) return "思考过程";
   const running = tools.find((t) => t.status === "running");
   if (running) return `正在运行${running.detail ? " " + running.detail : ""}`;
@@ -314,11 +325,16 @@ function processSummary(group) {
   if (counts.web) parts.push(`联网 ${counts.web} 次`);
   if (counts.unknown) parts.push(`调用 ${counts.unknown} 个工具`);
   let text = parts.join("，") || "已运行工具";
+  if (mode === "minimal") text = `${tools.length} 个步骤`;
+  else if (mode === "complete") {
+    const names = tools.map((t) => String(t.name || t.category || "tool")).filter(Boolean).join("、");
+    if (names) text += ` · ${names.slice(0, 80)}`;
+  }
   const dur = tools.reduce((sum, t) => sum + (Number(t.durationMs) || 0), 0);
   if (dur > 0) text += ` · ${fmtDur(dur)}`;
   const failed = tools.filter((t) => t.status === "error" || (typeof t.exitCode === "number" && t.exitCode !== 0)).length;
   if (failed) text += ` · ${failed} 步失败`;
-  if (thinking) text += " · 含思考";
+  if (thinking && mode !== "minimal") text += " · 含思考";
   return text;
 }
 
@@ -406,7 +422,9 @@ function toolRow(view, item) {
     if (Array.isArray(item.changes) && item.changes.length) {
       for (const [i, change] of item.changes.entries()) {
         nodes.push(
-          h_flex().gap(6).items_center().px(2).pt(4)
+          h_flex().gap(6).items_center().px(2).pt(4).rounded(R.sm).cursor_pointer()
+            .hover((s) => s.bg(T.hover))
+            .on_click((_e, c) => view.copyText(`path-${item.id}-${i}`, String(change.path || ""), c))
             .child(icon("file-text", 12, T.ink3))
             .child(div().flex_1().min_w(0).truncate().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink).child(String(change.path || "")))
             .when(Boolean(change.kind), (el) => el.child(div().text_size(F.cap).text_color(T.caption).child(String(change.kind)))),
@@ -419,10 +437,17 @@ function toolRow(view, item) {
   return v_flex().w_full().min_w(0).children(nodes);
 }
 
+function stripAnsi(text) {
+  return String(text ?? "").replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, "");
+}
+
 function detailBlock(id, label, text) {
-  const lines = String(text).split("\n");
-  const capped = lines.length > 80 ? lines.slice(0, 80).join("\n") + "\n…" : lines.join("\n");
-  const el = prose(`db-${id}`, "```\n" + capped.slice(0, 12000) + "\n```");
+  const clean = stripAnsi(text);
+  const all = clean.split("\n");
+  const lines = all.length > 200 ? all.slice(-200) : all;
+  const omitted = all.length > 200 ? `… 前面省略 ${all.length - 200} 行\n` : "";
+  const shown = omitted + lines.join("\n");
+  const el = prose(`db-${id}`, "```\n" + shown.slice(0, 16000) + "\n```");
   return v_flex()
     .w_full()
     .min_w(0)
@@ -452,12 +477,12 @@ function processRow(view, row) {
     .on_click((_e, cx) => view.toggleProcess(row.key, cx))
     .child(icon(row.open ? "chevron-down" : "chevron-right", 12, T.caption))
     .when(running, (el) => el.child(spinner(12, T.blue)))
-    .child(div().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink2).child(processSummary(row.group)))
+    .child(div().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink2).child(processSummary(row.group, view)))
     .when(failed, (el) => el.child(dot(T.red, 6)));
   const nodes = [head];
   if (row.open) {
     nodes.push(
-      v_flex().w_full().min_w(0).pl(22).gap(2).children(
+      v_flex().w_full().min_w(0).pl(22).gap(2).max_h(400).overflow_y_scrollbar().children(
         row.group.map((item) => (item.kind === "thinking" ? thinkingRow(item) : toolRow(view, item))),
       ),
     );
