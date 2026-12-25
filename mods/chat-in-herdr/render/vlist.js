@@ -20,7 +20,7 @@ import { div } from "gpui-kit";
 import { v_flex } from "gpui-base";
 
 const OVERSCAN = 400;
-const EST = { user: 72, assistant: 140, block: 100, thinking: 34, tool: 40, notice: 30, process: 44, earlier: 34, error: 40 };
+const EST = { user: 72, assistant: 140, block: 100, thinking: 34, tool: 40, notice: 30, process: 44, earlier: 34, error: 40, sidegroup: 32, sidesession: 30 };
 
 export class Timeline {
   // scale(): window pt per layout px, read when a size or a wheel event comes in.

@@ -149,6 +149,9 @@ export default class ChatInHerdr extends View {
     this.prefetching = new Set();
     this.mathWaiting = false;
     this.timeline = new Timeline("cip-timeline", uiScale);
+    this.sidebarTimeline = new Timeline("cip-sidebar-list-v", uiScale);
+    this.sidebarTimeline.sticky = false;
+    this.sidebarTimeline.top = 0;
     this.hoverItem = null;
     this.copied = null;
     this.expandedCode = new Set();
@@ -188,6 +191,7 @@ export default class ChatInHerdr extends View {
     this.commandMenu = null;
     this.search.on("change", () => {
       this.query = this.search.value();
+      this.resetSidebarScroll();
       this.changed();
     });
     this.composer.on("change", (_event, cx) => {
@@ -245,6 +249,7 @@ export default class ChatInHerdr extends View {
   }
 
   toggleSidebarMode(cx) {
+    this.resetSidebarScroll();
     this.sidebarMode = this.sidebarMode === "project" ? "time" : "project";
     this.request("pref.set", { key: "sidebarMode", value: this.sidebarMode }).catch(() => {});
     this.changed();
@@ -1586,6 +1591,12 @@ export default class ChatInHerdr extends View {
     if (!goal || typeof goal !== "object") return "";
     const inner = goal.goal && typeof goal.goal === "object" ? goal.goal : goal;
     return String(inner.status ?? "");
+  }
+
+  resetSidebarScroll() {
+    if (!this.sidebarTimeline) return;
+    this.sidebarTimeline.sticky = false;
+    this.sidebarTimeline.top = 0;
   }
 
   filteredSessions() {

@@ -251,17 +251,40 @@ export function timeGroups(view) {
   return groups;
 }
 
-function listArea(view, cx) {
+function sidebarRows(view) {
   const rows = [];
   const groups = view.sidebarMode === "project" ? view.groups() : timeGroups(view);
   for (const group of groups) {
-    rows.push(groupRow(view, group, cx));
+    rows.push({ id: `g:${group.key}`, kind: "sidegroup", group });
     if (view.collapsed.has(group.key)) continue;
-    for (const session of group.sessions) rows.push(sessionRow(view, session, cx));
+    for (const session of group.sessions) {
+      const key = sessionLiveKey(session.provider, session.id, session.machine || view.activeMachine);
+      rows.push({ id: `s:${key}`, kind: "sidesession", session });
+    }
   }
+  return rows;
+}
+
+function renderSidebarRow(view, row, cx) {
+  return row.kind === "sidegroup" ? groupRow(view, row.group, cx) : sessionRow(view, row.session, cx);
+}
+
+function listArea(view, cx) {
+  const rows = sidebarRows(view);
   if (!rows.length) {
     const text = view.state === "loading" || view.state === "starting" ? "正在读取历史…" : "没有匹配的对话";
-    rows.push(div().px(10).py(12).text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.caption).child(text));
+    rows.push({ id: "empty", kind: "empty" });
+  }
+  // Large histories use the same measured windowing as the timeline; small ones
+  // keep the native scrollbar so dragging works as usual.
+  if (rows.length > 300 && view.sidebarTimeline && rows[0].kind !== "empty") {
+    return v_flex()
+      .id("cip-sidebar-list")
+      .flex_1()
+      .min_h(0)
+      .px(8)
+      .pb(8)
+      .child(view.sidebarTimeline.view(rows, (row) => renderSidebarRow(view, row, cx), { thumb: T.line2 }));
   }
   return v_flex()
     .id("cip-sidebar-list")
@@ -270,7 +293,13 @@ function listArea(view, cx) {
     .overflow_y_scrollbar()
     .px(8)
     .pb(8)
-    .children(rows);
+    .children(
+      rows.map((row) =>
+        row.kind === "empty"
+          ? div().px(10).py(12).text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.caption).child(view.state === "loading" || view.state === "starting" ? "正在读取历史…" : "没有匹配的对话")
+          : renderSidebarRow(view, row, cx),
+      ),
+    );
 }
 
 function errorBar(view, cx) {
