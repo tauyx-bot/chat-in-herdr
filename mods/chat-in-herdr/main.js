@@ -10,6 +10,7 @@ import { timelineView } from "./render/timeline.js";
 import { renderComposer, commandsFor } from "./render/composer.js";
 import { renderCards } from "./render/cards.js";
 import { icon, iconBtn, linkBtn, menuShell, menuItem, popover, dot } from "./render/ui.js";
+import { renderGallery } from "./render/components.js";
 import { Timeline } from "./render/vlist.js";
 import { openLink } from "./transport.js";
 
@@ -845,6 +846,8 @@ export default class ChatInHerdr extends View {
     this.fileMenu = null;
     this.usage = null;
     this.progress = null;
+    this.gallery = false;
+    this.galleryOpen = true;
     this.progressOpen = false;
     this.stopArmedAt = 0;
     this.escHint = "";
@@ -1875,6 +1878,7 @@ export default class ChatInHerdr extends View {
   }
 
   rightPanel(cx) {
+    if (this.gallery) return renderGallery(this, cx);
     if (!this.selected) {
       return h_flex()
         .flex_1()
