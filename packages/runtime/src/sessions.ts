@@ -125,7 +125,9 @@ export class SessionManager {
         await adapter.openSession(stored.path ?? id, requestedCwd);
       } else {
         adapter = await CursorAdapter.start({ transport: launched.transport, cwd: launchCwd });
-        await adapter.openSession(id, requestedCwd);
+        // Cursor's ACP load checks the cwd it is given; a stale/nonexistent local
+        // path is rejected, so fall back to the existing launch directory.
+        await adapter.openSession(id, launchCwd);
       }
     } catch (error) {
       await launched.transport.close().catch(() => {});

@@ -30,15 +30,12 @@ export async function launchAgent(conn: CoreConnection, options: LaunchOptions):
   const name = options.name ?? `cip-${options.provider}-${id}`;
   const labels = { "chat-in-herdr.role": "agent", "chat-in-herdr.provider": options.provider };
   if (options.machine) {
-    if (options.provider !== "codex") {
-      throw new Error(`Remote ${options.provider} is not verified through Herdr Core (P0 gate)`);
-    }
     if (!options.cwd.startsWith("/")) {
       throw new Error("A remote Agent needs an absolute POSIX working directory");
     }
     const proc = await RemotePtyProcess.start(conn, {
       machine: options.machine,
-      command: LOCAL_COMMANDS.codex,
+      command: LOCAL_COMMANDS[options.provider],
       cwd: options.cwd,
       labels,
       name,

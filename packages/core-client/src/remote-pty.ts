@@ -59,7 +59,7 @@ export class RemotePtyProcess {
     const cols = options.cols ?? 120;
     const rows = options.rows ?? 40;
     const line =
-      `printf '${marker}\\n'; read -r _; stty raw -echo; printf '${RAW}\\n'; exec ${options.command} 2>/dev/null`;
+      `export PATH="$HOME/.local/bin:$HOME/bin:$PATH"; printf '${marker}\\n'; read -r _; stty raw -echo; printf '${RAW}\\n'; exec ${options.command} 2>/dev/null`;
     const started = await conn.run({
       on: options.machine,
       line,
