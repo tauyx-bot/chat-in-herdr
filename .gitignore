@@ -2,3 +2,5 @@ node_modules/
 dist/
 *.log
 *.tmp
+mods/*/gpui-kit.d.ts
+mods/*/jsconfig.json
