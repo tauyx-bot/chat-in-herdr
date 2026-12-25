@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, extname } from "node:path";
 import { CoreConnection } from "../../core-client/src/index.js";
 import {
@@ -100,24 +100,32 @@ export class SessionManager {
     this.broadcast({ t: "event", event: "session.status", key, machine, provider, id, status: "connecting" });
     const conn = await this.core();
     const targetMachine = machine === "local" ? null : machine;
-    const cwd = stored.cwd ?? (targetMachine ? "/" : process.cwd());
+    const requestedCwd = stored.cwd ?? (targetMachine ? "/" : process.cwd());
+    let launchCwd = requestedCwd;
+    if (!targetMachine) {
+      try {
+        launchCwd = existsSync(requestedCwd) && statSync(requestedCwd).isDirectory() ? requestedCwd : process.cwd();
+      } catch {
+        launchCwd = process.cwd();
+      }
+    }
     const launched = await launchAgent(conn, {
       provider,
       machine: targetMachine,
-      cwd,
+      cwd: launchCwd,
       name: `cip-${provider}-${randomUUID().slice(0, 8)}`,
     });
     let adapter: AgentAdapter;
     try {
       if (provider === "codex") {
-        adapter = await CodexAdapter.start({ transport: launched.transport, cwd });
-        await adapter.openSession(id, cwd);
+        adapter = await CodexAdapter.start({ transport: launched.transport, cwd: launchCwd });
+        await adapter.openSession(id, launchCwd);
       } else if (provider === "pi") {
-        adapter = await PiAdapter.start({ transport: launched.transport, cwd });
-        await adapter.openSession(stored.path ?? id, cwd);
+        adapter = await PiAdapter.start({ transport: launched.transport, cwd: launchCwd });
+        await adapter.openSession(stored.path ?? id, requestedCwd);
       } else {
-        adapter = await CursorAdapter.start({ transport: launched.transport, cwd });
-        await adapter.openSession(id, cwd);
+        adapter = await CursorAdapter.start({ transport: launched.transport, cwd: launchCwd });
+        await adapter.openSession(id, requestedCwd);
       }
     } catch (error) {
       await launched.transport.close().catch(() => {});
