@@ -3,7 +3,8 @@
 import { div } from "gpui-kit";
 import { h_flex, v_flex, Input } from "gpui-base";
 import { T, F, R } from "./tokens.js";
-import { icon, iconBtn, linkBtn, menuShell, menuItem, popover, dot } from "./ui.js";
+import { icon, iconBtn, linkBtn, menuShell, menuItem, popover, dot, spinner } from "./ui.js";
+import { friendlyError } from "../store.js";
 
 export const AGENTS = [
   ["codex", "Codex"],
@@ -163,6 +164,22 @@ export function cleanTitle(raw) {
   return text.slice(0, 120) || "新对话";
 }
 
+function relativeTime(ts) {
+  const value = Number(ts) || 0;
+  if (!value) return "";
+  const delta = Math.max(0, Date.now() - value);
+  if (delta < 60000) return "刚刚";
+  if (delta < 3600000) return `${Math.floor(delta / 60000)} 分钟前`;
+  const date = new Date(value);
+  const now = new Date();
+  const sameDay = date.toDateString() === now.toDateString();
+  if (sameDay) return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+  const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  if (value >= dayStart - 86400000) return "昨天";
+  if (delta < 7 * 86400000) return `${Math.floor(delta / 86400000)} 天前`;
+  return `${date.getMonth() + 1}月${date.getDate()}日`;
+}
+
 function dotColor(status) {
   if (status === "working") return T.blue;
   if (status === "ask") return T.amber;
@@ -174,11 +191,19 @@ function dotColor(status) {
 function sessionRow(view, session, cx) {
   const key = sessionLiveKey(session.provider, session.id, session.machine || view.activeMachine);
   const selected = key === view.selectedKey;
-  const waitingAsk = Boolean(view.asksByKey && (view.asksByKey[key] || []).length) || Boolean(view.summaries && view.summaries[key] && view.summaries[key].asks > 0);
-  const color = waitingAsk ? dotColor("ask") : dotColor(view.live[key]);
+  const summary = view.summaries && view.summaries[key];
+  const waitingAsk = Boolean(view.asksByKey && (view.asksByKey[key] || []).length) || Boolean(summary && summary.asks > 0);
+  const phase = summary && summary.phase ? summary.phase : null;
+  const hovered = view.hoverSession === key;
+  let statusNode = null;
+  if (waitingAsk) statusNode = dot(T.amber, 6);
+  else if (phase === "working" || view.live[key] === "working") statusNode = spinner(11, T.blue);
+  else if (summary && summary.unread) statusNode = dot(T.blue, 6);
+  else if (phase === "error" || view.live[key] === "error") statusNode = dot(T.red, 6);
+  const time = relativeTime(session.updatedAt);
   return h_flex()
     .id(`cip-session-${session.provider}-${session.id}`)
-    .h(30)
+    .h(32)
     .pl(26)
     .pr(8)
     .gap(6)
@@ -188,10 +213,13 @@ function sessionRow(view, session, cx) {
     .when(selected, (el) => el.bg(T.selected))
     .hover((s) => s.bg(selected ? T.selected : T.hover))
     .on_click((_e, c) => view.selectSession(session, c))
-    .on_hover((over) => {
-      if (over) view.prefetch(session);
+    .on_hover((over, c) => {
+      view.setHoverSession(over ? key : null, c);
+      view.schedulePrefetch(session, over);
     })
     .when(session.pinned, (el) => el.child(icon("star", 11, T.amber)))
+    .when(Boolean(statusNode), (el) => el.child(div().w(14).items_center().justify_center().child(statusNode)))
+    .when(!statusNode, (el) => el.child(div().w(0)))
     .child(
       div()
         .flex_1()
@@ -203,7 +231,14 @@ function sessionRow(view, session, cx) {
         .text_color(selected ? T.ink : T.ink2)
         .child(cleanTitle(session.title)),
     )
-    .when(Boolean(color), (el) => el.child(dot(color, 6)));
+    .child(
+      h_flex()
+        .w(64)
+        .justify_end()
+        .items_center()
+        .when(hovered, (el) => el.child(icon("more", 13, T.ink3)))
+        .when(!hovered && Boolean(time), (el) => el.child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.caption).child(time))),
+    );
 }
 
 function startOfDay(ts) {
@@ -320,7 +355,7 @@ function errorBar(view, cx) {
         .text_size(F.cap)
         .line_height(`${F.capLh}px`)
         .text_color(T.red)
-        .child(String(view.error || view.detail || "连接失败")),
+        .child(friendlyError(view.error || view.detail || "连接失败")),
     )
     .child(linkBtn("cip-retry", "重试", (c) => view.boot(c), T.ink2));
 }

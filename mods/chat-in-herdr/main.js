@@ -98,6 +98,8 @@ export default class ChatInHerdr extends View {
     this.sidebarTimeline.sticky = false;
     this.sidebarTimeline.top = 0;
     this.hoverItem = null;
+    this.hoverSession = null;
+    this.prefetchTimers = {};
     this.copied = null;
     this.expandedCode = new Set();
     this.expandedTools = new Set();
@@ -673,6 +675,23 @@ export default class ChatInHerdr extends View {
     const preview = { items: Array.isArray(out?.items) ? out.items : [], rev: out?.rev || null, stale: Boolean(out?.stale) };
     if (!out?.remoteError) this.keepPreview(this.keyOf(session), preview);
     return preview;
+  }
+
+  setHoverSession(key, cx) {
+    if (this.hoverSession === key) return;
+    this.hoverSession = key;
+    this.changed();
+  }
+
+  /** Hover prefetch waits 120 ms so sweeping the pointer doesn't start a burst of reads. */
+  schedulePrefetch(session, hovered) {
+    const key = this.keyOf(session);
+    const token = (this.prefetchTimers[key] || 0) + 1;
+    this.prefetchTimers[key] = token;
+    if (!hovered) return;
+    this.viewCx.timer.after(120, () => {
+      if (this.prefetchTimers[key] === token) this.prefetch(session);
+    });
   }
 
   /** Has the messages ready before a click: called when the pointer reaches a session's row. */
