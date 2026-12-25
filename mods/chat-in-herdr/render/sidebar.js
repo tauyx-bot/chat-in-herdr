@@ -146,6 +146,7 @@ function groupRow(view, group, cx) {
     .cursor_pointer()
     .hover((s) => s.bg(T.hover))
     .on_click((_e, c) => view.toggleGroup(group.key, c))
+    .focus((el) => el.border_2().border_color(T.blue))
     .on_key_down((e, c) => { if (isActivationKey(e)) { view.toggleGroup(group.key, c); c.stop_propagation(); } })
     .child(icon(collapsed ? "chevron-right" : "chevron-down", 12, T.caption))
     .child(icon(group.icon || "folder", 14, T.ink3))
@@ -217,6 +218,7 @@ function sessionRow(view, session, cx) {
     .when(selected, (el) => el.bg(T.selected))
     .hover((s) => s.bg(selected ? T.selected : T.hover))
     .on_click((_e, c) => view.selectSession(session, c))
+    .focus((el) => el.border_2().border_color(T.blue))
     .on_key_down((e, c) => { if (isActivationKey(e)) { view.selectSession(session, c); c.stop_propagation(); } })
     .on_hover((over, c) => {
       view.setHoverSession(over ? key : null, c);

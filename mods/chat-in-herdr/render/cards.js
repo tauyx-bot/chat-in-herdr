@@ -122,6 +122,7 @@ function questionsCard(view, ask, cx) {
           .when(on, (el) => el.bg(T.blueSoft))
           .hover((s) => s.bg(on ? T.blueSoft : T.hover))
           .on_click((_e, c) => view.toggleAskOption(question, label, c))
+          .focus((el) => el.border_2().border_color(T.blue))
           .on_key_down((e, c) => { if (isActivationKey(e)) { view.toggleAskOption(question, label, c); c.stop_propagation(); } })
           .child(div().pt(1).child(question.multiSelect ? checkbox(on) : radio(on)))
           .child(

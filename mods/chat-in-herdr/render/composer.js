@@ -129,6 +129,7 @@ function attachmentChips(view, cx) {
         .cursor_pointer()
         .hover((s) => s.bg(T.hover))
         .on_click((_e, c) => view.removeAttachment(index, c))
+        .focus((el) => el.border_2().border_color(T.blue))
         .on_key_down((e, c) => { if (isActivationKey(e)) { view.removeAttachment(index, c); c.stop_propagation(); } })
         .child(icon("image", 12, T.ink3))
         .child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink2).child(fileName(path)))

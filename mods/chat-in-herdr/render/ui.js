@@ -53,6 +53,7 @@ export function linkBtn(id, label, onClick, color = T.ink2) {
     .cursor_pointer()
     .hover((s) => s.bg(T.hover))
     .on_click((_e, cx) => onClick(cx))
+    .focus((el) => el.border_2().border_color(T.blue))
     .on_key_down((e, cx) => { if (isActivationKey(e)) { onClick(cx); cx.stop_propagation(); } })
     .child(div().text_size(F.sm).line_height(`${F.smLh}px`).text_color(color).child(label));
   return el;
@@ -72,6 +73,7 @@ export function primaryBtn(id, label, onClick) {
     .cursor_pointer()
     .hover((s) => s.opacity(0.9))
     .on_click((_e, cx) => onClick(cx))
+    .focus((el) => el.border_2().border_color(T.blue))
     .on_key_down((e, cx) => { if (isActivationKey(e)) { onClick(cx); cx.stop_propagation(); } })
     .child(div().text_size(F.sm).line_height(`${F.smLh}px`).font_medium().text_color(T.white).child(label));
 }
@@ -92,6 +94,7 @@ export function softBtn(id, label, onClick, color = T.ink) {
     .cursor_pointer()
     .hover((s) => s.bg(T.hover))
     .on_click((_e, cx) => onClick(cx))
+    .focus((el) => el.border_2().border_color(T.blue))
     .on_key_down((e, cx) => { if (isActivationKey(e)) { onClick(cx); cx.stop_propagation(); } })
     .child(div().text_size(F.sm).line_height(`${F.smLh}px`).font_medium().text_color(color).child(label));
 }
@@ -112,9 +115,12 @@ export function iconBtn(id, name, onClick, opts = {}) {
   if (opts.tip) el.tooltip(String(opts.tip)).accessibility_label(String(opts.tip));
   if (!onClick) return el;
   return el
+    .tab_index(tabIndex(id))
     .cursor_pointer()
     .hover((s) => s.bg(T.hover))
-    .on_click((_e, cx) => onClick(cx));
+    .focus((e) => e.border_2().border_color(T.blue))
+    .on_click((_e, cx) => onClick(cx))
+    .on_key_down((e, cx) => { if (isActivationKey(e)) { onClick(cx); cx.stop_propagation(); } });
 }
 
 export function menuShell(width = 200) {
@@ -143,6 +149,7 @@ export function menuItem(id, label, active, onClick, opts = {}) {
     .cursor_pointer()
     .hover((s) => s.bg(T.hover))
     .on_click((_e, cx) => onClick(cx))
+    .focus((el) => el.border_2().border_color(T.blue))
     .on_key_down((e, cx) => { if (isActivationKey(e)) { onClick(cx); cx.stop_propagation(); } })
     .child(
       div()

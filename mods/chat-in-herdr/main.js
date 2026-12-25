@@ -2079,6 +2079,7 @@ export default class ChatInHerdr extends View {
                       h_flex().id(`cip-empty-project-${project.key}`).tab_index(tabIndex(`cip-empty-project-${project.key}`)).h(32).px(8).gap(6).items_center().rounded(R.sm).cursor_pointer()
                         .hover((s) => s.bg(T.hover))
                         .on_click((_e, c) => this.newSession(project.key, c))
+                        .focus((el) => el.border_2().border_color(T.blue))
                         .on_key_down((e, c) => { if (isActivationKey(e)) { this.newSession(project.key, c); c.stop_propagation(); } })
                         .child(icon("folder", 14, T.ink3))
                         .child(div().flex_1().min_w(0).truncate().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink2).child(String(project.name || "未命名项目"))),
