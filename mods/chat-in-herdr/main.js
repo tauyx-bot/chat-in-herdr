@@ -3,7 +3,7 @@
 import { Buffer } from "buffer";
 import { WebSocket } from "websocket";
 import { View, div } from "gpui-kit";
-import { h_flex, v_flex, InputState, Input } from "gpui-base";
+import { h_flex, v_flex, InputState, Input, TextView } from "gpui-base";
 import { appHome, hc, readTextFile, theme } from "herdr";
 
 const MOD = "chat-in-herdr";
@@ -46,6 +46,16 @@ function statusLabel(status) {
   return "未连接 · 预览";
 }
 
+function isLight(hex) {
+  const match = /^#([0-9a-f]{6})/i.exec(String(hex || ""));
+  if (!match) return true;
+  const value = parseInt(match[1], 16);
+  const r = (value >> 16) & 255;
+  const g = (value >> 8) & 255;
+  const b = value & 255;
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b > 140;
+}
+
 export default class ChatInHerdr extends View {
   init(_props, cx) {
     this.viewCx = cx;
@@ -71,6 +81,7 @@ export default class ChatInHerdr extends View {
     this.liveErrors = {};
     this.sending = false;
     this.query = "";
+    this.expandedGroups = new Set();
     this.settingDraft = false;
     this.search = InputState.new({ placeholder: "搜索标题或项目…" });
     this.composer = InputState.new({ placeholder: "询问 Agent，输入消息开始实时对话…" });
@@ -248,6 +259,10 @@ export default class ChatInHerdr extends View {
       if (this.error) throw new Error(this.error);
       this.state = "ready";
       this.detail = "已连接";
+      if (!this.selectedKey) {
+        const first = this.filteredSessions()[0];
+        if (first) this.selectSession(first, cx);
+      }
     } catch (error) {
       this.error = messageOf(error);
       this.state = "error";
@@ -533,18 +548,23 @@ export default class ChatInHerdr extends View {
 
   renderItem(item, t) {
     if (item.kind === "user") {
+      const light = isLight(t.background);
       return h_flex()
+        .w_full()
+        .min_w(0)
         .justify_end()
         .child(
           div()
             .max_w(620)
+            .min_w(0)
             .px(14)
             .py(9)
-            .rounded(12)
-            .bg(t.raised)
+            .rounded(16)
+            .bg(light ? "#edf3fe" : "#24324a")
+            .text_color(light ? "#0f1115" : "#eef2f7")
             .text_size(14)
-            .line_height("22px")
-            .child(String(item.text ?? "")),
+            .min_w(0)
+            .child(this.markdown(`cip-u-${item.id}`, String(item.text ?? ""))),
         );
     }
     if (item.kind === "thinking") {
@@ -561,7 +581,79 @@ export default class ChatInHerdr extends View {
         .child(div().text_size(12).text_color(t.dim).child(`▸ ${item.name || "tool"}`))
         .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.dim).child(String(item.text ?? "").slice(0, 240)));
     }
-    return div().text_size(14).line_height("23px").text_color(t.foreground).child(String(item.text ?? ""));
+    return div()
+      .min_w(0)
+      .text_size(14)
+      .text_color(t.foreground)
+      .child(this.markdown(`cip-a-${item.id}`, String(item.text ?? "")));
+  }
+
+  markdown(id, text) {
+    try {
+      return TextView.markdown(id, text || " ").selectable(true);
+    } catch {
+      return div().text_size(14).line_height("23px").child(text);
+    }
+  }
+
+  toggleProcess(key, cx) {
+    const next = new Set(this.expandedGroups);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    this.expandedGroups = next;
+    cx.notify();
+  }
+
+  timelineNodes(cx, t) {
+    if (this.previewLoading) return [div().text_size(12).text_color(t.dim).child("正在读取预览…")];
+    if (!this.items.length) return [div().text_size(12).text_color(t.dim).child("暂无可用预览；可以点击连接，让 Agent 恢复该会话。")];
+    const nodes = [];
+    let i = 0;
+    while (i < this.items.length) {
+      const item = this.items[i];
+      if (item.kind === "thinking" || item.kind === "tool") {
+        const start = i;
+        const group = [];
+        while (i < this.items.length && (this.items[i].kind === "thinking" || this.items[i].kind === "tool")) {
+          group.push(this.items[i]);
+          i++;
+        }
+        const key = `${this.selectedKey}:${start}`;
+        const open = this.expandedGroups.has(key);
+        const tools = group.filter((x) => x.kind === "tool").length;
+        const summary = tools > 0 ? `已运行 ${tools} 条命令${group.length > tools ? " · 含思考" : ""}` : "思考过程";
+        nodes.push(
+          v_flex()
+            .gap(6)
+            .child(
+              h_flex()
+                .id(`cip-process-${start}`)
+                .h(30)
+                .px(8)
+                .gap(6)
+                .items_center()
+                .rounded(6)
+                .cursor_pointer()
+                .hover((style) => style.bg(t.hover))
+                .on_click((_event, cx) => this.toggleProcess(key, cx))
+                .child(div().text_size(11).text_color(t.dim).child(open ? "▾" : "▸"))
+                .child(div().text_size(12).text_color(t.muted).child(summary)),
+            ),
+        );
+        if (open) {
+          nodes.push(
+            v_flex()
+              .pl(22)
+              .gap(6)
+              .children(group.map((child) => this.renderItem(child, t))),
+          );
+        }
+        continue;
+      }
+      nodes.push(this.renderItem(item, t));
+      i++;
+    }
+    return nodes;
   }
 
   rightPanel(cx, t) {
@@ -607,13 +699,7 @@ export default class ChatInHerdr extends View {
           .px(20)
           .py(14)
           .gap(12)
-          .children(
-            this.previewLoading
-              ? [div().text_size(12).text_color(t.dim).child("正在读取预览…")]
-              : this.items.length
-                ? this.items.map((item) => this.renderItem(item, t))
-                : [div().text_size(12).text_color(t.dim).child("暂无可用预览；可以点击连接，让 Agent 恢复该会话。")],
-          ),
+          .children(this.timelineNodes(cx, t)),
       )
       .when(Boolean(this.error), (el) => el.child(div().px(16).pb(6).text_size(11.5).text_color(t.blocked ?? "#d14343").child(this.error)))
       .child(
