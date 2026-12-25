@@ -1,0 +1,145 @@
+import { JsonRpcClient } from "./jsonrpc.js";
+import type { AgentAdapter, AgentEvent, Capabilities, LineTransport, SessionSummary } from "./types.js";
+
+export interface CursorOptions {
+  transport: LineTransport;
+  cwd: string;
+  clientName?: string;
+  clientVersion?: string;
+}
+
+export class CursorAdapter implements AgentAdapter {
+  readonly provider = "cursor" as const;
+  readonly cwd: string;
+  readonly rpc: JsonRpcClient;
+  private readonly listeners = new Set<(event: AgentEvent) => void>();
+  private sessionId: string | null = null;
+  private closed = false;
+  agentInfo: unknown = null;
+
+  private constructor(options: CursorOptions) {
+    this.cwd = options.cwd;
+    this.rpc = new JsonRpcClient(options.transport, { jsonrpc: true });
+    this.clientName = options.clientName ?? "chat-in-herdr";
+    this.clientVersion = options.clientVersion ?? "0.0.0";
+    this.rpc.onNotification((method, params) => {
+      if (method === "session/update") this.onSessionUpdate(params ?? {});
+      else this.emit({ type: "notification", method, params });
+    });
+    this.rpc.onRequest((id, method, params) => {
+      this.emit({ type: "server-request", id, method, params: params ?? {} });
+    });
+    this.rpc.onClose((info) => {
+      this.closed = true;
+      this.emit({ type: "closed", info });
+    });
+  }
+  private readonly clientName: string;
+  private readonly clientVersion: string;
+
+  static async start(options: CursorOptions): Promise<CursorAdapter> {
+    const adapter = new CursorAdapter(options);
+    const init: any = await adapter.rpc.request(
+      "initialize",
+      {
+        protocolVersion: 1,
+        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+        clientInfo: { name: options.clientName ?? "chat-in-herdr", version: options.clientVersion ?? "0.0.0" },
+      },
+      30_000,
+    );
+    adapter.agentInfo = init?.agentInfo ?? null;
+    return adapter;
+  }
+
+  capabilities(): Capabilities {
+    return { models: true, thinking: false, plans: true, goals: false, asks: false, approvals: true, images: true, interrupt: true };
+  }
+
+  onEvent(listener: (event: AgentEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  private emit(event: AgentEvent): void {
+    for (const listener of this.listeners) listener(event);
+  }
+
+  private onSessionUpdate(params: any): void {
+    const update = params?.update ?? {};
+    const kind = update.sessionUpdate;
+    if (kind === "agent_message_chunk" || kind === "agent_thought_chunk") {
+      const content = update.content ?? {};
+      const text = typeof content.text === "string" ? content.text : "";
+      if (text) {
+        this.emit({
+          type: kind === "agent_message_chunk" ? "text-delta" : "thinking-delta",
+          delta: text,
+          sessionId: params.sessionId ?? this.sessionId,
+        });
+      }
+      return;
+    }
+    if (kind === "tool_call" || kind === "tool_call_update") {
+      this.emit({
+        type: kind === "tool_call" ? "tool-started" : "tool-updated",
+        callId: update.toolCallId ?? null,
+        name: update.title ?? update.kind ?? "tool",
+        status: update.status ?? null,
+        raw: update,
+      });
+      return;
+    }
+    if (kind === "plan") {
+      this.emit({ type: "plan", entries: update.entries ?? [] });
+      return;
+    }
+    this.emit({ type: "notification", method: "session/update", params });
+  }
+
+  async listSessions(limit = 50): Promise<SessionSummary[]> {
+    const result: any = await this.rpc.request("session/list", {}, 30_000);
+    const rows: any[] = Array.isArray(result?.sessions) ? result.sessions : [];
+    return rows.slice(0, limit).map((row) => {
+      const updated = typeof row.updatedAt === "string" ? Date.parse(row.updatedAt) || null : typeof row.updatedAt === "number" ? row.updatedAt : null;
+      return {
+        id: String(row.sessionId),
+        title: typeof row.title === "string" ? row.title : null,
+        cwd: typeof row.cwd === "string" ? row.cwd : null,
+        updatedAt: updated,
+        raw: row,
+      };
+    });
+  }
+
+  async openSession(sessionId?: string, cwd?: string): Promise<{ sessionId: string }> {
+    const result: any = sessionId
+      ? await this.rpc.request("session/load", { sessionId, cwd: cwd ?? this.cwd, mcpServers: [] }, 60_000)
+      : await this.rpc.request("session/new", { cwd: cwd ?? this.cwd, mcpServers: [] }, 60_000);
+    const id = typeof result?.sessionId === "string" ? result.sessionId : sessionId ?? null;
+    if (!id) throw new Error("Cursor did not return a sessionId");
+    this.sessionId = id;
+    return { sessionId: id };
+  }
+
+  async send(text: string): Promise<{ accepted: true }> {
+    if (!this.sessionId) throw new Error("no Cursor session is open");
+    // session/prompt's reply means the turn finished; completion is emitted on resolve.
+    void this.rpc
+      .request("session/prompt", { sessionId: this.sessionId, prompt: [{ type: "text", text }] }, 0)
+      .then((data) => this.emit({ type: "turn-completed", data }))
+      .catch((error) => this.emit({ type: "error", message: error instanceof Error ? error.message : String(error) }));
+    return { accepted: true };
+  }
+
+  async interrupt(): Promise<void> {
+    if (!this.sessionId || this.closed) return;
+    this.rpc.notify("session/cancel", { sessionId: this.sessionId });
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    await this.rpc.dispose();
+  }
+}
