@@ -46,6 +46,7 @@ await mkdir(installedMod, { recursive: true });
 await cp(join(root, "mods", "chat-in-herdr", "main.js"), join(installedMod, "main.js"));
 await cp(join(root, "mods", "chat-in-herdr", "mod.json"), join(installedMod, "mod.json"));
 await cp(join(root, "mods", "chat-in-herdr", "render"), join(installedMod, "render"), { recursive: true });
+await cp(join(root, "mods", "chat-in-herdr", "icons"), join(installedMod, "icons"), { recursive: true });
 const runtimeEntry = join(runtimeRoot, "packages", "runtime", "src", "main.js");
 const config = {
   node: process.env.CHAT_IN_HERDR_NODE || "node",

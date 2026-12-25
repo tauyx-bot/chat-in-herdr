@@ -1,0 +1,365 @@
+// DSH-style timeline: user bubble, assistant markdown with code cards,
+// collapsed process groups (thinking / tools) and notice/error rows.
+import { div, image } from "gpui-kit";
+import { h_flex, v_flex } from "gpui-base";
+import { T, F, R, COLUMN, monoFont } from "./tokens.js";
+import { hasMath, mathParts, prose, splitBlocks } from "./markdown.js";
+import { icon, spinner, linkBtn, dot } from "./ui.js";
+
+const CODE_CAP = 30;
+const CODE_MAX = 600;
+const MSG_MAX = 1600;
+
+function fmtDur(ms) {
+  if (!ms || ms < 0) return "";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const s = ms / 1000;
+  if (s < 60) return `${s < 10 ? s.toFixed(1) : Math.round(s)} 秒`;
+  return `${Math.floor(s / 60)} 分 ${Math.round(s % 60)} 秒`;
+}
+
+/** Rows fed to the Timeline scroller: stable ids, plus an "earlier" header. */
+export function buildRows(view) {
+  const rows = [];
+  const hidden = Math.max(0, view.items.length - view.timelineLimit);
+  if (hidden > 0) rows.push({ id: "earlier", kind: "earlier", count: hidden });
+  const visible = hidden > 0 ? view.items.slice(-view.timelineLimit) : view.items;
+  let i = 0;
+  while (i < visible.length) {
+    const item = visible[i];
+    if (item.kind === "thinking" || item.kind === "tool") {
+      const group = [];
+      while (i < visible.length && (visible[i].kind === "thinking" || visible[i].kind === "tool")) {
+        group.push(visible[i]);
+        i++;
+      }
+      const key = `p:${group[0].id}`;
+      rows.push({ id: key, kind: "process", key, group, open: view.expandedGroups.has(key) });
+      continue;
+    }
+    const kind = item.kind === "user" ? "user" : item.kind === "notice" ? "notice" : item.kind === "error" ? "error" : "assistant";
+    rows.push({ id: `i:${item.id}`, kind, item });
+    i++;
+  }
+  return rows;
+}
+
+function mathNode(view, part) {
+  const res = view.mathFor(part.source, part.display);
+  if (res) {
+    const scale = Math.min(1, 660 / res.w);
+    return image(res.path).w(Math.max(8, res.w * scale)).h(Math.max(8, res.h * scale));
+  }
+  if (res === null) return div().text_size(12).text_color(T.ink3).child(part.source);
+  return div().text_size(12).text_color(T.caption).child("…");
+}
+
+/** Markdown + math + fenced code cards of one message. */
+export function richBlocks(view, item, idPrefix) {
+  let text = String(item.text ?? "");
+  const long = text.length > MSG_MAX && !view.expandedMsgs.has(item.id);
+  if (long) text = text.slice(0, 1200);
+  const blocks = splitBlocks(text);
+  const nodes = [];
+  blocks.forEach((block, bi) => {
+    if (block.type === "code") {
+      nodes.push(codeCard(view, item, idPrefix, block));
+      return;
+    }
+    if (!hasMath(block.text)) {
+      const el = prose(`${idPrefix}-p${bi}`, block.text);
+      nodes.push(div().w_full().min_w(0).text_size(F.body).line_height(`${F.bodyLh}px`).text_color(T.ink).child(el ?? block.text));
+      return;
+    }
+    let n = 0;
+    for (const part of mathParts(block.text)) {
+      if (part.kind === "math") {
+        nodes.push(
+          h_flex()
+            .w_full()
+            .min_w(0)
+            .when(part.display, (el) => el.justify_center())
+            .py(part.display ? 4 : 0)
+            .child(mathNode(view, part)),
+        );
+        continue;
+      }
+      if (!String(part.text || "").trim()) continue;
+      const el = prose(`${idPrefix}-m${bi}-${n++}`, part.text);
+      nodes.push(div().w_full().min_w(0).text_size(F.body).line_height(`${F.bodyLh}px`).text_color(T.ink).child(el ?? part.text));
+    }
+  });
+  if (long) nodes.push(h_flex().pt(2).child(linkBtn(`more-${item.id}`, "展开全文", (cx) => view.toggleMsg(item.id, cx), T.ink3)));
+  return nodes;
+}
+
+function codeCard(view, item, idPrefix, block) {
+  const key = `${idPrefix}:${block.index}`;
+  const lines = block.code.split("\n");
+  const total = lines.length;
+  const expanded = view.expandedCode.has(key);
+  const shown = expanded ? lines.slice(0, CODE_MAX) : lines.slice(0, CODE_CAP);
+  const copied = view.copied === key;
+  const rows = shown.map((line) =>
+    div()
+      .h(F.codeLh)
+      .whitespace_nowrap()
+      .text_size(F.code)
+      .line_height(`${F.codeLh}px`)
+      .font_family(monoFont())
+      .text_color(T.ink)
+      .child(line.length ? line : " "),
+  );
+  return v_flex()
+    .w_full()
+    .min_w(0)
+    .rounded(R.md)
+    .bg(T.block)
+    .border_1()
+    .border_color(T.line1)
+    .overflow_hidden()
+    .child(
+      h_flex()
+        .h(30)
+        .px(6)
+        .pl(12)
+        .items_center()
+        .child(div().flex_1().text_size(11).line_height("18px").text_color(T.ink3).child(block.lang || "code"))
+        .child(linkBtn(`cc-${key}`, copied ? "已复制" : "复制", (cx) => view.copyText(key, block.code, cx), copied ? T.green : T.ink3)),
+    )
+    .child(
+      v_flex()
+        .id(`cb-${key}`)
+        .w_full()
+        .px(12)
+        .pb(8)
+        .overflow_x_scrollbar()
+        .children(rows),
+    )
+    .when(total > CODE_CAP && !expanded, (el) =>
+      el.child(h_flex().px(4).child(linkBtn(`cm-${key}`, `展开全部 ${total} 行`, (cx) => view.toggleCode(key, cx), T.ink3))),
+    )
+    .when(expanded && total > CODE_CAP, (el) => el.child(h_flex().px(4).child(linkBtn(`cl-${key}`, "收起", (cx) => view.toggleCode(key, cx), T.ink3))));
+}
+
+function userRow(view, row) {
+  const item = row.item;
+  return h_flex()
+    .w_full()
+    .justify_center()
+    .pt(16)
+    .child(
+      h_flex()
+        .w_full()
+        .max_w(COLUMN)
+        .px(24)
+        .justify_end()
+        .child(
+          div()
+            .max_w(520)
+            .min_w(0)
+            .rounded(18)
+            .bg(T.bubble)
+            .px(16)
+            .py(10)
+            .children(richBlocks(view, item, `u-${item.id}`)),
+        ),
+    );
+}
+
+function actionRow(view, item) {
+  const copy = `copy-${item.id}`;
+  return h_flex()
+    .h(28)
+    .gap(2)
+    .items_center()
+    .child(linkBtn(copy, view.copied === copy ? "已复制" : "复制", (c) => view.copyText(copy, String(item.text ?? ""), c), T.ink3))
+    .child(linkBtn(`copy-md-${item.id}`, "复制 Markdown", (c) => view.copyText(`copy-md-${item.id}`, String(item.text ?? ""), c), T.ink3));
+}
+
+function assistantRow(view, row, lastAssistantId) {
+  const item = row.item;
+  const latest = item.id === lastAssistantId;
+  return h_flex()
+    .w_full()
+    .justify_center()
+    .pt(18)
+    .child(
+      v_flex()
+        .w_full()
+        .max_w(COLUMN)
+        .min_w(0)
+        .px(24)
+        .gap(2)
+        .children(richBlocks(view, item, `a-${item.id}`))
+        .when(latest, (el) => el.child(actionRow(view, item))),
+    );
+}
+
+function noticeText(item) {
+  return String(item.text ?? "").trim();
+}
+
+function noticeRow(view, row) {
+  const item = row.item;
+  if (row.kind === "error" || item.status === "error") {
+    return h_flex().w_full().justify_center().pt(6).child(
+      h_flex().w_full().max_w(COLUMN).px(24).gap(6).items_start()
+        .child(icon("alert", 14, T.red))
+        .child(div().flex_1().min_w(0).text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.red).child(noticeText(item))),
+    );
+  }
+  return h_flex().w_full().justify_center().pt(4).child(
+    h_flex().w_full().max_w(COLUMN).px(24).gap(6).items_start()
+      .child(icon("info", 13, T.caption))
+      .child(div().flex_1().min_w(0).text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink3).child(noticeText(item))),
+  );
+}
+
+function processSummary(group) {
+  const tools = group.filter((x) => x.kind === "tool");
+  const thinking = group.length - tools.length;
+  const dur = tools.reduce((sum, t) => sum + (Number(t.durationMs) || 0), 0);
+  if (!tools.length) return "思考过程";
+  let text = `已运行 ${tools.length} 条命令`;
+  if (dur > 0) text += ` · ${fmtDur(dur)}`;
+  if (thinking) text += " · 含思考";
+  return text;
+}
+
+function thinkingRow(item) {
+  return h_flex().w_full().min_w(0).pl(2).py(2).child(
+    div().flex_1().min_w(0).text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink3).child(String(item.text ?? "").trim() || "…"),
+  );
+}
+
+function toolTitle(item) {
+  const name = String(item.name || "工具");
+  const arg = String(item.text ?? "").replace(/\s+/g, " ").trim();
+  return { name, arg };
+}
+
+function toolRow(view, item) {
+  const key = `tool:${item.id}`;
+  const open = view.expandedTools.has(key);
+  const { name, arg } = toolTitle(item);
+  const running = item.status === "running";
+  const failed = item.status === "error" || (typeof item.exitCode === "number" && item.exitCode !== 0);
+  const dur = fmtDur(Number(item.durationMs) || 0);
+  const head = h_flex()
+    .id(`td-${item.id}`)
+    .h(28)
+    .px(6)
+    .gap(6)
+    .items_center()
+    .rounded(R.sm)
+    .cursor_pointer()
+    .hover((s) => s.bg(T.hover))
+    .on_click((_e, cx) => view.toggleTool(key, cx))
+    .child(icon(item.name === "命令" || item.name === "bash" ? "terminal" : "wrench", 13, T.ink3))
+    .child(div().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink2).child(name))
+    .when(Boolean(arg), (el) =>
+      el.child(div().flex_1().min_w(0).whitespace_nowrap().truncate().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.caption).child(arg)),
+    )
+    .when(!arg, (el) => el.child(div().flex_1()))
+    .when(running, (el) => el.child(spinner(12, T.blue)))
+    .when(failed, (el) => el.child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.red).child("失败")))
+    .when(Boolean(dur) && !running, (el) => el.child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.caption).child(dur)))
+    .child(icon(open ? "chevron-down" : "chevron-right", 12, T.caption));
+  const nodes = [head];
+  if (open) {
+    nodes.push(detailBlock(`td-${item.id}-args`, "参数", String(item.text ?? "")));
+    if (item.output) nodes.push(detailBlock(`td-${item.id}-out`, failed ? `输出 · 退出码 ${item.exitCode ?? ""}`.trim() : "输出", String(item.output)));
+  }
+  return v_flex().w_full().min_w(0).children(nodes);
+}
+
+function detailBlock(id, label, text) {
+  const lines = String(text).split("\n").slice(0, 200).map((line) =>
+    div().h(F.codeLh).whitespace_nowrap().font_family(monoFont()).text_size(F.code).line_height(`${F.codeLh}px`).text_color(T.ink).child(line.length ? line : " "),
+  );
+  return v_flex()
+    .w_full()
+    .min_w(0)
+    .my(2)
+    .rounded(R.sm)
+    .bg(T.block)
+    .border_1()
+    .border_color(T.line1)
+    .overflow_hidden()
+    .child(div().px(10).pt(6).text_size(11).line_height("18px").text_color(T.ink3).child(label))
+    .child(v_flex().id(`db-${id}`).max_h(260).overflow_y_scrollbar().px(10).pb(6).children(lines));
+}
+
+function processRow(view, row) {
+  const tools = row.group.filter((x) => x.kind === "tool");
+  const running = tools.some((t) => t.status === "running");
+  const failed = tools.some((t) => t.status === "error" || (typeof t.exitCode === "number" && t.exitCode !== 0));
+  const head = h_flex()
+    .id(`ph-${row.key}`)
+    .h(30)
+    .px(6)
+    .gap(6)
+    .items_center()
+    .rounded(R.sm)
+    .cursor_pointer()
+    .hover((s) => s.bg(T.hover))
+    .on_click((_e, cx) => view.toggleProcess(row.key, cx))
+    .child(icon(row.open ? "chevron-down" : "chevron-right", 12, T.caption))
+    .when(running, (el) => el.child(spinner(12, T.blue)))
+    .child(div().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink2).child(processSummary(row.group)))
+    .when(failed, (el) => el.child(dot(T.red, 6)));
+  const nodes = [head];
+  if (row.open) {
+    nodes.push(
+      v_flex().w_full().min_w(0).pl(22).gap(2).children(
+        row.group.map((item) => (item.kind === "thinking" ? thinkingRow(item) : toolRow(view, item))),
+      ),
+    );
+  }
+  return v_flex().w_full().min_w(0).children(nodes);
+}
+
+function renderRow(view, row, lastAssistantId) {
+  if (row.kind === "earlier") {
+    return h_flex().w_full().justify_center().pt(10).child(
+      h_flex().w_full().max_w(COLUMN).px(24).justify_center().child(
+        linkBtn("cip-earlier", `显示更早的 ${row.count} 条`, (c) => view.loadEarlier(c), T.ink3),
+      ),
+    );
+  }
+  const inner =
+    row.kind === "user"
+      ? userRow(view, row)
+      : row.kind === "process"
+        ? h_flex().w_full().justify_center().pt(6).child(v_flex().w_full().max_w(COLUMN).px(24).min_w(0).child(processRow(view, row)))
+        : row.kind === "notice"
+          ? noticeRow(view, row)
+          : row.kind === "error"
+            ? noticeRow(view, row)
+            : assistantRow(view, row, lastAssistantId);
+  return div().w_full().min_w(0).child(inner);
+}
+
+/** The scrolling timeline, or a short status line when there is nothing yet. */
+export function timelineView(view) {
+  if (view.previewLoading && !view.items.length) {
+    return h_flex().w_full().flex_1().items_center().justify_center().child(
+      div().text_size(F.sm).text_color(T.ink3).child("正在读取对话…"),
+    );
+  }
+  if (!view.items.length) {
+    return h_flex().w_full().flex_1().items_center().justify_center().child(
+      div().text_size(F.sm).text_color(T.ink3).child("还没有消息，在下方输入开始对话"),
+    );
+  }
+  const rows = buildRows(view);
+  let lastAssistantId = null;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    if (rows[i].kind === "assistant") {
+      lastAssistantId = rows[i].item.id;
+      break;
+    }
+  }
+  return view.timeline.view(rows, (row) => renderRow(view, row, lastAssistantId), { thumb: T.line3 });
+}

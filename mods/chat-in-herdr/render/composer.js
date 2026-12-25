@@ -1,0 +1,339 @@
+// DSH-style composer: one rounded card, a quiet toolbar row and popover menus
+// for model / reasoning / permission. Nothing here talks to agents directly.
+import { div } from "gpui-kit";
+import { h_flex, v_flex, Input } from "gpui-base";
+import { T, F, R, COLUMN, fileName } from "./tokens.js";
+import { icon, spinner, menuShell, menuItem, popover } from "./ui.js";
+
+export const AGENT_CAPS = {
+  codex: { models: true, thinking: true, permission: true, plan: true, goal: true },
+  pi: { models: true, thinking: true, permission: false, plan: false, goal: false },
+  cursor: { models: true, thinking: false, permission: false, plan: false, goal: false },
+};
+
+const PERMISSIONS = [
+  ["auto", "自动"],
+  ["read-only", "只读"],
+  ["full", "完全访问"],
+];
+
+const THINKING_LABEL = {
+  minimal: "极简",
+  low: "低",
+  medium: "中",
+  high: "高",
+  xhigh: "超高",
+};
+
+function machineLabel(view) {
+  const found = view.machines.find((m) => m.name === view.activeMachine);
+  return String((found && (found.label || found.name)) || view.activeMachine || "本机");
+}
+
+export function thinkingLabel(level) {
+  if (!level) return "推理";
+  return THINKING_LABEL[level] ?? String(level);
+}
+
+export function permissionLabel(mode) {
+  if (!mode) return "权限";
+  const found = PERMISSIONS.find(([id]) => id === mode);
+  return found ? found[1] : mode === "plan" ? "计划" : String(mode);
+}
+
+function modelLabel(view) {
+  if (!view.modelId) return "模型";
+  const found = view.models.find((m) => m.id === view.modelId);
+  return String((found && (found.name || found.id)) || view.modelId);
+}
+
+function thinkingLevels(view) {
+  if (!view.modelId) return [];
+  const model = view.models.find((m) => m.id === view.modelId);
+  return model && Array.isArray(model.reasoning) && model.reasoning.length ? model.reasoning.slice(0, 8) : [];
+}
+
+function chip(id, label, opts = {}) {
+  return h_flex()
+    .id(id)
+    .h(28)
+    .px(8)
+    .gap(4)
+    .items_center()
+    .rounded(R.sm)
+    .cursor_pointer()
+    .when(opts.active, (el) => el.bg(T.blueSoft))
+    .hover((s) => s.bg(opts.active ? T.blueSoft : T.hover))
+    .when(Boolean(opts.onClick), (el) => el.on_click((_e, cx) => opts.onClick(cx)))
+    .when(Boolean(opts.icon), (el) => el.child(icon(opts.icon, 14, opts.active ? T.blue : T.ink3)))
+    .child(
+      div()
+        .text_size(F.sm)
+        .line_height(`${F.smLh}px`)
+        .font_medium()
+        .text_color(opts.active ? T.blue : T.ink2)
+        .child(label),
+    )
+    .when(Boolean(opts.chevron), (el) => el.child(icon("chevron-down", 12, opts.active ? T.blue : T.caption)));
+}
+
+function attachButton(view, cx) {
+  return h_flex()
+    .id("cip-attach-btn")
+    .w(32)
+    .h(32)
+    .rounded_full()
+    .items_center()
+    .justify_center()
+    .bg(T.control)
+    .cursor_pointer()
+    .hover((s) => s.bg(T.hover))
+    .on_click((_e, c) => view.pickAttachments(c))
+    .child(icon("plus", 16, T.ink2));
+}
+
+function attachmentChips(view, cx) {
+  return h_flex().w_full().px(14).pt(10).gap(6).flex_wrap().children(
+    (view.attachments || []).map((path, index) =>
+      h_flex()
+        .id(`cip-att-${index}`)
+        .h(24)
+        .px(8)
+        .gap(4)
+        .items_center()
+        .rounded(R.sm)
+        .bg(T.control)
+        .cursor_pointer()
+        .hover((s) => s.bg(T.hover))
+        .on_click((_e, c) => view.removeAttachment(index, c))
+        .child(icon("image", 12, T.ink3))
+        .child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink2).child(fileName(path)))
+        .child(icon("x", 10, T.ink3)),
+    ),
+  );
+}
+
+function modelMenu(view) {
+  const items = view.models.length
+    ? view.models.slice(0, 60).map((model) =>
+        menuItem(
+          `cip-model-${model.id}`,
+          String(model.name || model.id),
+          model.id === view.modelId,
+          (c) => {
+            view.modelMenuOpen = false;
+            view.setControl("set_model", { modelId: model.id }, c);
+          },
+        ),
+      )
+    : [div().px(8).py(6).text_size(F.cap).text_color(T.caption).child("正在读取模型…")];
+  return menuShell(260).max_h(320).overflow_y_scrollbar().children(items);
+}
+
+function thinkingMenu(view) {
+  const levels = thinkingLevels(view);
+  const items = levels.length
+    ? levels.map((level) =>
+        menuItem(
+          `cip-think-${level}`,
+          thinkingLabel(level),
+          level === view.thinking,
+          (c) => {
+            view.thinkMenuOpen = false;
+            view.setControl("set_thinking", { level }, c);
+          },
+        ),
+      )
+    : [div().px(8).py(6).text_size(F.cap).text_color(T.caption).child("当前模型不支持推理强度")];
+  return menuShell(160).children(items);
+}
+
+function permissionMenu(view) {
+  const items = PERMISSIONS.map(([mode, label]) =>
+    menuItem(
+      `cip-perm-${mode}`,
+      label,
+      view.permission === mode,
+      (c) => {
+        view.permMenuOpen = false;
+        view.setControl("set_permission_mode", { mode }, c);
+      },
+    ),
+  );
+  return menuShell(160).children(items);
+}
+
+function sendButton(view, cx) {
+  const key = view.selectedKey;
+  const working = view.live[key] === "working";
+  const hasText = String(view.composer.value() ?? "").trim().length > 0 || (view.attachments || []).length > 0;
+  if (working) {
+    return h_flex()
+      .id("cip-send")
+      .w(32)
+      .h(32)
+      .rounded_full()
+      .items_center()
+      .justify_center()
+      .bg(T.blue)
+      .cursor_pointer()
+      .hover((s) => s.opacity(0.9))
+      .on_click((_e, c) => view.stopSelected(c))
+      .child(div().w(10).h(10).rounded(2).bg(T.white));
+  }
+  if (view.sending) {
+    return h_flex()
+      .id("cip-send")
+      .w(32)
+      .h(32)
+      .rounded_full()
+      .items_center()
+      .justify_center()
+      .bg(T.blue)
+      .child(div().w(12).h(12).text_size(11).text_color(T.white).child("…"));
+  }
+  if (!hasText) {
+    return h_flex()
+      .id("cip-send")
+      .w(32)
+      .h(32)
+      .rounded_full()
+      .items_center()
+      .justify_center()
+      .bg(T.control)
+      .child(icon("arrow-up", 16, T.caption));
+  }
+  return h_flex()
+    .id("cip-send")
+    .w(32)
+    .h(32)
+    .rounded_full()
+    .items_center()
+    .justify_center()
+    .bg(T.blue)
+    .cursor_pointer()
+    .hover((s) => s.opacity(0.9))
+    .on_click((_e, c) => view.send(c))
+    .child(icon("arrow-up", 16, T.white));
+}
+
+function toolbar(view, cx) {
+  const caps = AGENT_CAPS[view.activeAgent] || AGENT_CAPS.codex;
+  const left = [attachButton(view, cx)];
+  if (caps.permission) {
+    left.push(
+      popover(
+        "cip-perm-menu",
+        "bottom_left",
+        view.permMenuOpen,
+        (open, c) => {
+          view.permMenuOpen = open;
+          c.notify();
+        },
+        chip("cip-perm-btn", permissionLabel(view.permission), {
+          icon: "shield",
+          chevron: true,
+          active: Boolean(view.permission) && view.permission !== "auto",
+        }),
+        permissionMenu(view),
+      ),
+    );
+  }
+  if (caps.plan) {
+    left.push(chip("cip-plan-btn", "计划", { active: view.permission === "plan", onClick: (c) => view.togglePlan(c) }));
+  }
+  if (caps.goal) {
+    left.push(chip("cip-goal-btn", "目标", { active: Boolean(view.goalOpen), onClick: (c) => view.toggleGoal(c) }));
+  }
+  const right = [];
+  if (caps.models) {
+    right.push(
+      popover(
+        "cip-model-menu",
+        "bottom_right",
+        view.modelMenuOpen,
+        (open, c) => {
+          view.modelMenuOpen = open;
+          if (open && !view.models.length) view.loadModels(c);
+          c.notify();
+        },
+        chip("cip-model-btn", modelLabel(view), { chevron: true, active: false }),
+        modelMenu(view),
+      ),
+    );
+  }
+  if (caps.thinking && thinkingLevels(view).length) {
+    right.push(
+      popover(
+        "cip-think-menu",
+        "bottom_right",
+        view.thinkMenuOpen,
+        (open, c) => {
+          view.thinkMenuOpen = open;
+          c.notify();
+        },
+        chip("cip-think-btn", thinkingLabel(view.thinking), { chevron: true, active: false }),
+        thinkingMenu(view),
+      ),
+    );
+  }
+  right.push(sendButton(view, cx));
+  return h_flex()
+    .w_full()
+    .min_h(44)
+    .px(10)
+    .pb(8)
+    .pt(2)
+    .gap(8)
+    .items_center()
+    .flex_wrap()
+    .children(left)
+    .child(div().flex_1().min_w(4))
+    .children(right);
+}
+
+/** The composer card plus the quiet caption line below it. */
+export function renderComposer(view, cx) {
+  const attachments = (view.attachments || []).length;
+  const card = v_flex()
+    .w_full()
+    .rounded(R.panel)
+    .bg(T.bg)
+    .border_1()
+    .border_color(T.line2)
+    .shadow_xs()
+    .overflow_hidden()
+    .when(attachments > 0, (el) => el.child(attachmentChips(view, cx)))
+    .child(
+      Input.new(view.composer)
+        .w_full()
+        .h(44)
+        .px(16)
+        .text_size(F.body)
+        .line_height(`${F.bodyLh}px`)
+        .text_color(T.ink)
+        .bg(T.bg)
+        .border_1()
+        .border_color(T.bg),
+    )
+    .child(toolbar(view, cx));
+  const project = view.selected && view.selected.projectName ? ` · ${view.selected.projectName}` : "";
+  return h_flex()
+    .w_full()
+    .justify_center()
+    .child(
+      v_flex()
+        .w_full()
+        .max_w(COLUMN)
+        .px(24)
+        .pb(10)
+        .pt(6)
+        .child(card)
+        .child(
+          h_flex()
+            .pt(6)
+            .px(6)
+            .child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.caption).child(`${machineLabel(view)}${project}`)),
+        ),
+    );
+}

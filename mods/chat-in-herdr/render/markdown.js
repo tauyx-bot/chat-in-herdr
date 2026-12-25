@@ -23,10 +23,57 @@ export function hasMath(text) {
   return /\\\[|\\\(|\$\$/.test(text) || /(^|[^\\$])\$(?![\s$])[^\n$]+?(?<!\s)\$(?!\d)/.test(text);
 }
 
-export function createMarkdown(id, text) {
+/** Prose markdown through Herdr's own renderer. */
+export function prose(id, text) {
   try {
     return TextView.markdown(id, text || " ").selectable(true).w_full();
   } catch {
     return null;
   }
+}
+
+const FENCE = /^\s*(`{3,}|~{3,})\s*([^`\s]*)\s*$/;
+
+/**
+ * Split one message into prose and fenced-code blocks, so code can be drawn as
+ * a DSH code card (language label, copy, fold) instead of plain markdown.
+ * Returns [{ type: "prose", text }, { type: "code", lang, code, index }].
+ */
+export function splitBlocks(text) {
+  const lines = String(text ?? "").split("\n");
+  const blocks = [];
+  let buf = [];
+  let codeIndex = 0;
+  const flush = () => {
+    const value = buf.join("\n");
+    if (value.trim()) blocks.push({ type: "prose", text: value });
+    buf = [];
+  };
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    const open = FENCE.exec(line);
+    if (!open) {
+      buf.push(line);
+      i++;
+      continue;
+    }
+    flush();
+    const fence = open[1];
+    const lang = String(open[2] || "").trim();
+    const body = [];
+    i++;
+    while (i < lines.length) {
+      const close = FENCE.exec(lines[i]);
+      if (close && close[1][0] === fence[0] && close[1].length >= fence.length && !String(close[2] || "").trim()) {
+        i++;
+        break;
+      }
+      body.push(lines[i]);
+      i++;
+    }
+    blocks.push({ type: "code", lang, code: body.join("\n"), index: codeIndex++ });
+  }
+  flush();
+  return blocks;
 }

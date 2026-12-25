@@ -1,20 +1,21 @@
-// Chat in Herdr native page (P4): sidebar project tree + read-only preview +
-// on-demand connection + drafts + live session events from the single Runtime.
+// Chat in Herdr native page: DSH-style sidebar, timeline, composer and cards
+// over one local Runtime (WebSocket) that drives official agents via Herdr.
 import { Buffer } from "buffer";
 import { WebSocket } from "websocket";
-import { View, div, image, list } from "gpui-kit";
-import { h_flex, v_flex, InputState, Input, Scrollbar, VirtualListScrollHandle } from "gpui-base";
-import { appHome, hc, pickFiles, pickFolder, readTextFile, terminals, theme } from "herdr";
-import { fileName, isLight, normalizeInk, statusLabel } from "./render/theme.js";
-import { createMarkdown, hasMath, mathParts } from "./render/markdown.js";
+import { View, div, image } from "gpui-kit";
+import { h_flex, v_flex, InputState } from "gpui-base";
+import { appHome, hc, pickFiles, pickFolder, readTextFile, terminals } from "herdr";
+import { T, F, R, COLUMN, uiScale } from "./render/tokens.js";
+import { hasMath, mathParts } from "./render/markdown.js";
+import { renderSidebar, AGENTS } from "./render/sidebar.js";
+import { timelineView } from "./render/timeline.js";
+import { renderComposer } from "./render/composer.js";
+import { renderCards } from "./render/cards.js";
+import { icon, iconBtn, linkBtn, menuShell, menuItem, popover, dot } from "./render/ui.js";
+import { Timeline } from "./render/vlist.js";
 
 const MOD = "chat-in-herdr";
 const PROTOCOL = 1;
-const AGENTS = [
-  ["codex", "Codex"],
-  ["pi", "Pi"],
-  ["cursor", "Cursor"],
-];
 
 function stateDirFromHome() {
   return appHome().replace(/([\\/])herdr-app[\\/]?$/, "$1chat-in-herdr");
@@ -80,20 +81,28 @@ export default class ChatInHerdr extends View {
     this.attachmentDrafts = {};
     this.timelineLimit = 30;
     this.previewCache = new Map();
-    this.timelineScroll = VirtualListScrollHandle.new();
-    this.selectedItemId = null;
+    this.timeline = new Timeline("cip-timeline", uiScale);
+    this.hoverItem = null;
+    this.copied = null;
+    this.expandedCode = new Set();
+    this.expandedTools = new Set();
+    this.expandedMsgs = new Set();
+    this.machineMenuOpen = false;
+    this.moreMenuOpen = false;
+    this.modelMenuOpen = false;
+    this.thinkMenuOpen = false;
+    this.permMenuOpen = false;
+    this.planExpanded = false;
     this.models = [];
     this.modelId = null;
     this.thinking = null;
     this.permission = null;
-    this.modelMenu = false;
     this.plan = null;
     this.goal = null;
     this.goalOpen = false;
-    this.timelineLimit = 30;
     this.goalInput = InputState.new({ placeholder: "输入目标…" });
-    this.search = InputState.new({ placeholder: "搜索标题或项目…" });
-    this.composer = InputState.new({ placeholder: "询问 Agent，输入消息开始实时对话…" });
+    this.search = InputState.new({ placeholder: "搜索对话或项目…" });
+    this.composer = InputState.new({ placeholder: "询问 Agent，或描述你想完成的任务…" });
     this.search.on("change", () => {
       this.query = this.search.value();
       cx.notify();
@@ -101,8 +110,9 @@ export default class ChatInHerdr extends View {
     this.composer.on("submit", (_event, cx) => {
       this.send(cx);
     });
-    this.composer.on("change", () => {
+    this.composer.on("change", (_event, cx) => {
       this.onComposerChange();
+      cx.notify();
     });
     this.askInput.on("change", () => {
       const question = this.currentAskQuestion();
@@ -225,7 +235,12 @@ export default class ChatInHerdr extends View {
       return;
     }
     if (msg.event === "session.item" && msg.key === this.selectedKey) {
-      if (!this.items.some((item) => item.id === msg.item.id)) {
+      const index = this.items.findIndex((item) => item.id === msg.item.id);
+      if (index >= 0) {
+        const next = [...this.items];
+        next[index] = { ...next[index], ...msg.item };
+        this.items = next;
+      } else {
         this.items = [...this.items, msg.item];
       }
       cx.notify();
@@ -262,6 +277,7 @@ export default class ChatInHerdr extends View {
       } else {
         this.items = [...this.items, { id: msg.itemId, kind: msg.kind || "assistant", text: String(msg.delta ?? "") }];
       }
+      if (/[$\\]/.test(String(msg.delta ?? ""))) this.prefetchMath(cx);
       cx.notify();
     }
   }
@@ -428,14 +444,20 @@ export default class ChatInHerdr extends View {
     this.modelId = null;
     this.thinking = null;
     this.permission = null;
-    this.modelMenu = false;
+    this.modelMenuOpen = false;
+    this.thinkMenuOpen = false;
+    this.permMenuOpen = false;
+    this.moreMenuOpen = false;
     this.plan = null;
     this.goal = null;
     this.goalOpen = false;
     this.attachments = this.attachmentDrafts[key] ? [...this.attachmentDrafts[key]] : [];
     this.timelineLimit = 30;
-    this.selectedItemId = null;
+    this.hoverItem = null;
+    this.copied = null;
+    this.planExpanded = false;
     this.previewLoading = !cachedItems;
+    this.timeline.toBottom();
     this.error = null;
     this.settingDraft = true;
     this.composer.set_value(this.drafts[key] ?? "");
@@ -464,7 +486,7 @@ export default class ChatInHerdr extends View {
           this.previewCache.set(key, this.items);
           if (this.previewCache.size > 16) this.previewCache.delete(this.previewCache.keys().next().value);
           this.previewLoading = false;
-          this.timelineScroll.scroll_to_bottom();
+          this.timeline.toBottom();
           this.prefetchMath(cx);
           cx.notify();
         })
@@ -524,9 +546,15 @@ export default class ChatInHerdr extends View {
     });
   }
 
+  mathKey(source, display) {
+    return `${display ? 1 : 0}:${display ? "d" : "i"}:${source}:${T.ink}`;
+  }
+
+  mathFor(source, display) {
+    return this.math.get(this.mathKey(source, display));
+  }
+
   prefetchMath(cx) {
-    const t = theme();
-    const ink = normalizeInk(t.foreground);
     const missing = [];
     const seen = new Set();
     for (const item of this.items.slice(-this.timelineLimit)) {
@@ -535,7 +563,7 @@ export default class ChatInHerdr extends View {
       if (!hasMath(text)) continue;
       for (const part of mathParts(text)) {
         if (part.kind !== "math") continue;
-        const key = `${part.display ? 1 : 0}:${part.display ? "d" : "i"}:${part.source}:${ink}`;
+        const key = this.mathKey(part.source, part.display);
         if (seen.has(key) || this.math.has(key)) continue;
         seen.add(key);
         missing.push({ key, source: part.source, display: part.display });
@@ -543,7 +571,7 @@ export default class ChatInHerdr extends View {
     }
     if (!missing.length) return;
     this.request("render.math", {
-      items: missing.map((entry) => ({ source: entry.source, display: entry.display, ink })),
+      items: missing.map((entry) => ({ source: entry.source, display: entry.display, ink: T.ink })),
     })
       .then((out) => {
         const svgs = Array.isArray(out?.svgs) ? out.svgs : [];
@@ -556,45 +584,6 @@ export default class ChatInHerdr extends View {
         for (const entry of missing) this.math.set(entry.key, null);
         cx.notify();
       });
-  }
-
-  mathImageNode(part, t) {
-    const ink = normalizeInk(t.foreground);
-    const key = `${part.display ? 1 : 0}:${part.display ? "d" : "i"}:${part.source}:${ink}`;
-    const res = this.math.get(key);
-    if (res) {
-      const scale = Math.min(1, 680 / res.w);
-      return image(res.path)
-        .w(Math.max(8, res.w * scale))
-        .h(Math.max(8, res.h * scale));
-    }
-    if (res === null) return div().text_size(12).text_color(t.dim).child(part.source);
-    return div().text_size(12).text_color(t.dim).child("…");
-  }
-
-  richText(item, t) {
-    const text = String(item.text ?? "");
-    if (!hasMath(text)) return this.markdown(`cip-md-${item.id}`, text);
-    const parts = mathParts(text);
-    if (!parts.some((part) => part.kind === "math")) return this.markdown(`cip-md-${item.id}`, text);
-    let n = 0;
-    return v_flex().w_full().min_w(0).gap(6).children(
-      parts.map((part) => {
-        if (part.kind === "math") {
-          return div()
-            .w_full()
-            .child(
-              h_flex()
-                .w_full()
-                .when(part.display, (el) => el.justify_center())
-                .py(part.display ? 6 : 0)
-                .child(this.mathImageNode(part, t)),
-            );
-        }
-        if (!String(part.text || "").trim()) return div();
-        return div().min_w(0).child(this.markdown(`cip-md-${item.id}-${n++}`, part.text));
-      }),
-    );
   }
 
   connectSelected(cx) {
@@ -784,7 +773,9 @@ export default class ChatInHerdr extends View {
         else if (op2 === "set_permission_mode") this.permission = payload.mode;
         if (op2 === "set_model") this.thinking = null;
         if (op2 === "goal") this.goal = out?.goal ?? null;
-        this.modelMenu = false;
+        this.modelMenuOpen = false;
+        this.thinkMenuOpen = false;
+        this.permMenuOpen = false;
       } catch (error) {
         this.error = messageOf(error);
       }
@@ -849,172 +840,6 @@ export default class ChatInHerdr extends View {
     return String(inner.status ?? "");
   }
 
-  renderPlan(cx, t) {
-    if (!this.plan) return null;
-    const statusGlyph = (status) => (status === "completed" ? "✓" : status === "inProgress" ? "●" : "○");
-    return v_flex()
-      .id("cip-plan")
-      .mx(12)
-      .mb(8)
-      .p(12)
-      .gap(6)
-      .rounded(12)
-      .border_1()
-      .border_color(t.border)
-      .bg(t.popover)
-      .child(div().text_size(13).font_medium().child("计划"))
-      .when(Boolean(this.plan.explanation), (el) => el.child(div().text_size(12).text_color(t.muted).child(String(this.plan.explanation))))
-      .children(
-        this.plan.steps.map((step, index) =>
-          h_flex()
-            .gap(8)
-            .items_start()
-            .child(div().w(14).text_size(12).text_color(step.status === "completed" ? t.accent : t.dim).child(statusGlyph(step.status)))
-            .child(div().flex_1().text_size(12.5).text_color(t.foreground).child(String(step.text ?? ""))),
-        ),
-      );
-  }
-
-  renderGoal(cx, t) {
-    if (!this.goalOpen) return null;
-    const objective = this.goalObjective();
-    const status = this.goalStatus();
-    return v_flex()
-      .id("cip-goal")
-      .mx(12)
-      .mb(8)
-      .p(12)
-      .gap(8)
-      .rounded(12)
-      .border_1()
-      .border_color(t.border)
-      .bg(t.popover)
-      .child(h_flex().gap(8).items_center().child(div().flex_1().text_size(13).font_medium().child("目标")).when(Boolean(status), (el) => el.child(div().text_size(11).text_color(t.dim).child(status))).child(div().text_size(11).text_color(t.dim).cursor_pointer().on_click(() => { this.goalOpen = false; cx.notify(); }).child("关闭")))
-      .when(Boolean(objective), (el) => el.child(div().text_size(12.5).text_color(t.foreground).child(objective)))
-      .child(h_flex().gap(6).items_center().child(div().flex_1().min_w(0).child(Input.new(this.goalInput).h(30).px(9).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(12))).child(this.button("cip-goal-set", "创建/更新", () => this.setControl("goal", { action: "create", objective: this.goalInput.value() }, cx), true, t)))
-      .child(h_flex().gap(6).child(this.button("cip-goal-pause", "暂停", () => this.setControl("goal", { action: "paused", objective: "" }, cx), false, t)).child(this.button("cip-goal-resume", "继续", () => this.setControl("goal", { action: "active", objective: "" }, cx), false, t)).child(this.button("cip-goal-clear", "清除", () => this.setControl("goal", { action: "clear", objective: "" }, cx), false, t)));
-  }
-
-  renderAsk(cx, t) {
-    if (!this.ask) return null;
-    const ask = this.ask;
-    const rows = [];
-    if (Array.isArray(ask.choices) && ask.choices.length) {
-      rows.push(
-        h_flex()
-          .gap(8)
-          .flex_wrap()
-          .children(
-            ask.choices.map((choice, index) =>
-              this.button(
-                `cip-ask-choice-${index}`,
-                String(choice.label ?? choice.id),
-                () => this.answerAsk({ choice: choice.id }, cx),
-                choice.kind === "allow" || choice.kind === "allow_always",
-                t,
-              ),
-            ),
-          ),
-      );
-    } else if (Array.isArray(ask.questions) && ask.questions.length) {
-      const question = this.currentAskQuestion();
-      const selected = question && Array.isArray(this.askAnswers[question.id]) ? this.askAnswers[question.id] : [];
-      rows.push(div().text_size(11).text_color(t.dim).child(`问题 ${this.askIndex + 1} / ${ask.questions.length}${question?.multiSelect ? " · 多选" : ""}`));
-      if (question) {
-        rows.push(div().text_size(13).font_medium().child(String(question.question || question.header || "")));
-        if (Array.isArray(question.options) && question.options.length) {
-          rows.push(
-            h_flex()
-              .gap(6)
-              .flex_wrap()
-              .children(
-                question.options.map((option, index) => {
-                  const label = String(option.label);
-                  return this.button(
-                    `cip-ask-q-${this.askIndex}-${index}`,
-                    label + (selected.includes(label) ? " ✓" : ""),
-                    () => this.toggleAskOption(question, label, cx),
-                    selected.includes(label),
-                    t,
-                  );
-                }),
-              ),
-          );
-        }
-        if (question.allowOther || !Array.isArray(question.options) || !question.options.length) {
-          rows.push(
-            h_flex()
-              .gap(6)
-              .items_center()
-              .child(div().flex_1().min_w(0).child(Input.new(this.askInput).h(30).px(9).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(12))),
-          );
-        }
-        const last = this.askIndex === ask.questions.length - 1;
-        rows.push(
-          h_flex()
-            .gap(8)
-            .items_center()
-            .child(div().flex_1())
-            .when(this.askIndex > 0, (el) => el.child(this.button("cip-ask-prev", "上一题", () => this.askNavigate(-1, cx), false, t)))
-            .when(!last, (el) => el.child(this.button("cip-ask-next", "下一题", () => this.askNavigate(1, cx), false, t)))
-            .when(last, (el) => el.child(this.button("cip-ask-submit", "提交", () => this.askSubmit(cx), true, t))),
-        );
-      }
-    } else if (Array.isArray(ask.options) && ask.options.length) {
-      rows.push(
-        h_flex()
-          .gap(8)
-          .flex_wrap()
-          .children(
-            ask.options.map((option, index) =>
-              this.button(`cip-ask-opt-${index}`, String(option), () => this.answerAsk({ choice: String(option) }, cx), false, t),
-            ),
-          ),
-      );
-    } else if (ask.kind === "confirm") {
-      rows.push(
-        h_flex()
-          .gap(8)
-          .child(this.button("cip-ask-yes", "确认", () => this.answerAsk({ confirmed: true }, cx), true, t))
-          .child(this.button("cip-ask-no", "取消", () => this.answerAsk({ confirmed: false }, cx), false, t)),
-      );
-    } else if (ask.kind === "input" || ask.kind === "editor") {
-      rows.push(
-        h_flex()
-          .gap(6)
-          .items_center()
-          .child(div().flex_1().min_w(0).child(Input.new(this.askInput).h(30).px(9).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(12)))
-          .child(this.button("cip-ask-text-submit", "提交", () => this.answerAsk({ value: this.askInput.value() }, cx), true, t)),
-      );
-    }
-    return v_flex()
-      .id("cip-ask")
-      .mx(12)
-      .mb(8)
-      .p(12)
-      .gap(8)
-      .rounded(12)
-      .border_1()
-      .border_color(t.accent)
-      .bg(t.popover)
-      .child(
-        h_flex()
-          .gap(8)
-          .items_center()
-          .child(div().flex_1().text_size(13).font_medium().child(String(ask.title || "需要你的确认")))
-          .child(
-            div()
-              .text_size(11)
-              .text_color(t.dim)
-              .cursor_pointer()
-              .on_click(() => this.answerAsk({ cancelled: true }, cx))
-              .child("取消"),
-          ),
-      )
-      .when(Boolean(ask.message), (el) => el.child(div().text_size(12).text_color(t.muted).child(String(ask.message))))
-      .children(rows);
-  }
-
   filteredSessions() {
     const q = this.query.trim().toLowerCase();
     return this.sessions.filter((session) => {
@@ -1054,206 +879,19 @@ export default class ChatInHerdr extends View {
     cx.notify();
   }
 
-  button(id, label, onClick, active = false, t) {
-    return h_flex()
-      .id(id)
-      .h(28)
-      .px(10)
-      .items_center()
-      .rounded(7)
-      .border_1()
-      .border_color(active ? t.accent : t.border)
-      .bg(active ? t.accent : t.raised)
-      .text_color(active ? t.accent_foreground : t.foreground)
-      .text_size(12)
-      .cursor_pointer()
-      .hover((style) => style.opacity(0.86))
-      .on_click(onClick)
-      .child(label);
-  }
+  // ---- UI actions used by render/*.js --------------------------------
 
-  connectionGlyph(key, t) {
-    const status = this.live[key];
-    if (status === "connected") return { glyph: "●", color: t.done ?? "#22a06b", title: "已连接" };
-    if (status === "working") return { glyph: "●", color: t.accent, title: "生成中" };
-    if (status === "connecting") return { glyph: "◌", color: t.muted, title: "连接中" };
-    if (status === "error") return { glyph: "○", color: t.blocked ?? "#d14343", title: "错误" };
-    return { glyph: "○", color: t.dim, title: "未连接" };
-  }
-
-  sidebar(cx, t) {
-    const tabs = AGENTS.map(([id, label]) => {
-      const on = id === this.activeAgent;
-      return h_flex()
-        .id(`cip-agent-${id}`)
-        .h(32)
-        .px(9)
-        .items_center()
-        .cursor_pointer()
-        .text_size(12.5)
-        .font_medium()
-        .text_color(on ? t.foreground : t.dim)
-        .when(on, (el) => el.border_b(2).border_color(t.foreground))
-        .hover((style) => style.text_color(t.foreground))
-        .on_click((_event, cx) => this.selectAgent(id, cx))
-        .child(label);
+  copyText(key, text, cx) {
+    try {
+      cx.write_to_clipboard(String(text ?? ""));
+    } catch {}
+    this.copied = key;
+    cx.notify();
+    this.viewCx.timer.after(1400, () => {
+      if (this.copied !== key) return;
+      this.copied = null;
+      this.viewCx.notify();
     });
-
-    const rows = [];
-    for (const group of this.groups()) {
-      const collapsed = this.collapsed.has(group.key);
-      rows.push(
-        h_flex()
-          .id(`cip-project-${group.key}`)
-          .h(30)
-          .px(8)
-          .gap(6)
-          .items_center()
-          .cursor_pointer()
-          .rounded(6)
-          .hover((style) => style.bg(t.hover))
-          .on_click((_event, cx) => this.toggleGroup(group.key, cx))
-          .child(div().text_size(11).text_color(t.dim).child(collapsed ? "▸" : "▾"))
-          .child(div().min_w(0).overflow_hidden().whitespace_nowrap().truncate().text_size(12.5).font_medium().child(group.name))
-          .child(div().flex_1())
-          .when(group.pinnedCount > 0, (el) => el.child(div().text_size(10.5).text_color(t.dim).child(`★ ${group.pinnedCount}`)))
-          .child(div().text_size(10.5).text_color(t.dim).child(String(group.sessions.length))),
-      );
-      if (collapsed) continue;
-      for (const session of group.sessions) {
-        const key = sessionLiveKey(session.provider, session.id, session.machine || this.activeMachine);
-        const selected = key === this.selectedKey;
-        const mark = this.connectionGlyph(key, t);
-        rows.push(
-          h_flex()
-            .id(`cip-session-${session.provider}-${session.id}`)
-            .h(32)
-            .pl(22)
-            .pr(8)
-            .gap(6)
-            .items_center()
-            .rounded(6)
-            .cursor_pointer()
-            .bg(selected ? t.raised : t.popover)
-            .hover((style) => style.bg(t.hover))
-            .on_click((_event, cx) => this.selectSession(session, cx))
-            .when(session.pinned, (el) => el.child(div().text_size(11).text_color(t.muted).child("★")))
-            .child(div().flex_1().min_w(0).overflow_hidden().whitespace_nowrap().truncate().text_size(12.5).text_color(selected ? t.foreground : t.muted).child(String(session.title || session.id)))
-            .child(div().w(14).text_size(11).text_color(mark.color).child(mark.glyph)),
-        );
-      }
-    }
-
-    return v_flex()
-      .id("cip-sidebar")
-      .w(284)
-      .h_full()
-      .min_h(0)
-      .bg(t.popover)
-      .child(h_flex().h(38).px(8).gap(2).items_center().children(tabs))
-      .child(
-        h_flex()
-          .h(28)
-          .px(8)
-          .gap(4)
-          .items_center()
-          .children(
-            this.machines.map((machine) =>
-              h_flex()
-                .id(`cip-machine-${machine.name}`)
-                .h(22)
-                .px(7)
-                .items_center()
-                .rounded(6)
-                .cursor_pointer()
-                .bg(machine.name === this.activeMachine ? t.raised : t.popover)
-                .text_color(machine.name === this.activeMachine ? t.foreground : t.muted)
-                .text_size(11)
-                .hover((style) => style.bg(t.hover))
-                .on_click((_event, cx) => this.selectMachine(machine.name, cx))
-                .child(String(machine.label || machine.name)),
-            ),
-          ),
-      )
-      .child(
-        h_flex()
-          .px(8)
-          .py(4)
-          .child(this.button("cip-new-chat", "＋ 新对话", () => this.newSession(null, cx), false, t)),
-      )
-      .child(div().px(8).py(6).child(Input.new(this.search).h(30).px(9).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(12)))
-      .child(div().flex_1().min_h(0).overflow_y_scrollbar().px(6).pb(8).children(rows.length ? rows : [div().p(12).text_size(12).text_color(t.dim).child(this.state === "loading" ? "正在读取历史…" : "没有匹配的对话")]));
-  }
-
-  renderItem(item, t, cx, interactive = true) {
-    if (item.kind === "user") {
-      const light = isLight(t.background);
-      return h_flex()
-        .w_full()
-        .min_w(0)
-        .justify_end()
-        .child(
-          div()
-            .max_w(620)
-            .min_w(0)
-            .px(14)
-            .py(9)
-            .rounded(16)
-            .bg(light ? "#edf3fe" : "#24324a")
-            .text_color(light ? "#0f1115" : "#eef2f7")
-            .text_size(14)
-            .min_w(0)
-            .child(this.richText(item, t))
-            .when(Boolean(item.images), (el) => el.child(div().pt(4).text_size(11).text_color(t.muted).child(`图片 ${item.images} 张`))),
-        );
-    }
-    if (item.kind === "thinking") {
-      return h_flex()
-        .gap(8)
-        .items_start()
-        .child(div().text_size(11).text_color(t.dim).child("思考"))
-        .child(div().flex_1().text_size(12.5).line_height("20px").text_color(t.muted).child(String(item.text ?? "")));
-    }
-    if (item.kind === "tool") {
-      return h_flex()
-        .gap(8)
-        .items_center()
-        .child(div().text_size(12).text_color(t.dim).child(`▸ ${item.name || "tool"}`))
-        .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.dim).child(String(item.text ?? "").slice(0, 240)));
-    }
-    const body = v_flex()
-      .w_full()
-      .min_w(0)
-      .gap(4)
-      .text_size(14)
-      .text_color(t.foreground)
-      .child(this.richText(item, t));
-    if (!interactive) return body;
-    return body.child(
-        h_flex()
-          .gap(10)
-          .opacity(0.55)
-          .child(
-            div()
-              .text_size(10.5)
-              .cursor_pointer()
-              .hover((style) => style.opacity(0.8))
-              .on_click((_event, cx) => cx.write_to_clipboard(String(item.text ?? "")))
-              .child("复制"),
-          )
-          .child(
-            div()
-              .text_size(10.5)
-              .cursor_pointer()
-              .hover((style) => style.opacity(0.8))
-              .on_click((_event, cx) => cx.write_to_clipboard(String(item.text ?? "")))
-              .child("复制 Markdown"),
-          ),
-      );
-  }
-
-  markdown(id, text) {
-    return createMarkdown(id, text) || div().text_size(14).line_height("23px").child(text);
   }
 
   toggleProcess(key, cx) {
@@ -1264,284 +902,199 @@ export default class ChatInHerdr extends View {
     cx.notify();
   }
 
-  buildTimelineRows() {
-    const rows = [];
-    const hidden = Math.max(0, this.items.length - this.timelineLimit);
-    if (hidden > 0) rows.push({ type: "earlier", key: "e", count: hidden });
-    const visible = hidden > 0 ? this.items.slice(-this.timelineLimit) : this.items;
-    let i = 0;
-    while (i < visible.length) {
-      const item = visible[i];
-      if (item.kind === "thinking" || item.kind === "tool") {
-        const start = i;
-        const group = [];
-        while (i < visible.length && (visible[i].kind === "thinking" || visible[i].kind === "tool")) {
-          group.push(visible[i]);
-          i++;
-        }
-        const key = `p:${hidden + start}`;
-        const open = this.expandedGroups.has(key);
-        rows.push({ type: "process", key, group, open });
-        if (open) {
-          for (let j = 0; j < group.length; j++) {
-            rows.push({ type: "item", key: `i:${hidden + start + j}`, item: group[j], child: true });
-          }
-        }
-        continue;
+  toggleCode(key, cx) {
+    const next = new Set(this.expandedCode);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    this.expandedCode = next;
+    cx.notify();
+  }
+
+  toggleTool(key, cx) {
+    const next = new Set(this.expandedTools);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    this.expandedTools = next;
+    cx.notify();
+  }
+
+  toggleMsg(id, cx) {
+    const next = new Set(this.expandedMsgs);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    this.expandedMsgs = next;
+    cx.notify();
+  }
+
+  togglePlanExpanded(cx) {
+    this.planExpanded = !this.planExpanded;
+    cx.notify();
+  }
+
+  closeGoal(cx) {
+    this.goalOpen = false;
+    cx.notify();
+  }
+
+  loadEarlier(cx) {
+    if (this.items.length <= this.timelineLimit) return;
+    this.timeline.prepended();
+    this.timelineLimit += 30;
+    cx.notify();
+  }
+
+  implementPlan(cx) {
+    if (!this.selected || !this.ws) return;
+    const session = this.selected;
+    cx.spawn(async (cx) => {
+      try {
+        await this.request("session.control", {
+          machine: session.machine || this.activeMachine,
+          provider: session.provider,
+          sessionId: session.id,
+          op2: "set_permission_mode",
+          payload: { mode: "auto" },
+        });
+        this.permission = "auto";
+        this.plan = null;
+        this.composer.set_value("按上面的计划开始实施。");
+        this.send(cx);
+      } catch (error) {
+        this.error = messageOf(error);
       }
-      rows.push({ type: "item", key: `i:${hidden + i}`, item });
-      i++;
-    }
-    return rows;
-  }
-
-  renderTimelineRow(row, t) {
-    if (row.type === "earlier") {
-      return h_flex()
-        .h(28)
-        .justify_center()
-        .items_center()
-        .rounded(6)
-        .text_size(11.5)
-        .text_color(t.dim)
-        .child(`显示更早的 ${row.count} 条`);
-    }
-    if (row.type === "process") {
-      const tools = row.group.filter((item) => item.kind === "tool").length;
-      const summary = tools > 0 ? `已运行 ${tools} 条命令${row.group.length > tools ? " · 含思考" : ""}` : "思考过程";
-      return h_flex()
-        .h(30)
-        .px(8)
-        .gap(6)
-        .items_center()
-        .rounded(6)
-        .child(div().text_size(11).text_color(t.dim).child(row.open ? "▾" : "▸"))
-        .child(div().text_size(12).text_color(t.muted).child(summary));
-    }
-    const inner = this.renderItem(row.item, t, null, false);
-    return row.child ? v_flex().pl(22).child(inner) : inner;
-  }
-
-  onTimelineItemClick(key, cx) {
-    if (key === "e") {
-      this.timelineLimit += 30;
-      this.timelineScroll.scroll_to_item(0);
       cx.notify();
-      return;
-    }
-    if (String(key).startsWith("p:")) {
-      this.toggleProcess(String(key), cx);
-      return;
-    }
-    if (String(key).startsWith("i:")) {
-      const item = this.items[Number(String(key).slice(2))];
-      if (item) {
-        this.selectedItemId = item.id;
-        cx.notify();
-      }
-    }
+    });
   }
 
-  timelineView(cx, t) {
-    if (this.previewLoading) {
-      return v_flex().flex_1().min_h(0).px(20).py(14).child(div().text_size(12).text_color(t.dim).child("正在读取预览…"));
-    }
-    if (!this.items.length) {
-      return v_flex().flex_1().min_h(0).px(20).py(14).child(div().text_size(12).text_color(t.dim).child("暂无可用预览；可以点击连接，让 Agent 恢复该会话。"));
-    }
-    const rows = this.buildTimelineRows();
-    return v_flex()
-      .relative()
-      .flex_1()
-      .w_full()
-      .min_h(0)
-      .child(
-        list("cip-timeline-list", rows.length, (index) => rows[index].key, (index) => this.renderTimelineRow(rows[index], t))
-          .track_scroll(this.timelineScroll)
-          .on_item_click((key, cx) => this.onTimelineItemClick(key, cx)),
-      )
-      .child(Scrollbar.vertical("cip-timeline-list").absolute().inset_0());
-  }
-
-  rightPanel(cx, t) {
-    if (!this.selected) {
-      return v_flex()
-        .flex_1()
-        .h_full()
-        .items_center()
-        .justify_center()
-        .gap(8)
-        .child(div().text_size(16).font_medium().child("Chat in Herdr"))
-        .child(div().text_size(12.5).text_color(t.dim).child("从左侧选择一个对话查看预览；发送消息或点击连接后才会启动 Agent。"));
-    }
+  sessionHeader(cx) {
     const session = this.selected;
     const key = this.selectedKey;
     const status = this.live[key];
-    const connected = status === "connected" || status === "working" || status === "connecting";
-    const badgeColor = status === "connected" ? (t.done ?? "#22a06b") : status === "working" ? t.accent : status === "error" ? (t.blocked ?? "#d14343") : t.muted;
-    const selectedItem = this.selectedItemId ? this.items.find((item) => item.id === this.selectedItemId) : null;
+    const title = String(session.title || "新对话");
+    const statusNode =
+      status === "working"
+        ? h_flex().gap(5).items_center().child(dot(T.blue, 6)).child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink3).child("生成中"))
+        : status === "connecting"
+          ? h_flex().gap(5).items_center().child(dot(T.caption, 6)).child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink3).child("连接中…"))
+          : status === "error"
+            ? h_flex().gap(5).items_center().child(dot(T.red, 6)).child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.red).child("出错"))
+            : null;
+    const trigger = h_flex()
+      .id("cip-more-trigger")
+      .w(28)
+      .h(28)
+      .items_center()
+      .justify_center()
+      .rounded(R.sm)
+      .cursor_pointer()
+      .hover((s) => s.bg(T.hover))
+      .child(icon("more", 16, T.ink3));
+    const items = [menuItem("cip-menu-refresh", "刷新", false, (c) => { this.moreMenuOpen = false; this.refresh(c); })];
+    if (status === "working") items.push(menuItem("cip-menu-stop", "停止", false, (c) => { this.moreMenuOpen = false; this.stopSelected(c); }));
+    if (status === "error") items.push(menuItem("cip-menu-reconnect", "重新连接", false, (c) => { this.moreMenuOpen = false; this.connectSelected(c); }));
+    return h_flex()
+      .h(48)
+      .px(20)
+      .gap(10)
+      .items_center()
+      .border_b(1)
+      .border_color(T.line1)
+      .bg(T.bg)
+      .child(div().flex_1().min_w(0).whitespace_nowrap().truncate().text_size(F.body).line_height("22px").font_semibold().text_color(T.ink).child(title))
+      .when(Boolean(statusNode), (el) => el.child(statusNode))
+      .child(
+        popover("cip-more-menu", "top_right", this.moreMenuOpen, (open, c) => {
+          this.moreMenuOpen = open;
+          c.notify();
+        }, trigger, menuShell(160).children(items)),
+      );
+  }
 
+  rightPanel(cx) {
+    if (!this.selected) {
+      return h_flex()
+        .flex_1()
+        .min_w(0)
+        .min_h(0)
+        .h_full()
+        .items_center()
+        .justify_center()
+        .child(
+          v_flex()
+            .gap(6)
+            .items_center()
+            .child(icon("message", 24, T.caption))
+            .child(div().text_size(F.sm).text_color(T.ink3).child("从左侧选择一个对话")),
+        );
+    }
+    const cards = renderCards(this, cx);
     return v_flex()
       .flex_1()
       .min_w(0)
       .min_h(0)
       .h_full()
-      .child(
-        h_flex()
-          .h(48)
-          .px(16)
-          .gap(10)
-          .items_center()
-          .border_b(1)
-          .border_color(t.border)
-          .child(div().flex_1().min_w(0).overflow_hidden().whitespace_nowrap().truncate().text_size(14).font_medium().child(String(session.title || session.id)))
-          .child(div().text_size(11).text_color(badgeColor).child(statusLabel(status)))
-          .when(!connected, (el) => el.child(this.button("cip-connect", "连接", () => this.connectSelected(cx), false, t)))
-          .child(this.button("cip-refresh", "刷新", () => this.refresh(cx), false, t)),
-      )
-      .when(Boolean(selectedItem), (el) =>
-        el.child(
-          h_flex()
-            .h(28)
-            .px(16)
-            .gap(10)
-            .items_center()
-            .border_b(1)
-            .border_color(t.border)
-            .child(div().flex_1().text_size(11).text_color(t.dim).child("已选消息"))
-            .child(div().text_size(11).cursor_pointer().on_click((_event, cx) => cx.write_to_clipboard(String(selectedItem.text ?? ""))).child("复制"))
-            .child(div().text_size(11).cursor_pointer().on_click((_event, cx) => cx.write_to_clipboard(String(selectedItem.text ?? ""))).child("复制 Markdown"))
-            .child(div().text_size(11).text_color(t.dim).cursor_pointer().on_click((_event, cx) => { this.selectedItemId = null; cx.notify(); }).child("取消")),
-        ),
-      )
-      .child(this.timelineView(cx, t))
-      .when(Boolean(this.error), (el) => el.child(div().px(16).pb(6).text_size(11.5).text_color(t.blocked ?? "#d14343").child(this.error)))
-      .when(Boolean(this.ask), (el) => el.child(this.renderAsk(cx, t)))
-      .when(Boolean(this.plan), (el) => el.child(this.renderPlan(cx, t)))
-      .when(Boolean(this.goalOpen), (el) => el.child(this.renderGoal(cx, t)))
+      .bg(T.bg)
+      .child(this.sessionHeader(cx))
       .child(
         v_flex()
-          .p(12)
-          .gap(6)
-          .child(
-            v_flex()
-              .p(8)
-              .gap(6)
-              .rounded(12)
-              .border_1()
-              .border_color(t.border)
-              .bg(t.popover)
-              .child(Input.new(this.composer).min_h(40).text_size(14).line_height("22px"))
-              .when(this.attachments.length > 0, (el) =>
-                el.child(
-                  h_flex()
-                    .gap(6)
-                    .flex_wrap()
-                    .children(
-                      this.attachments.map((path, index) =>
-                        h_flex()
-                          .id(`cip-att-${index}`)
-                          .h(22)
-                          .px(7)
-                          .gap(4)
-                          .items_center()
-                          .rounded(6)
-                          .bg(t.raised)
-                          .text_size(11)
-                          .cursor_pointer()
-                          .on_click(() => this.removeAttachment(index, cx))
-                          .child(`${fileName(path)} ×`),
-                      ),
-                    ),
-                ),
-              )
-              .when(this.modelMenu, (el) =>
-                el.child(
-                  v_flex()
-                    .max_h(180)
-                    .overflow_y_scrollbar()
-                    .gap(2)
-                    .children(
-                      this.models.length
-                        ? this.models.slice(0, 30).map((model, index) =>
-                            this.button(
-                              `cip-model-${index}`,
-                              String(model.name || model.id),
-                              () => this.setControl("set_model", { modelId: model.id }, cx),
-                              model.id === this.modelId,
-                              t,
-                            ),
-                          )
-                        : [div().text_size(11).text_color(t.dim).child("正在读取模型…")],
-                    ),
-                ),
-              )
-              .child(
-                h_flex()
-                  .gap(6)
-                  .items_center()
-                  .child(this.button("cip-attach-btn", "＋", () => this.pickAttachments(cx), false, t))
-                  .child(
-                    this.button(
-                      "cip-model-btn",
-                      `模型 ${this.modelId ? String((this.models.find((m) => m.id === this.modelId) || {}).name || this.modelId) : "默认"} ▾`,
-                      () => {
-                        this.modelMenu = !this.modelMenu;
-                        if (!this.models.length) this.loadModels(cx);
-                        cx.notify();
-                      },
-                      false,
-                      t,
-                    ),
-                  )
-                  .child(this.button("cip-thinking-btn", `推理 ${this.thinking || "默认"}`, () => this.cycleThinking(cx), false, t))
-                  .child(this.button("cip-perm-btn", `权限 ${this.permission || "默认"}`, () => this.cyclePermission(cx), false, t))
-                  .child(this.button("cip-plan-btn", "计划", () => this.togglePlan(cx), this.permission === "plan", t))
-                  .child(this.button("cip-goal-btn", "目标", () => this.toggleGoal(cx), this.goalOpen, t))
-                  .child(div().flex_1().text_size(11).text_color(t.dim).child(`本机 · ${session.projectName || ""}`))
-                  .child(
-                    h_flex()
-                      .id("cip-send")
-                      .w(30)
-                      .h(30)
-                      .rounded(15)
-                      .items_center()
-                      .justify_center()
-                      .bg(this.live[key] === "working" ? t.blocked ?? "#d14343" : this.composer.value().trim() && !this.sending ? t.foreground : t.raised)
-                      .text_color(this.live[key] === "working" ? t.background : this.composer.value().trim() && !this.sending ? t.background : t.dim)
-                      .cursor_pointer()
-                      .on_click((_event, cx) => (this.live[key] === "working" ? this.stopSelected(cx) : this.send(cx)))
-                      .child(this.live[key] === "working" ? "■" : this.sending ? "…" : "↑"),
-                  ),
-              ),
+          .relative()
+          .flex_1()
+          .min_h(0)
+          .w_full()
+          .child(timelineView(this))
+          .when(this.items.length > 0 && !this.timeline.sticky, (el) =>
+            el.child(
+              h_flex()
+                .id("cip-to-bottom")
+                .absolute()
+                .bottom(16)
+                .right(24)
+                .w(32)
+                .h(32)
+                .rounded_full()
+                .bg(T.bg)
+                .border_1()
+                .border_color(T.line2)
+                .shadow_sm()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover((s) => s.bg(T.hover))
+                .on_click((_e, c) => {
+                  this.timeline.toBottom();
+                  c.notify();
+                })
+                .child(icon("arrow-down", 16, T.ink2)),
+            ),
           ),
-      );
+      )
+      .when(Boolean(this.error), (el) =>
+        el.child(
+          h_flex().w_full().justify_center().child(
+            h_flex()
+              .w_full()
+              .max_w(COLUMN)
+              .px(24)
+              .pb(4)
+              .gap(6)
+              .items_center()
+              .child(icon("alert", 13, T.red))
+              .child(div().flex_1().min_w(0).text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.red).child(String(this.error))),
+          ),
+        ),
+      )
+      .when(Boolean(cards), (el) => el.child(cards))
+      .child(renderComposer(this, cx));
   }
 
   render(cx) {
-    const t = theme();
-    const ready = this.state === "ready" || this.state === "loading";
-    return v_flex()
+    return h_flex()
       .id("chat-in-herdr")
       .size_full()
       .min_h(0)
-      .bg(t.background)
-      .text_color(t.foreground)
-      .child(
-        h_flex()
-          .h(42)
-          .px(14)
-          .gap(10)
-          .items_center()
-          .border_b(1)
-          .border_color(t.border)
-          .child(div().text_size(14).font_semibold().child("Chat in Herdr"))
-          .when(this.runtime, (el) => el.child(div().text_size(11).text_color(t.dim).child(`PID ${this.runtime.pid} · 端口 ${this.runtime.port}`)))
-          .child(div().flex_1())
-          .when(this.state === "error", (el) => el.child(this.button("cip-reconnect", "重新连接", () => this.boot(cx), false, t)))
-          .child(div().text_size(11).text_color(ready ? t.muted : this.state === "error" ? (t.blocked ?? "#d14343") : t.dim).child(ready ? "已连接" : this.detail)),
-      )
-      .when(this.state === "error", (el) => el.child(div().px(16).py(10).text_size(12).text_color(t.blocked ?? "#d14343").child(this.error || "Runtime 连接失败")))
-      .child(h_flex().flex_1().min_w(0).min_h(0).child(this.sidebar(cx, t)).child(this.rightPanel(cx, t)));
+      .bg(T.bg)
+      .text_color(T.ink)
+      .child(renderSidebar(this, cx))
+      .child(this.rightPanel(cx));
   }
 }
