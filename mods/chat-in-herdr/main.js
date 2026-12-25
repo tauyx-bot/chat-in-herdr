@@ -37,8 +37,8 @@ function wait(cx, ms) {
   return new Promise((resolve) => cx.timer.after(ms, () => resolve()));
 }
 
-function sessionLiveKey(provider, id) {
-  return `local:${provider}:${id}`;
+function sessionLiveKey(provider, id, machine) {
+  return `${machine || "local"}:${provider}:${id}`;
 }
 
 function statusLabel(status) {
@@ -101,6 +101,8 @@ export default class ChatInHerdr extends View {
     this.projects = [];
     this.sessions = [];
     this.activeAgent = "codex";
+    this.machines = [{ name: "local", label: "本机" }];
+    this.activeMachine = "local";
     this.collapsed = new Set();
     this.selected = null;
     this.selectedKey = null;
@@ -333,6 +335,7 @@ export default class ChatInHerdr extends View {
       this.ws = connected.ws;
       this.startReadLoop(connected.ws, cx);
       this.status = await this.request("status");
+      await this.loadMachines(cx);
       await this.loadHistory(cx);
       if (this.error) throw new Error(this.error);
       this.state = "ready";
@@ -353,7 +356,7 @@ export default class ChatInHerdr extends View {
     this.state = "loading";
     cx.notify();
     try {
-      const out = await this.request("history.list", { machine: "local" });
+      const out = await this.request("history.list", { machine: this.activeMachine });
       this.projects = out?.projects ?? [];
       this.sessions = out?.sessions ?? [];
       const live = await this.request("session.list");
@@ -367,6 +370,36 @@ export default class ChatInHerdr extends View {
     } catch (error) {
       this.error = messageOf(error);
     }
+  }
+
+  async loadMachines(cx) {
+    try {
+      const out = await this.request("machines.list");
+      const list = Array.isArray(out?.machines) ? out.machines : [];
+      if (list.length) {
+        this.machines = list;
+        if (!list.some((machine) => machine.name === this.activeMachine)) this.activeMachine = "local";
+      }
+    } catch {}
+    cx.notify();
+  }
+
+  selectMachine(name, cx) {
+    if (name === this.activeMachine) return;
+    this.activeMachine = name;
+    this.selected = null;
+    this.selectedKey = null;
+    this.items = [];
+    this.ask = null;
+    this.plan = null;
+    this.goal = null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      await this.loadHistory(cx);
+      const first = this.filteredSessions()[0];
+      if (first) this.selectSession(first, cx);
+      cx.notify();
+    });
   }
 
   refresh(cx) {
@@ -391,7 +424,7 @@ export default class ChatInHerdr extends View {
   }
 
   selectSession(session, cx) {
-    const key = sessionLiveKey(session.provider, session.id);
+    const key = sessionLiveKey(session.provider, session.id, session.machine || this.activeMachine);
     if (this.selectedKey === key) return;
     const seq = ++this.previewSeq;
     this.selected = session;
@@ -428,7 +461,7 @@ export default class ChatInHerdr extends View {
         cx.notify();
       })
       .catch(() => {});
-    this.request("preview.get", { machine: "local", provider: session.provider, sessionId: session.id })
+    this.request("preview.get", { machine: session.machine || this.activeMachine, provider: session.provider, sessionId: session.id })
       .then((out) => {
         if (seq !== this.previewSeq) return;
         this.items = Array.isArray(out?.items) ? out.items : [];
@@ -537,7 +570,7 @@ export default class ChatInHerdr extends View {
     const session = this.selected;
     cx.spawn(async (cx) => {
       try {
-        await this.request("session.connect", { machine: "local", provider: session.provider, sessionId: session.id });
+        await this.request("session.connect", { machine: session.machine || this.activeMachine, provider: session.provider, sessionId: session.id });
         this.error = null;
       } catch (error) {
         this.error = messageOf(error);
@@ -559,7 +592,7 @@ export default class ChatInHerdr extends View {
     cx.spawn(async (cx) => {
       try {
         await this.request("session.send", {
-          machine: "local",
+          machine: session.machine || this.activeMachine,
           provider: session.provider,
           sessionId: session.id,
           text,
@@ -616,7 +649,7 @@ export default class ChatInHerdr extends View {
     cx.spawn(async (cx) => {
       try {
         await this.request("session.answer", {
-          machine: "local",
+          machine: session.machine || this.activeMachine,
           provider: session.provider,
           sessionId: session.id,
           requestId: String(ask.id),
@@ -670,7 +703,7 @@ export default class ChatInHerdr extends View {
     if (!this.selected || !this.ws) return;
     const session = this.selected;
     this.request("session.control", {
-      machine: "local",
+      machine: session.machine || this.activeMachine,
       provider: session.provider,
       sessionId: session.id,
       op2: "models",
@@ -691,7 +724,7 @@ export default class ChatInHerdr extends View {
     cx.spawn(async (cx) => {
       try {
         const out = await this.request("session.control", {
-          machine: "local",
+          machine: session.machine || this.activeMachine,
           provider: session.provider,
           sessionId: session.id,
           op2,
@@ -734,7 +767,7 @@ export default class ChatInHerdr extends View {
     if (this.goalOpen && this.selected && this.ws) {
       const session = this.selected;
       this.request("session.control", {
-        machine: "local",
+        machine: session.machine || this.activeMachine,
         provider: session.provider,
         sessionId: session.id,
         op2: "goal",
@@ -1039,7 +1072,7 @@ export default class ChatInHerdr extends View {
       );
       if (collapsed) continue;
       for (const session of group.sessions) {
-        const key = sessionLiveKey(session.provider, session.id);
+        const key = sessionLiveKey(session.provider, session.id, session.machine || this.activeMachine);
         const selected = key === this.selectedKey;
         const mark = this.connectionGlyph(key, t);
         rows.push(
@@ -1069,6 +1102,30 @@ export default class ChatInHerdr extends View {
       .min_h(0)
       .bg(t.popover)
       .child(h_flex().h(38).px(8).gap(2).items_center().children(tabs))
+      .child(
+        h_flex()
+          .h(28)
+          .px(8)
+          .gap(4)
+          .items_center()
+          .children(
+            this.machines.map((machine) =>
+              h_flex()
+                .id(`cip-machine-${machine.name}`)
+                .h(22)
+                .px(7)
+                .items_center()
+                .rounded(6)
+                .cursor_pointer()
+                .bg(machine.name === this.activeMachine ? t.raised : t.popover)
+                .text_color(machine.name === this.activeMachine ? t.foreground : t.muted)
+                .text_size(11)
+                .hover((style) => style.bg(t.hover))
+                .on_click((_event, cx) => this.selectMachine(machine.name, cx))
+                .child(String(machine.label || machine.name)),
+            ),
+          ),
+      )
       .child(div().px(8).py(6).child(Input.new(this.search).h(30).px(9).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(12)))
       .child(div().flex_1().min_h(0).overflow_y_scrollbar().px(6).pb(8).children(rows.length ? rows : [div().p(12).text_size(12).text_color(t.dim).child(this.state === "loading" ? "正在读取历史…" : "没有匹配的对话")]));
   }

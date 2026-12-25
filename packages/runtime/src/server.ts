@@ -24,6 +24,7 @@ import { syncLocalHistory } from "../../storage/src/sync.js";
 import { HistoryStore } from "../../storage/src/history-store.js";
 import type { ProviderId } from "../../providers/src/types.js";
 import { readSessionPreview } from "../../history/src/preview.js";
+import { listMachines, readRemoteCodexHistory } from "../../history/src/remote.js";
 import { SessionManager } from "./sessions.js";
 import { renderMathBatch, type MathRequestItem } from "../../renderer/src/math.js";
 
@@ -222,11 +223,16 @@ export class RuntimeServer {
       case "history.list": {
         const machine = typeof request.machine === "string" && request.machine ? request.machine : "local";
         const provider = typeof request.provider === "string" ? (request.provider as ProviderId) : undefined;
-        if (machine !== "local") {
-          reply({ machine, available: false, projects: [], sessions: [] });
-          return;
+        if (machine === "local") this.ensureLocalHistory();
+        else {
+          try {
+            const remoteSessions = await readRemoteCodexHistory(await this.sessions.coreConnection(), machine);
+            this.history.replaceProfile(machine, "codex", remoteSessions);
+          } catch (error) {
+            fail("unavailable", error instanceof Error ? error.message : String(error));
+            return;
+          }
         }
-        this.ensureLocalHistory();
         reply({
           machine,
           available: true,
@@ -247,8 +253,17 @@ export class RuntimeServer {
             pinned: session.pinned,
             projectKey: session.projectKey,
             projectName: session.projectName,
+            machine,
           })),
         });
+        return;
+      }
+      case "machines.list": {
+        try {
+          reply({ machines: await listMachines(await this.sessions.coreConnection()) });
+        } catch (error) {
+          fail("unavailable", error instanceof Error ? error.message : String(error));
+        }
         return;
       }
       case "history.refresh": {
@@ -261,11 +276,7 @@ export class RuntimeServer {
         const machine = typeof request.machine === "string" && request.machine ? request.machine : "local";
         const provider = typeof request.provider === "string" ? (request.provider as ProviderId) : null;
         const sessionId = typeof request.sessionId === "string" ? request.sessionId : "";
-        if (machine !== "local") {
-          fail("unsupported", "This machine's history preview is not available yet");
-          return;
-        }
-        this.ensureLocalHistory();
+        if (machine === "local") this.ensureLocalHistory();
         const session = (provider ? this.history.listSessions(machine, provider) : this.history.listSessions(machine)).find((row) => row.id === sessionId);
         if (!session) {
           fail("not_found", "Session not found in the history index");
@@ -280,7 +291,8 @@ export class RuntimeServer {
             projectKey: session.projectKey,
             projectName: session.projectName,
           },
-          items: readSessionPreview(session, 120, this.home),
+          items: machine === "local" ? readSessionPreview(session, 120, this.home) : [],
+          ...(machine === "local" ? {} : { remote: true }),
         });
         return;
       }

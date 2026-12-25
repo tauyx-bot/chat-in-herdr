@@ -50,6 +50,10 @@ export class SessionManager {
     return this.corePromise;
   }
 
+  coreConnection(): Promise<CoreConnection> {
+    return this.core();
+  }
+
   list(): Array<{ key: string; machine: string; provider: ProviderId; id: string; status: SessionStatus }> {
     return [...this.sessions.values()].map((session) => ({
       key: session.key,
