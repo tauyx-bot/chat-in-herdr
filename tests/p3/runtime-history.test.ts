@@ -84,7 +84,9 @@ test("runtime history API returns project metadata without paths and persists dr
     const listed = await connection.request("history.list");
     assert.equal(listed.available, true);
     assert.equal(listed.sessions.length, 2);
-    assert.equal(listed.projects.length, 2);
+    assert.equal(listed.projects.length, 1);
+    assert.equal(listed.projects[0].name, "最近");
+    assert.equal(JSON.stringify(listed.projects).includes("secret"), false);
     for (const session of listed.sessions) {
       assert.equal("cwd" in session, false);
       assert.equal("path" in session, false);

@@ -163,8 +163,8 @@ export function readCodexHistory(home = homedir()): HistorySession[] {
     return {
       session: {
         ...session,
-        projectKey: project ? "codex:" + projectId : session.cwd ? session.projectKey : "chats",
-        projectName: project ? project.name : session.cwd ? session.projectName : "最近",
+        projectKey: project ? "codex:" + projectId : "chats",
+        projectName: project ? project.name : "最近",
         projectRank: project ? project.rank : 100000,
         threadRank: pinned ? desktop.pinnedRank.get(session.id) ?? 999999 : manual ?? 999999,
         pinned,
@@ -184,6 +184,41 @@ export function readCodexHistory(home = homedir()): HistorySession[] {
     return a.session.id.localeCompare(b.session.id);
   });
   return ordered.map((item) => item.session);
+}
+
+/** Apply Codex Desktop's native project/metadata ordering to sessions read elsewhere. */
+export function applyCodexDesktopOrdering(sessions: HistorySession[], home = homedir()): HistorySession[] {
+  if (!sessions.length) return sessions;
+  const desktop = codexDesktopState(home);
+  const ordered = sessions.map((session) => {
+    const projectId = desktop.assignments[session.id]?.projectId;
+    const project = projectId ? desktop.projects.get(String(projectId)) : null;
+    const pinned = desktop.pinned.has(session.id) || session.pinned;
+    const manual = projectId ? desktop.threadRank.get(String(projectId))?.get(session.id) : undefined;
+    return {
+      session: {
+        ...session,
+        projectKey: project ? "codex:" + projectId : "chats",
+        projectName: project ? project.name : "最近",
+        projectRank: project ? project.rank : 100000,
+        threadRank: pinned ? desktop.pinnedRank.get(session.id) ?? 999999 : manual ?? 999999,
+        pinned,
+      },
+      order: [
+        project ? project.rank : 100000,
+        pinned ? 0 : 1,
+        pinned ? desktop.pinnedRank.get(session.id) ?? 999999 : manual ?? 999999,
+        -session.updatedAt,
+      ],
+    };
+  });
+  ordered.sort((a, b) => {
+    for (let i = 0; i < a.order.length; i++) {
+      if (a.order[i]! !== b.order[i]!) return a.order[i]! - b.order[i]!;
+    }
+    return a.session.id.localeCompare(b.session.id);
+  });
+  return ordered.map((entry) => entry.session);
 }
 
 export function readPiHistory(home = homedir()): HistorySession[] {

@@ -1,6 +1,6 @@
 import type { CoreConnection } from "../../core-client/src/index.js";
 import type { ProviderId } from "../../providers/src/types.js";
-import { projectFromCwd } from "./local.js";
+import { applyCodexDesktopOrdering, projectFromCwd } from "./local.js";
 import type { HistorySession } from "./types.js";
 import type { PreviewItem } from "./preview.js";
 
@@ -59,7 +59,7 @@ export async function readRemoteCodexHistory(conn: CoreConnection, machine: stri
       path: typeof row.rollout_path === "string" ? row.rollout_path : undefined,
     });
   }
-  return out.sort((a, b) => b.updatedAt - a.updatedAt);
+  return applyCodexDesktopOrdering(out);
 }
 
 const REMOTE_PREVIEW_SCRIPT = `

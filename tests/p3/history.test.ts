@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { readCodexHistory, readCursorHistory, readPiHistory } from "../../packages/history/src/index.js";
+import { applyCodexDesktopOrdering, readCodexHistory, readCursorHistory, readPiHistory } from "../../packages/history/src/index.js";
 import { HistoryStore, syncLocalHistory } from "../../packages/storage/src/index.js";
 
 async function tempDir(prefix: string): Promise<string> {
@@ -114,8 +114,9 @@ test("SQLite store persists profiles, drafts, preferences and restores order", a
     assert.equal(counts.codex, 2);
     assert.deepEqual(store.listSessions("local", "codex").map((s) => s.id), ["t2", "t1"]);
     const projects = store.listProjects("local", "codex");
-    assert.equal(projects.length, 2);
-    assert.equal(projects[0]!.key.startsWith("dir:"), true);
+    assert.equal(projects.length, 1);
+    assert.equal(projects[0]!.key, "chats");
+    assert.equal(projects[0]!.name, "最近");
 
     store.setDraft("local:codex:t1", "写了一半的草稿");
     store.setPreference("pins", { t1: true });
@@ -129,5 +130,51 @@ test("SQLite store persists profiles, drafts, preferences and restores order", a
   } finally {
     await removeDir(home);
     await removeDir(stateDir);
+  }
+});
+
+test("codex desktop project grouping applies to sessions read from another machine", async () => {
+  const home = await tempDir("cip-home-");
+  try {
+    await mkdir(join(home, ".codex"), { recursive: true });
+    await writeFile(
+      join(home, ".codex", ".codex-global-state.json"),
+      JSON.stringify({
+        "remote-projects": [
+          { id: "p1", hostId: "remote-ssh-discovered:box", remotePath: "/home/t/alpha", label: "alpha" },
+          { id: "p2", hostId: "remote-ssh-discovered:box", remotePath: "/home/t/beta", label: "beta" },
+        ],
+        "project-order": ["p2", "p1"],
+        "thread-project-assignments": {
+          a1: { projectId: "p1", projectKind: "remote", hostId: "remote-ssh-discovered:box" },
+          a2: { projectId: "p2", projectKind: "remote", hostId: "remote-ssh-discovered:box" },
+          a3: { projectId: "p1", projectKind: "remote", hostId: "remote-ssh-discovered:box" },
+        },
+        "sidebar-project-thread-orders": { p1: { threadIds: ["a3", "a1"] } },
+        "pinned-thread-ids": ["a3"],
+      }),
+      "utf8",
+    );
+    const raw = [
+      { id: "u1", provider: "codex" as const, title: "Unassigned", cwd: "/home/t/random/dir", updatedAt: 9, projectKey: "dir:x", projectName: "dir", projectRank: 100000, threadRank: null, pinned: false },
+      { id: "a1", provider: "codex" as const, title: "Alpha one", cwd: "/home/t/alpha", updatedAt: 1, projectKey: "dir:x", projectName: "alpha", projectRank: 100000, threadRank: null, pinned: false },
+      { id: "a2", provider: "codex" as const, title: "Beta one", cwd: "/home/t/beta", updatedAt: 2, projectKey: "dir:y", projectName: "beta", projectRank: 100000, threadRank: null, pinned: false },
+      { id: "a3", provider: "codex" as const, title: "Alpha pinned", cwd: "/home/t/alpha", updatedAt: 3, projectKey: "dir:x", projectName: "alpha", projectRank: 100000, threadRank: null, pinned: false },
+    ];
+    const ordered = applyCodexDesktopOrdering(raw, home);
+    assert.deepEqual(ordered.map((item) => item.id), ["a2", "a3", "a1", "u1"]);
+    assert.deepEqual(
+      ordered.map((item) => [item.projectKey, item.projectName]),
+      [
+        ["codex:p2", "beta"],
+        ["codex:p1", "alpha"],
+        ["codex:p1", "alpha"],
+        ["chats", "最近"],
+      ],
+    );
+    assert.equal(ordered[1]!.pinned, true);
+    assert.equal(ordered[3]!.pinned, false);
+  } finally {
+    await removeDir(home);
   }
 });
