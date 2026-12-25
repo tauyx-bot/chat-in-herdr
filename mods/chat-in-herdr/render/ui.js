@@ -19,6 +19,7 @@ export function dot(color, size = 6) {
 export function linkBtn(id, label, onClick, color = T.ink2) {
   return h_flex()
     .id(id)
+    .accessibility_label(String(label))
     .h(28)
     .px(8)
     .items_center()
@@ -32,6 +33,7 @@ export function linkBtn(id, label, onClick, color = T.ink2) {
 export function primaryBtn(id, label, onClick) {
   return h_flex()
     .id(id)
+    .accessibility_label(String(label))
     .h(30)
     .px(12)
     .items_center()
@@ -47,6 +49,7 @@ export function primaryBtn(id, label, onClick) {
 export function softBtn(id, label, onClick, color = T.ink) {
   return h_flex()
     .id(id)
+    .accessibility_label(String(label))
     .h(30)
     .px(12)
     .items_center()
@@ -74,7 +77,7 @@ export function iconBtn(id, name, onClick, opts = {}) {
     .rounded(R.sm)
     .flex_none()
     .child(icon(name, size, color));
-  if (opts.tip) el.tooltip(String(opts.tip));
+  if (opts.tip) el.tooltip(String(opts.tip)).accessibility_label(String(opts.tip));
   if (!onClick) return el;
   return el
     .cursor_pointer()
