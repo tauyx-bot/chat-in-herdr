@@ -123,6 +123,10 @@ export default class ChatInHerdr extends View {
     this.thinking = null;
     this.permission = null;
     this.modelMenu = false;
+    this.plan = null;
+    this.goal = null;
+    this.goalOpen = false;
+    this.goalInput = InputState.new({ placeholder: "输入目标…" });
     this.search = InputState.new({ placeholder: "搜索标题或项目…" });
     this.composer = InputState.new({ placeholder: "询问 Agent，输入消息开始实时对话…" });
     this.search.on("change", () => {
@@ -253,6 +257,11 @@ export default class ChatInHerdr extends View {
       this.ask = null;
       this.askBusy = false;
       this.askIndex = 0;
+      cx.notify();
+      return;
+    }
+    if (msg.event === "session.plan" && msg.key === this.selectedKey) {
+      this.plan = { explanation: msg.explanation ?? "", steps: Array.isArray(msg.steps) ? msg.steps : [] };
       cx.notify();
       return;
     }
@@ -391,6 +400,9 @@ export default class ChatInHerdr extends View {
     this.thinking = null;
     this.permission = null;
     this.modelMenu = false;
+    this.plan = null;
+    this.goal = null;
+    this.goalOpen = false;
     this.previewLoading = true;
     this.error = null;
     this.settingDraft = true;
@@ -636,7 +648,7 @@ export default class ChatInHerdr extends View {
     this.error = null;
     cx.spawn(async (cx) => {
       try {
-        await this.request("session.control", {
+        const out = await this.request("session.control", {
           machine: "local",
           provider: session.provider,
           sessionId: session.id,
@@ -647,6 +659,7 @@ export default class ChatInHerdr extends View {
         else if (op2 === "set_thinking") this.thinking = payload.level;
         else if (op2 === "set_permission_mode") this.permission = payload.mode;
         if (op2 === "set_model") this.thinking = null;
+        if (op2 === "goal") this.goal = out?.goal ?? null;
         this.modelMenu = false;
       } catch (error) {
         this.error = messageOf(error);
@@ -672,6 +685,90 @@ export default class ChatInHerdr extends View {
 
   togglePlan(cx) {
     this.setControl("set_permission_mode", { mode: this.permission === "plan" ? "auto" : "plan" }, cx);
+  }
+
+  toggleGoal(cx) {
+    this.goalOpen = !this.goalOpen;
+    if (this.goalOpen && this.selected && this.ws) {
+      const session = this.selected;
+      this.request("session.control", {
+        machine: "local",
+        provider: session.provider,
+        sessionId: session.id,
+        op2: "goal",
+        payload: { action: "get", objective: "" },
+      })
+        .then((out) => {
+          if (this.selected !== session) return;
+          this.goal = out?.goal ?? null;
+          cx.notify();
+        })
+        .catch(() => {});
+    }
+    cx.notify();
+  }
+
+  goalObjective() {
+    const goal = this.goal;
+    if (!goal) return "";
+    if (typeof goal === "object") {
+      const inner = goal.goal && typeof goal.goal === "object" ? goal.goal : goal;
+      return String(inner.objective ?? inner.text ?? inner.title ?? "");
+    }
+    return String(goal);
+  }
+
+  goalStatus() {
+    const goal = this.goal;
+    if (!goal || typeof goal !== "object") return "";
+    const inner = goal.goal && typeof goal.goal === "object" ? goal.goal : goal;
+    return String(inner.status ?? "");
+  }
+
+  renderPlan(cx, t) {
+    if (!this.plan) return null;
+    const statusGlyph = (status) => (status === "completed" ? "✓" : status === "inProgress" ? "●" : "○");
+    return v_flex()
+      .id("cip-plan")
+      .mx(12)
+      .mb(8)
+      .p(12)
+      .gap(6)
+      .rounded(12)
+      .border_1()
+      .border_color(t.border)
+      .bg(t.popover)
+      .child(div().text_size(13).font_medium().child("计划"))
+      .when(Boolean(this.plan.explanation), (el) => el.child(div().text_size(12).text_color(t.muted).child(String(this.plan.explanation))))
+      .children(
+        this.plan.steps.map((step, index) =>
+          h_flex()
+            .gap(8)
+            .items_start()
+            .child(div().w(14).text_size(12).text_color(step.status === "completed" ? t.accent : t.dim).child(statusGlyph(step.status)))
+            .child(div().flex_1().text_size(12.5).text_color(t.foreground).child(String(step.text ?? ""))),
+        ),
+      );
+  }
+
+  renderGoal(cx, t) {
+    if (!this.goalOpen) return null;
+    const objective = this.goalObjective();
+    const status = this.goalStatus();
+    return v_flex()
+      .id("cip-goal")
+      .mx(12)
+      .mb(8)
+      .p(12)
+      .gap(8)
+      .rounded(12)
+      .border_1()
+      .border_color(t.border)
+      .bg(t.popover)
+      .child(h_flex().gap(8).items_center().child(div().flex_1().text_size(13).font_medium().child("目标")).when(Boolean(status), (el) => el.child(div().text_size(11).text_color(t.dim).child(status))).child(div().text_size(11).text_color(t.dim).cursor_pointer().on_click(() => { this.goalOpen = false; cx.notify(); }).child("关闭")))
+      .when(Boolean(objective), (el) => el.child(div().text_size(12.5).text_color(t.foreground).child(objective)))
+      .child(h_flex().gap(6).items_center().child(div().flex_1().min_w(0).child(Input.new(this.goalInput).h(30).px(9).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(12))).child(this.button("cip-goal-set", "创建/更新", () => this.setControl("goal", { action: "create", objective: this.goalInput.value() }, cx), true, t)))
+      .child(h_flex().gap(6).child(this.button("cip-goal-pause", "暂停", () => this.setControl("goal", { action: "paused", objective: "" }, cx), false, t)).child(this.button("cip-goal-resume", "继续", () => this.setControl("goal", { action: "active", objective: "" }, cx), false, t)).child(this.button("cip-goal-clear", "清除", () => this.setControl("goal", { action: "clear", objective: "" }, cx), false, t)));
   }
 
   renderAsk(cx, t) {
@@ -1091,6 +1188,8 @@ export default class ChatInHerdr extends View {
       )
       .when(Boolean(this.error), (el) => el.child(div().px(16).pb(6).text_size(11.5).text_color(t.blocked ?? "#d14343").child(this.error)))
       .when(Boolean(this.ask), (el) => el.child(this.renderAsk(cx, t)))
+      .when(Boolean(this.plan), (el) => el.child(this.renderPlan(cx, t)))
+      .when(Boolean(this.goalOpen), (el) => el.child(this.renderGoal(cx, t)))
       .child(
         v_flex()
           .p(12)
@@ -1145,6 +1244,7 @@ export default class ChatInHerdr extends View {
                   .child(this.button("cip-thinking-btn", `推理 ${this.thinking || "默认"}`, () => this.cycleThinking(cx), false, t))
                   .child(this.button("cip-perm-btn", `权限 ${this.permission || "默认"}`, () => this.cyclePermission(cx), false, t))
                   .child(this.button("cip-plan-btn", "计划", () => this.togglePlan(cx), this.permission === "plan", t))
+                  .child(this.button("cip-goal-btn", "目标", () => this.toggleGoal(cx), this.goalOpen, t))
                   .child(div().flex_1().text_size(11).text_color(t.dim).child(`本机 · ${session.projectName || ""}`))
                   .child(
                     h_flex()

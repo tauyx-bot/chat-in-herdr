@@ -92,6 +92,7 @@ export interface AgentAdapter {
   setModel?(modelId: string): Promise<void>;
   setThinking?(level: string): Promise<void>;
   setPermissionMode?(mode: string): Promise<void>;
+  goal?(action: string, objective: string): Promise<unknown>;
   capabilities(): Capabilities;
   close(): Promise<void>;
 }

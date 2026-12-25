@@ -205,6 +205,15 @@ export class SessionManager {
           requestId: event.id,
         });
         return;
+      case "plan":
+        this.broadcast({
+          t: "event",
+          event: "session.plan",
+          key: live.key,
+          ...(typeof event.explanation === "string" ? { explanation: event.explanation } : {}),
+          steps: Array.isArray(event.steps) ? event.steps : [],
+        });
+        return;
       case "error":
         this.setStatus(live, "error", String(event.message ?? "Agent error"));
         return;
@@ -263,6 +272,9 @@ export class SessionManager {
         if (!live.adapter.setPermissionMode) throw new Error(`${provider} does not support permission modes`);
         await live.adapter.setPermissionMode(String(payload.mode ?? ""));
         return { ok: true };
+      case "goal":
+        if (!live.adapter.goal) throw new Error(`${provider} does not support goals`);
+        return { goal: await live.adapter.goal(String(payload.action ?? "get"), String(payload.objective ?? "")) };
       default:
         throw new Error(`Unknown session control: ${op}`);
     }

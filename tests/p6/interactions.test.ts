@@ -160,3 +160,39 @@ test("Codex lists models and updates model, thinking and plan permission", async
   assert.equal(updates[2].params.collaborationMode.mode, "plan");
   await adapter.close();
 });
+
+test("Codex goal calls and turn/plan/updated map to native protocol and plan event", async () => {
+  const tr = new FakeTransport();
+  tr.onSent = (m) => {
+    if (m.method === "initialize") tr.reply(m.id, { userAgent: "codex/0.180.0" });
+    else if (m.method === "thread/start") tr.reply(m.id, { thread: { id: "th1" } });
+    else if (m.method === "thread/goal/set") tr.reply(m.id, { goal: { objective: "finish p6", status: "active" } });
+    else tr.reply(m.id, {});
+  };
+  const adapter = await CodexAdapter.start({ transport: tr, cwd: "/work" });
+  await adapter.openSession();
+  const events: AgentEvent[] = [];
+  adapter.onEvent((event) => events.push(event));
+
+  const created: any = await adapter.goal!("create", "finish p6");
+  assert.equal(created.goal.objective, "finish p6");
+  assert.deepEqual(tr.sent.find((m) => m.method === "thread/goal/set")?.params, {
+    threadId: "th1",
+    origin: "user",
+    objective: "finish p6",
+    status: "active",
+  });
+  await adapter.goal!("paused", "");
+  assert.equal(tr.sent.filter((m) => m.method === "thread/goal/set")[1].params.status, "paused");
+
+  tr.receive({
+    method: "turn/plan/updated",
+    params: { explanation: "plan", plan: [{ step: "read code", status: "completed" }, { step: "write tests", status: "inProgress" }] },
+  });
+  await tick();
+  const plan = events.find((event) => event.type === "plan") as any;
+  assert.equal(plan.explanation, "plan");
+  assert.equal(plan.steps.length, 2);
+  assert.equal(plan.steps[1].status, "inProgress");
+  await adapter.close();
+});

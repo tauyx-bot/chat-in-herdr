@@ -99,6 +99,18 @@ export class CodexAdapter implements AgentAdapter {
       case "item/started":
         this.emit({ type: "item-started", item: params?.item ?? null });
         return;
+      case "turn/plan/updated": {
+        const steps = (Array.isArray(params?.plan) ? params.plan : []).map((step: any) => ({
+          text: String(step?.step ?? ""),
+          status: String(step?.status ?? "pending"),
+        }));
+        this.emit({
+          type: "plan",
+          ...(typeof params?.explanation === "string" ? { explanation: params.explanation } : {}),
+          steps,
+        });
+        return;
+      }
       case "item/completed":
         this.emit({ type: "item-completed", item: params?.item ?? null });
         return;
@@ -312,6 +324,24 @@ export class CodexAdapter implements AgentAdapter {
     if (mode === "plan") patch.collaborationMode = { mode: "plan", settings: { model: "", reasoning_effort: null, developer_instructions: null } };
     if (mode === "auto" || mode === "full" || mode === "read-only") patch.collaborationMode = { mode: "default", settings: { model: "", reasoning_effort: null, developer_instructions: null } };
     await this.updateThreadSettings(patch);
+  }
+
+  async goal(action: string, objective: string): Promise<unknown> {
+    if (!this.threadId) throw new Error("no Codex thread is open");
+    if (action === "get") return this.rpc.request("thread/goal/get", { threadId: this.threadId }, 15_000);
+    if (action === "clear") return this.rpc.request("thread/goal/clear", { threadId: this.threadId, origin: "user" }, 15_000);
+    if (action === "create") {
+      if (!objective.trim()) throw new Error("目标不能为空");
+      return this.rpc.request(
+        "thread/goal/set",
+        { threadId: this.threadId, origin: "user", objective, status: "active" },
+        15_000,
+      );
+    }
+    if (action === "active" || action === "paused") {
+      return this.rpc.request("thread/goal/set", { threadId: this.threadId, origin: "user", status: action }, 15_000);
+    }
+    throw new Error(`Unknown goal action: ${action}`);
   }
 
   async close(): Promise<void> {
