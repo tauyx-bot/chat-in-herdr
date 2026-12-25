@@ -371,6 +371,17 @@ export class RuntimeServer {
         reply(await this.sessions.answer(machine, provider, sessionId, requestId, answer));
         return;
       }
+      case "session.interrupt": {
+        const machine = typeof request.machine === "string" && request.machine ? request.machine : "local";
+        const provider = typeof request.provider === "string" ? (request.provider as ProviderId) : null;
+        const sessionId = typeof request.sessionId === "string" ? request.sessionId : "";
+        if (!provider || !sessionId) {
+          fail("invalid_params", "session.interrupt needs provider and sessionId");
+          return;
+        }
+        reply(await this.sessions.interrupt(machine, provider, sessionId));
+        return;
+      }
       case "session.control": {
         const machine = typeof request.machine === "string" && request.machine ? request.machine : "local";
         const provider = typeof request.provider === "string" ? (request.provider as ProviderId) : null;

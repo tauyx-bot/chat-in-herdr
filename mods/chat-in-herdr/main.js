@@ -613,6 +613,23 @@ export default class ChatInHerdr extends View {
     });
   }
 
+  stopSelected(cx) {
+    if (!this.selected || !this.ws) return;
+    const session = this.selected;
+    cx.spawn(async (cx) => {
+      try {
+        await this.request("session.interrupt", {
+          machine: session.machine || this.activeMachine,
+          provider: session.provider,
+          sessionId: session.id,
+        });
+      } catch (error) {
+        this.error = messageOf(error);
+      }
+      cx.notify();
+    });
+  }
+
   pickAttachments(cx) {
     if (!this.selected) return;
     const key = this.selectedKey;
@@ -1378,11 +1395,11 @@ export default class ChatInHerdr extends View {
                       .rounded(15)
                       .items_center()
                       .justify_center()
-                      .bg(this.composer.value().trim() && !this.sending ? t.foreground : t.raised)
-                      .text_color(this.composer.value().trim() && !this.sending ? t.background : t.dim)
+                      .bg(this.live[key] === "working" ? t.blocked ?? "#d14343" : this.composer.value().trim() && !this.sending ? t.foreground : t.raised)
+                      .text_color(this.live[key] === "working" ? t.background : this.composer.value().trim() && !this.sending ? t.background : t.dim)
                       .cursor_pointer()
-                      .on_click((_event, cx) => this.send(cx))
-                      .child(this.sending ? "…" : "↑"),
+                      .on_click((_event, cx) => (this.live[key] === "working" ? this.stopSelected(cx) : this.send(cx)))
+                      .child(this.live[key] === "working" ? "■" : this.sending ? "…" : "↑"),
                   ),
               ),
           ),

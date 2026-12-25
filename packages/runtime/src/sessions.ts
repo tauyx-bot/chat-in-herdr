@@ -296,6 +296,13 @@ export class SessionManager {
     return { ok: true };
   }
 
+  async interrupt(machine: string, provider: ProviderId, id: string): Promise<{ ok: true }> {
+    const live = this.sessions.get(sessionKey(machine, provider, id));
+    if (!live) throw new Error("Session is not connected");
+    await live.adapter.interrupt();
+    return { ok: true };
+  }
+
   async control(machine: string, provider: ProviderId, id: string, op: string, payload: Record<string, unknown>): Promise<unknown> {
     const key = sessionKey(machine, provider, id);
     if (!this.sessions.has(key) || this.sessions.get(key)!.status === "error") {
