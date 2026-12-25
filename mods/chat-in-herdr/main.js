@@ -170,6 +170,7 @@ export default class ChatInHerdr extends View {
     });
     this.composer.on("change", (_event, cx) => {
       this.onComposerChange();
+      this.checkTrigger();
       this.changed();
     });
     // Enter sends, Shift+Enter is a newline, Alt+Enter queues while the agent works,
@@ -187,6 +188,7 @@ export default class ChatInHerdr extends View {
       { keystroke: "ctrl-k", action: "cih_focus_search", context: "cih-root" },
       { keystroke: "ctrl-b", action: "cih_toggle_sidebar", context: "cih-root" },
       { keystroke: "escape", action: "cih_escape", context: "cih-root" },
+      ...Array.from({ length: 9 }, (_, i) => ({ keystroke: String(i + 1), action: `cih_ask_${i + 1}`, context: "cih-empty > Input" })),
     ]);
     this.askInput.on("change", () => {
       const question = this.currentAskQuestion();
@@ -251,6 +253,7 @@ export default class ChatInHerdr extends View {
     const id = ask ? String(ask.id) : null;
     if (id && this.askSeenId === id) return;
     this.askSeenId = id;
+    this.askShownAt = Date.now();
     this.askBusy = false;
     this.askIndex = 0;
     this.askAnswers = {};
@@ -524,7 +527,7 @@ export default class ChatInHerdr extends View {
       if (state.settings.thinking) this.thinking = state.settings.thinking;
       if (state.settings.permission) this.permission = state.settings.permission;
     }
-    if (state.progress) this.plan = { explanation: "", steps: state.progress };
+    this.progress = state.progress ?? null;
     this.usage = state.usage ?? null;
     if ((state.phase === "idle" || state.phase === "working") && !this.models.length && state.items.length) this.loadModels(this.viewCx);
   }
@@ -784,12 +787,20 @@ export default class ChatInHerdr extends View {
     this.previewLoading = !cached;
     this.newWhileAway = false;
     this.usage = null;
+    this.fileMenu = null;
+    this.fileSeq = 0;
+    this.progress = null;
+    this.progressOpen = false;
+    this.askShownAt = 0;
     this.sidebarCollapsed = false;
     this.stopArmedAt = 0;
     this.escHint = "";
     this.pageMore = true;
     this.pageBusy = false;
+    this.fileMenu = null;
     this.usage = null;
+    this.progress = null;
+    this.progressOpen = false;
     this.stopArmedAt = 0;
     this.escHint = "";
     this.recall = null;
@@ -1014,12 +1025,101 @@ export default class ChatInHerdr extends View {
     }
   }
 
+  /** "@query" typed before the cursor opens the file picker for this session's project. */
+  checkTrigger() {
+    const range = this.composer.selected_range ? this.composer.selected_range() : null;
+    const text = String(this.composer.value() ?? "");
+    const at = range ? range.end : text.length;
+    const match = /(^|\s)@([^\s@]*)$/.exec(text.slice(0, at));
+    if (!match) {
+      if (this.fileMenu) {
+        this.fileMenu = null;
+        this.changed();
+      }
+      return;
+    }
+    const query = match[2];
+    const start = match.index + match[1].length;
+    if (this.fileMenu && this.fileMenu.query === query) return;
+    this.fileMenu = { query, start, items: [] };
+    const seq = ++this.fileSeq;
+    const session = this.selected;
+    if (!session || !this.ws) return;
+    this.request("files.search", {
+      machine: session.machine || this.activeMachine,
+      provider: session.provider,
+      sessionId: session.id,
+      query,
+    })
+      .then((out) => {
+        if (seq !== this.fileSeq || !this.fileMenu) return;
+        this.fileMenu = { ...this.fileMenu, items: Array.isArray(out?.files) ? out.files : [] };
+        this.changed();
+      })
+      .catch(() => {
+        if (seq !== this.fileSeq || !this.fileMenu) return;
+        this.fileMenu = { ...this.fileMenu, items: [] };
+        this.changed();
+      });
+  }
+
+  pickFileMenuItem(relPath, cx) {
+    const menu = this.fileMenu;
+    if (!menu) return;
+    const text = String(this.composer.value() ?? "");
+    const insert = "@" + relPath + " ";
+    const next = text.slice(0, menu.start) + insert + text.slice(menu.start + 1 + menu.query.length);
+    this.fileMenu = null;
+    this.setComposer(next);
+    this.changed();
+  }
+
+  toggleProgress(cx) {
+    this.progressOpen = !this.progressOpen;
+    this.changed();
+  }
+
+  /** Number keys pick an option of the question card (only while the box is empty). */
+  askPick(index, cx) {
+    const question = this.currentAskQuestion();
+    const options = question && Array.isArray(question.options) ? question.options : [];
+    const option = options[index];
+    if (option) this.toggleAskOption(question, String(option.label), cx);
+  }
+
+  /** Enter on the card: next / submit for questions, the allow choice for approvals. Never in the first 500 ms. */
+  askEnter(cx) {
+    const ask = this.ask;
+    if (!ask) return;
+    if (Date.now() - (this.askShownAt || 0) < 500) return;
+    if (Array.isArray(ask.questions) && ask.questions.length) {
+      if (this.askIndex === ask.questions.length - 1) this.askSubmit(cx);
+      else this.askNavigate(1, cx);
+      return;
+    }
+    if (Array.isArray(ask.choices) && ask.choices.length) {
+      const allow = ask.choices.find((choice) => choice.kind === "allow") || ask.choices[0];
+      this.answerAsk({ choice: allow.id }, cx);
+      return;
+    }
+    if (Array.isArray(ask.options) && ask.options.length) {
+      this.answerAsk({ choice: String(ask.options[0]) }, cx);
+      return;
+    }
+    if (ask.kind === "confirm") this.answerAsk({ confirmed: true }, cx);
+  }
+
   toggleSidebar(cx) {
     this.sidebarCollapsed = !this.sidebarCollapsed;
     this.changed();
   }
 
   handleEscape(cx) {
+    if (this.fileMenu) {
+      this.fileMenu = null;
+      this.changed();
+      return;
+    }
     if (this.permConfirm) {
       this.permConfirm = null;
       this.changed();

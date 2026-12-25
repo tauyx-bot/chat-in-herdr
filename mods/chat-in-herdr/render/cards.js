@@ -47,6 +47,20 @@ function radio(selected) {
     .when(selected, (el) => el.child(div().w(8).h(8).rounded_full().bg(T.blue)));
 }
 
+function checkbox(on) {
+  return h_flex()
+    .w(16)
+    .h(16)
+    .rounded(4)
+    .border_1()
+    .border_color(on ? T.blue : T.line3)
+    .bg(on ? T.blue : T.bg)
+    .items_center()
+    .justify_center()
+    .flex_none()
+    .when(on, (el) => el.child(icon("check", 12, T.white)));
+}
+
 function badge(text) {
   return h_flex()
     .h(18)
@@ -95,7 +109,7 @@ function questionsCard(view, ask, cx) {
           .when(on, (el) => el.bg(T.blueSoft))
           .hover((s) => s.bg(on ? T.blueSoft : T.hover))
           .on_click((_e, c) => view.toggleAskOption(question, label, c))
-          .child(div().pt(1).child(radio(on)))
+          .child(div().pt(1).child(question.multiSelect ? checkbox(on) : radio(on)))
           .child(
             v_flex()
               .flex_1()
@@ -333,8 +347,60 @@ function permConfirmCard(view, cx) {
   ]);
 }
 
+function progressStrip(view, cx) {
+  const steps = Array.isArray(view.progress) ? view.progress : [];
+  if (!steps.length) return null;
+  const done = steps.filter((step) => step.status === "completed").length;
+  const current = steps.find((step) => step.status === "inProgress") || steps.find((step) => step.status !== "completed");
+  return v_flex()
+    .w_full()
+    .gap(6)
+    .child(
+      h_flex()
+        .id("cip-progress")
+        .h(26)
+        .px(8)
+        .gap(6)
+        .items_center()
+        .rounded(R.sm)
+        .cursor_pointer()
+        .hover((s) => s.bg(T.hover))
+        .on_click((_e, c) => view.toggleProgress(c))
+        .child(icon(view.progressOpen ? "chevron-down" : "chevron-right", 12, T.caption))
+        .child(
+          div()
+            .text_size(F.cap)
+            .line_height(`${F.capLh}px`)
+            .text_color(T.ink3)
+            .child(`${done} / ${steps.length}${current ? "  " + String(current.text ?? "") : ""}`),
+        ),
+    )
+    .when(Boolean(view.progressOpen), (el) =>
+      el.child(
+        card(
+          steps.map((step) =>
+            h_flex()
+              .gap(8)
+              .items_start()
+              .child(div().pt(2).child(stepGlyph(step.status)))
+              .child(
+                div()
+                  .flex_1()
+                  .min_w(0)
+                  .text_size(F.sm)
+                  .line_height(`${F.smLh}px`)
+                  .text_color(step.status === "completed" ? T.ink3 : T.ink)
+                  .child(String(step.text ?? "")),
+              ),
+          ),
+        ),
+      ),
+    );
+}
+
 export function renderCards(view, cx) {
   const kids = [];
+  if (view.progress && Array.isArray(view.progress) && view.progress.length) kids.push(progressStrip(view, cx));
   if (view.permConfirm) kids.push(permConfirmCard(view, cx));
   if (view.ask) kids.push(askCard(view, cx));
   if (view.plan) kids.push(planCard(view, cx));

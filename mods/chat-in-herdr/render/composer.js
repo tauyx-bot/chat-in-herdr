@@ -337,6 +337,37 @@ function queueRows(view, cx) {
     );
 }
 
+function fileMenu(view, cx) {
+  const menu = view.fileMenu;
+  if (!menu || !menu.items.length) return null;
+  return v_flex()
+    .w_full()
+    .max_h(240)
+    .mb(6)
+    .p(4)
+    .rounded(R.md)
+    .border_1()
+    .border_color(T.line2)
+    .bg(T.menu)
+    .shadow_md()
+    .overflow_y_scrollbar()
+    .children(
+      menu.items.slice(0, 12).map((path) =>
+        h_flex()
+          .h(28)
+          .px(8)
+          .gap(6)
+          .items_center()
+          .rounded(R.sm)
+          .cursor_pointer()
+          .hover((s) => s.bg(T.hover))
+          .on_click((_e, c) => view.pickFileMenuItem(String(path), c))
+          .child(icon("file-text", 12, T.ink3))
+          .child(div().flex_1().min_w(0).truncate().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink2).child(String(path))),
+      ),
+    );
+}
+
 export function renderComposer(view, cx) {
   const attachments = (view.attachments || []).length;
   const card = v_flex()
@@ -361,18 +392,31 @@ export function renderComposer(view, cx) {
     )
     .child(toolbar(view, cx));
   const project = view.selected && view.selected.projectName ? ` · ${view.selected.projectName}` : "";
-  const wrap = v_flex()
+  let wrap = v_flex()
     .w_full()
     .max_w(COLUMN)
     .px(24)
     .pb(10)
     .pt(6)
     .key_context(view.composerContext())
-    .on_action("cih_send", (_e, c) => view.send(c))
+    .on_action("cih_send", (_e, c) => {
+      if (!String(view.composer.value() ?? "").trim() && view.ask) view.askEnter(c);
+      else view.send(c);
+    })
     .on_action("cih_newline", (_e, c) => view.insertNewline(c))
     .on_action("cih_queue", (_e, c) => view.queueCurrent(c))
     .on_action("cih_recall_prev", (_e, c) => view.recallHistory(-1, c))
     .on_action("cih_recall_next", (_e, c) => view.recallHistory(1, c))
+    .on_action("cih_ask_1", (_e, c) => view.askPick(0, c))
+    .on_action("cih_ask_2", (_e, c) => view.askPick(1, c))
+    .on_action("cih_ask_3", (_e, c) => view.askPick(2, c))
+    .on_action("cih_ask_4", (_e, c) => view.askPick(3, c))
+    .on_action("cih_ask_5", (_e, c) => view.askPick(4, c))
+    .on_action("cih_ask_6", (_e, c) => view.askPick(5, c))
+    .on_action("cih_ask_7", (_e, c) => view.askPick(6, c))
+    .on_action("cih_ask_8", (_e, c) => view.askPick(7, c))
+    .on_action("cih_ask_9", (_e, c) => view.askPick(8, c))
+    .when(Boolean(fileMenu(view, cx)), (el) => el.child(fileMenu(view, cx)))
     .when(Boolean(queueRows(view, cx)), (el) => el.child(queueRows(view, cx)))
     .child(card)
     .child(

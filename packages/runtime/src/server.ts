@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Server } from "node:net";
@@ -379,6 +380,45 @@ export class RuntimeServer {
           await new Promise((resolve) => setImmediate(resolve));
         }
         reply({ svgs });
+        return;
+      }
+      case "files.search": {
+        const machine = typeof request.machine === "string" && request.machine ? request.machine : "local";
+        const provider = typeof request.provider === "string" ? (request.provider as ProviderId) : null;
+        const sessionId = typeof request.sessionId === "string" ? request.sessionId : "";
+        const query = typeof request.query === "string" ? request.query.toLowerCase() : "";
+        if (machine !== "local") {
+          fail("unsupported", "仅本机会话支持 @ 文件");
+          return;
+        }
+        this.ensureLocalHistory();
+        const session = this.history.getSession(machine, sessionId, provider ?? undefined);
+        const root = session?.cwd;
+        if (!root) {
+          reply({ files: [] });
+          return;
+        }
+        const files: string[] = [];
+        const skip = new Set(["node_modules", ".git", "dist", "build", "target", ".next", ".venv", "__pycache__"]);
+        const walk = (dir: string, rel: string, depth: number): void => {
+          if (files.length >= 50 || depth > 4) return;
+          let entries: any[] = [];
+          try {
+            entries = readdirSync(dir, { withFileTypes: true });
+          } catch {
+            return;
+          }
+          for (const entry of entries) {
+            if (files.length >= 50) return;
+            const name = String(entry.name);
+            if (name.startsWith(".") || skip.has(name)) continue;
+            const relPath = rel ? `${rel}/${name}` : name;
+            if (entry.isDirectory()) walk(join(dir, name), relPath, depth + 1);
+            else if (!query || name.toLowerCase().includes(query) || relPath.toLowerCase().includes(query)) files.push(relPath);
+          }
+        };
+        walk(root, "", 0);
+        reply({ files });
         return;
       }
       case "history.page": {
