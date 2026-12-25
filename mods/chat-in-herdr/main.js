@@ -112,6 +112,14 @@ export default class ChatInHerdr extends View {
     this.expandedGroups = new Set();
     this.settingDraft = false;
     this.math = new Map();
+    this.ask = null;
+    this.askBusy = false;
+    this.askInput = InputState.new({ placeholder: "输入回答…" });
+    this.models = [];
+    this.modelId = null;
+    this.thinking = null;
+    this.permission = null;
+    this.modelMenu = false;
     this.search = InputState.new({ placeholder: "搜索标题或项目…" });
     this.composer = InputState.new({ placeholder: "询问 Agent，输入消息开始实时对话…" });
     this.search.on("change", () => {
@@ -213,6 +221,7 @@ export default class ChatInHerdr extends View {
     if (msg.event === "session.status") {
       this.live = { ...this.live, [msg.key]: msg.status };
       if (msg.status === "error") this.liveErrors = { ...this.liveErrors, [msg.key]: msg.error || "Agent 错误" };
+      if (msg.key === this.selectedKey && msg.status === "connected" && !this.models.length) this.loadModels(cx);
       cx.notify();
       return;
     }
@@ -220,6 +229,18 @@ export default class ChatInHerdr extends View {
       if (!this.items.some((item) => item.id === msg.item.id)) {
         this.items = [...this.items, msg.item];
       }
+      cx.notify();
+      return;
+    }
+    if (msg.event === "session.ask" && msg.key === this.selectedKey) {
+      this.ask = msg.ask;
+      this.askBusy = false;
+      cx.notify();
+      return;
+    }
+    if (msg.event === "session.ask-resolved" && this.ask && String(this.ask.id) === String(msg.requestId)) {
+      this.ask = null;
+      this.askBusy = false;
       cx.notify();
       return;
     }
@@ -348,6 +369,13 @@ export default class ChatInHerdr extends View {
     this.selected = session;
     this.selectedKey = key;
     this.items = [];
+    this.ask = null;
+    this.askBusy = false;
+    this.models = [];
+    this.modelId = null;
+    this.thinking = null;
+    this.permission = null;
+    this.modelMenu = false;
     this.previewLoading = true;
     this.error = null;
     this.settingDraft = true;
@@ -507,6 +535,207 @@ export default class ChatInHerdr extends View {
       this.sending = false;
       cx.notify();
     });
+  }
+
+  answerAsk(answer, cx) {
+    if (!this.ask || !this.selected || this.askBusy) return;
+    const session = this.selected;
+    const ask = this.ask;
+    this.askBusy = true;
+    this.error = null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await this.request("session.answer", {
+          machine: "local",
+          provider: session.provider,
+          sessionId: session.id,
+          requestId: String(ask.id),
+          answer,
+        });
+        if (this.ask && String(this.ask.id) === String(ask.id)) this.ask = null;
+      } catch (error) {
+        this.error = messageOf(error);
+      }
+      this.askBusy = false;
+      cx.notify();
+    });
+  }
+
+  loadModels(cx) {
+    if (!this.selected || !this.ws) return;
+    const session = this.selected;
+    this.request("session.control", {
+      machine: "local",
+      provider: session.provider,
+      sessionId: session.id,
+      op2: "models",
+      payload: {},
+    })
+      .then((out) => {
+        if (this.selected !== session) return;
+        this.models = Array.isArray(out?.models) ? out.models : [];
+        cx.notify();
+      })
+      .catch(() => {});
+  }
+
+  setControl(op2, payload, cx) {
+    if (!this.selected || !this.ws) return;
+    const session = this.selected;
+    this.error = null;
+    cx.spawn(async (cx) => {
+      try {
+        await this.request("session.control", {
+          machine: "local",
+          provider: session.provider,
+          sessionId: session.id,
+          op2,
+          payload,
+        });
+        if (op2 === "set_model") this.modelId = payload.modelId;
+        else if (op2 === "set_thinking") this.thinking = payload.level;
+        else if (op2 === "set_permission_mode") this.permission = payload.mode;
+        if (op2 === "set_model") this.thinking = null;
+        this.modelMenu = false;
+      } catch (error) {
+        this.error = messageOf(error);
+      }
+      cx.notify();
+    });
+  }
+
+  cycleThinking(cx) {
+    const model = this.models.find((item) => item.id === this.modelId);
+    const levels = model && Array.isArray(model.reasoning) && model.reasoning.length ? model.reasoning : ["low", "medium", "high"];
+    const index = levels.indexOf(this.thinking);
+    const next = levels[(index + 1 + levels.length) % levels.length];
+    this.setControl("set_thinking", { level: next }, cx);
+  }
+
+  cyclePermission(cx) {
+    const modes = ["auto", "read-only", "plan", "full"];
+    const index = modes.indexOf(this.permission);
+    const next = modes[(index + 1 + modes.length) % modes.length];
+    this.setControl("set_permission_mode", { mode: next }, cx);
+  }
+
+  togglePlan(cx) {
+    this.setControl("set_permission_mode", { mode: this.permission === "plan" ? "auto" : "plan" }, cx);
+  }
+
+  renderAsk(cx, t) {
+    if (!this.ask) return null;
+    const ask = this.ask;
+    const rows = [];
+    if (Array.isArray(ask.choices) && ask.choices.length) {
+      rows.push(
+        h_flex()
+          .gap(8)
+          .flex_wrap()
+          .children(
+            ask.choices.map((choice, index) =>
+              this.button(
+                `cip-ask-choice-${index}`,
+                String(choice.label ?? choice.id),
+                () => this.answerAsk({ choice: choice.id }, cx),
+                choice.kind === "allow" || choice.kind === "allow_always",
+                t,
+              ),
+            ),
+          ),
+      );
+    } else if (Array.isArray(ask.questions) && ask.questions.length) {
+      for (const [qIndex, question] of ask.questions.entries()) {
+        rows.push(div().text_size(12.5).font_medium().child(String(question.question || question.header || "")));
+        if (Array.isArray(question.options) && question.options.length) {
+          rows.push(
+            h_flex()
+              .gap(6)
+              .flex_wrap()
+              .children(
+                question.options.map((option, index) =>
+                  this.button(
+                    `cip-ask-q-${qIndex}-${index}`,
+                    String(option.label),
+                    () => this.answerAsk({ answers: { [question.id]: [String(option.label)] } }, cx),
+                    false,
+                    t,
+                  ),
+                ),
+              ),
+          );
+        } else {
+          rows.push(
+            h_flex()
+              .gap(6)
+              .items_center()
+              .child(div().flex_1().min_w(0).child(Input.new(this.askInput).h(30).px(9).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(12)))
+              .child(
+                this.button(
+                  `cip-ask-submit-${qIndex}`,
+                  "提交",
+                  () => this.answerAsk({ answers: { [question.id]: [this.askInput.value()] } }, cx),
+                  false,
+                  t,
+                ),
+              ),
+          );
+        }
+      }
+    } else if (Array.isArray(ask.options) && ask.options.length) {
+      rows.push(
+        h_flex()
+          .gap(8)
+          .flex_wrap()
+          .children(
+            ask.options.map((option, index) =>
+              this.button(`cip-ask-opt-${index}`, String(option), () => this.answerAsk({ choice: String(option) }, cx), false, t),
+            ),
+          ),
+      );
+    } else if (ask.kind === "confirm") {
+      rows.push(
+        h_flex()
+          .gap(8)
+          .child(this.button("cip-ask-yes", "确认", () => this.answerAsk({ confirmed: true }, cx), true, t))
+          .child(this.button("cip-ask-no", "取消", () => this.answerAsk({ confirmed: false }, cx), false, t)),
+      );
+    } else if (ask.kind === "input" || ask.kind === "editor") {
+      rows.push(
+        h_flex()
+          .gap(6)
+          .items_center()
+          .child(div().flex_1().min_w(0).child(Input.new(this.askInput).h(30).px(9).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(12)))
+          .child(this.button("cip-ask-text-submit", "提交", () => this.answerAsk({ value: this.askInput.value() }, cx), true, t)),
+      );
+    }
+    return v_flex()
+      .id("cip-ask")
+      .mx(12)
+      .mb(8)
+      .p(12)
+      .gap(8)
+      .rounded(12)
+      .border_1()
+      .border_color(t.accent)
+      .bg(t.popover)
+      .child(
+        h_flex()
+          .gap(8)
+          .items_center()
+          .child(div().flex_1().text_size(13).font_medium().child(String(ask.title || "需要你的确认")))
+          .child(
+            div()
+              .text_size(11)
+              .text_color(t.dim)
+              .cursor_pointer()
+              .on_click(() => this.answerAsk({ cancelled: true }, cx))
+              .child("取消"),
+          ),
+      )
+      .when(Boolean(ask.message), (el) => el.child(div().text_size(12).text_color(t.muted).child(String(ask.message))))
+      .children(rows);
   }
 
   filteredSessions() {
@@ -805,6 +1034,7 @@ export default class ChatInHerdr extends View {
           .children(this.timelineNodes(cx, t)),
       )
       .when(Boolean(this.error), (el) => el.child(div().px(16).pb(6).text_size(11.5).text_color(t.blocked ?? "#d14343").child(this.error)))
+      .when(Boolean(this.ask), (el) => el.child(this.renderAsk(cx, t)))
       .child(
         v_flex()
           .p(12)
@@ -818,10 +1048,47 @@ export default class ChatInHerdr extends View {
               .border_color(t.border)
               .bg(t.popover)
               .child(Input.new(this.composer).min_h(40).text_size(14).line_height("22px"))
+              .when(this.modelMenu, (el) =>
+                el.child(
+                  v_flex()
+                    .max_h(180)
+                    .overflow_y_scrollbar()
+                    .gap(2)
+                    .children(
+                      this.models.length
+                        ? this.models.slice(0, 30).map((model, index) =>
+                            this.button(
+                              `cip-model-${index}`,
+                              String(model.name || model.id),
+                              () => this.setControl("set_model", { modelId: model.id }, cx),
+                              model.id === this.modelId,
+                              t,
+                            ),
+                          )
+                        : [div().text_size(11).text_color(t.dim).child("正在读取模型…")],
+                    ),
+                ),
+              )
               .child(
                 h_flex()
                   .gap(6)
                   .items_center()
+                  .child(
+                    this.button(
+                      "cip-model-btn",
+                      `模型 ${this.modelId ? String((this.models.find((m) => m.id === this.modelId) || {}).name || this.modelId) : "默认"} ▾`,
+                      () => {
+                        this.modelMenu = !this.modelMenu;
+                        if (!this.models.length) this.loadModels(cx);
+                        cx.notify();
+                      },
+                      false,
+                      t,
+                    ),
+                  )
+                  .child(this.button("cip-thinking-btn", `推理 ${this.thinking || "默认"}`, () => this.cycleThinking(cx), false, t))
+                  .child(this.button("cip-perm-btn", `权限 ${this.permission || "默认"}`, () => this.cyclePermission(cx), false, t))
+                  .child(this.button("cip-plan-btn", "计划", () => this.togglePlan(cx), this.permission === "plan", t))
                   .child(div().flex_1().text_size(11).text_color(t.dim).child(`本机 · ${session.projectName || ""}`))
                   .child(
                     h_flex()

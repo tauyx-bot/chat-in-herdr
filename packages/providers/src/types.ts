@@ -31,6 +31,55 @@ export interface Capabilities {
   interrupt: boolean;
 }
 
+export interface AskChoice {
+  id: string;
+  label: string;
+  kind?: "allow" | "allow_always" | "deny" | string;
+  description?: string;
+}
+
+export interface AskQuestionOption {
+  label: string;
+  description?: string;
+}
+
+export interface AskQuestion {
+  id: string;
+  header?: string;
+  question: string;
+  options: AskQuestionOption[];
+  multiSelect: boolean;
+  allowOther: boolean;
+}
+
+export interface AgentAsk {
+  id: string;
+  kind: "permission" | "questions" | "select" | "confirm" | "input" | "editor" | string;
+  title: string;
+  message?: string;
+  choices?: AskChoice[];
+  questions?: AskQuestion[];
+  options?: string[];
+  placeholder?: string;
+  prefill?: string;
+}
+
+export interface AgentAnswer {
+  choice?: string;
+  answers?: Record<string, string | string[]>;
+  value?: string;
+  confirmed?: boolean;
+  cancelled?: boolean;
+}
+
+export interface AgentModel {
+  id: string;
+  name: string;
+  provider?: string | null;
+  reasoning?: string[];
+  defaultReasoning?: string | null;
+}
+
 export interface AgentAdapter {
   readonly provider: ProviderId;
   onEvent(listener: (event: AgentEvent) => void): () => void;
@@ -38,6 +87,11 @@ export interface AgentAdapter {
   openSession(sessionId?: string, cwd?: string): Promise<{ sessionId: string }>;
   send(text: string): Promise<{ accepted: true; turnId?: string | null }>;
   interrupt(): Promise<void>;
+  answer?(requestId: string, answer: AgentAnswer): Promise<void>;
+  listModels?(): Promise<AgentModel[]>;
+  setModel?(modelId: string): Promise<void>;
+  setThinking?(level: string): Promise<void>;
+  setPermissionMode?(mode: string): Promise<void>;
   capabilities(): Capabilities;
   close(): Promise<void>;
 }

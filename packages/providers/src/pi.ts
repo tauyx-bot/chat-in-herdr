@@ -1,5 +1,13 @@
 import { RpcError } from "./jsonrpc.js";
-import type { AgentAdapter, AgentEvent, Capabilities, LineTransport, SessionSummary } from "./types.js";
+import type {
+  AgentAdapter,
+  AgentAnswer,
+  AgentEvent,
+  AgentModel,
+  Capabilities,
+  LineTransport,
+  SessionSummary,
+} from "./types.js";
 
 interface Pending {
   resolve: (data: unknown) => void;
@@ -21,6 +29,7 @@ export class PiAdapter implements AgentAdapter {
   private readonly pending = new Map<string, Pending>();
   private nextId = 1;
   private sessionFile: string | null = null;
+  private readonly modelProviders = new Map<string, string>();
   private closed = false;
 
   private constructor(options: PiOptions) {
@@ -77,7 +86,7 @@ export class PiAdapter implements AgentAdapter {
   }
 
   private onEventRecord(msg: any): void {
-    if (msg.id !== undefined) return;
+    if (msg.id !== undefined && msg.type !== "extension_ui_request") return;
     switch (msg.type) {
       case "agent_start":
         this.emit({ type: "turn-started", turnId: null });
@@ -111,6 +120,20 @@ export class PiAdapter implements AgentAdapter {
         return;
       case "extension_error":
         this.emit({ type: "error", message: String(msg.error ?? "Pi extension error") });
+        return;
+      case "extension_ui_request":
+        this.emit({
+          type: "ask",
+          ask: {
+            id: String(msg.id ?? ""),
+            kind: String(msg.method ?? "confirm"),
+            title: String(msg.title ?? "Pi 需要你的确认"),
+            ...(typeof msg.message === "string" ? { message: msg.message } : {}),
+            ...(Array.isArray(msg.options) ? { options: msg.options.map(String) } : {}),
+            ...(typeof msg.placeholder === "string" ? { placeholder: msg.placeholder } : {}),
+            ...(typeof msg.prefill === "string" ? { prefill: msg.prefill } : {}),
+          },
+        });
         return;
       default:
         this.emit({ type: "notification", method: msg.type ?? "unknown", params: msg });
@@ -157,6 +180,41 @@ export class PiAdapter implements AgentAdapter {
 
   async interrupt(): Promise<void> {
     await this.request("abort", {}, 15_000);
+  }
+
+  async answer(requestId: string, answer: AgentAnswer): Promise<void> {
+    const response: Record<string, unknown> = { type: "extension_ui_response", id: requestId };
+    if (answer.cancelled === true) response.cancelled = true;
+    else if (typeof answer.confirmed === "boolean") response.confirmed = answer.confirmed;
+    else response.value = answer.choice ?? answer.value ?? "";
+    this.transport.writeLine(response);
+    this.emit({ type: "ask-resolved", id: requestId });
+  }
+
+  async listModels(): Promise<AgentModel[]> {
+    const result: any = await this.request("get_available_models", {}, 30_000);
+    const rows: any[] = Array.isArray(result) ? result : Array.isArray(result?.models) ? result.models : [];
+    return rows
+      .filter((row) => row && typeof row.id === "string")
+      .map((row) => {
+        const provider = typeof row.provider === "string" ? row.provider : typeof row.id === "string" && row.id.includes("/") ? row.id.split("/")[0]! : "";
+        if (provider) this.modelProviders.set(row.id, provider);
+        return {
+          id: row.id,
+          name: String(row.name ?? row.id),
+          provider,
+          reasoning: Array.isArray(row.thinkingLevels) ? row.thinkingLevels.map(String) : [],
+        };
+      });
+  }
+
+  async setModel(modelId: string): Promise<void> {
+    const provider = this.modelProviders.get(modelId) ?? (modelId.includes("/") ? modelId.split("/")[0]! : "");
+    await this.request("set_model", { provider, modelId }, 30_000);
+  }
+
+  async setThinking(level: string): Promise<void> {
+    await this.request("set_thinking_level", { level }, 15_000);
   }
 
   private failAll(error: Error): void {

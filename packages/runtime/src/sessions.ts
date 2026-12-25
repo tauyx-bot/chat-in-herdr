@@ -6,6 +6,7 @@ import {
   PiAdapter,
   launchAgent,
   type AgentAdapter,
+  type AgentAnswer,
   type AgentEvent,
   type ProviderId,
 } from "../../providers/src/index.js";
@@ -185,6 +186,25 @@ export class SessionManager {
           },
         });
         return;
+      case "ask":
+        this.broadcast({
+          t: "event",
+          event: "session.ask",
+          key: live.key,
+          machine: live.machine,
+          provider: live.provider,
+          id: live.id,
+          ask: event.ask,
+        });
+        return;
+      case "ask-resolved":
+        this.broadcast({
+          t: "event",
+          event: "session.ask-resolved",
+          key: live.key,
+          requestId: event.id,
+        });
+        return;
       case "error":
         this.setStatus(live, "error", String(event.message ?? "Agent error"));
         return;
@@ -211,6 +231,41 @@ export class SessionManager {
     live.activeAssistantId = null;
     await live.adapter.send(text);
     return { accepted: true };
+  }
+
+  async answer(machine: string, provider: ProviderId, id: string, requestId: string, answer: AgentAnswer): Promise<{ ok: true }> {
+    const key = sessionKey(machine, provider, id);
+    const live = this.sessions.get(key);
+    if (!live) throw new Error("Session is not connected");
+    if (!live.adapter.answer) throw new Error(`${provider} does not support interactive answers`);
+    await live.adapter.answer(requestId, answer);
+    return { ok: true };
+  }
+
+  async control(machine: string, provider: ProviderId, id: string, op: string, payload: Record<string, unknown>): Promise<unknown> {
+    const key = sessionKey(machine, provider, id);
+    if (!this.sessions.has(key) || this.sessions.get(key)!.status === "error") {
+      await this.connect(machine, provider, id);
+    }
+    const live = this.sessions.get(key)!;
+    switch (op) {
+      case "models":
+        return { models: live.adapter.listModels ? await live.adapter.listModels() : [] };
+      case "set_model":
+        if (!live.adapter.setModel) throw new Error(`${provider} does not support model switching`);
+        await live.adapter.setModel(String(payload.modelId ?? ""));
+        return { ok: true };
+      case "set_thinking":
+        if (!live.adapter.setThinking) throw new Error(`${provider} does not support reasoning levels`);
+        await live.adapter.setThinking(String(payload.level ?? ""));
+        return { ok: true };
+      case "set_permission_mode":
+        if (!live.adapter.setPermissionMode) throw new Error(`${provider} does not support permission modes`);
+        await live.adapter.setPermissionMode(String(payload.mode ?? ""));
+        return { ok: true };
+      default:
+        throw new Error(`Unknown session control: ${op}`);
+    }
   }
 
   async close(): Promise<void> {

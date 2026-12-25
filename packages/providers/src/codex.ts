@@ -1,6 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { JsonRpcClient } from "./jsonrpc.js";
-import type { AgentAdapter, AgentEvent, Capabilities, LineTransport, SessionSummary } from "./types.js";
+import type {
+  AgentAdapter,
+  AgentAnswer,
+  AgentEvent,
+  AgentModel,
+  Capabilities,
+  LineTransport,
+  SessionSummary,
+} from "./types.js";
 
 export interface CodexOptions {
   transport: LineTransport;
@@ -16,6 +24,7 @@ export class CodexAdapter implements AgentAdapter {
   private readonly listeners = new Set<(event: AgentEvent) => void>();
   private threadId: string | null = null;
   private activeTurnId: string | null = null;
+  private readonly pendingAsks = new Map<string, { rpcId: number | string; method: string; params: any }>();
   version: string | null = null;
   private closed = false;
 
@@ -23,9 +32,7 @@ export class CodexAdapter implements AgentAdapter {
     this.cwd = options.cwd;
     this.rpc = new JsonRpcClient(options.transport);
     this.rpc.onNotification((method, params) => this.onNotification(method, params ?? {}));
-    this.rpc.onRequest((id, method, params) => {
-      this.emit({ type: "server-request", id, method, params: params ?? {} });
-    });
+    this.rpc.onRequest((id, method, params) => this.onServerRequest(id, method, params ?? {}));
     this.rpc.onClose((info) => {
       this.closed = true;
       this.emit({ type: "closed", info });
@@ -160,6 +167,151 @@ export class CodexAdapter implements AgentAdapter {
       { threadId: this.threadId, ...(this.activeTurnId ? { turnId: this.activeTurnId } : {}) },
       15_000,
     );
+  }
+
+  private onServerRequest(id: number | string, method: string, params: any): void {
+    const askId = String(id);
+    if (method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval") {
+      const decisions: string[] = Array.isArray(params.availableDecisions) && params.availableDecisions.length
+        ? params.availableDecisions.filter((item: unknown): item is string => typeof item === "string")
+        : ["accept", "acceptForSession", "decline", "cancel"];
+      const labels: Record<string, string> = {
+        accept: "允许一次",
+        acceptForSession: "本会话始终允许",
+        decline: "拒绝",
+        cancel: "拒绝并停止",
+      };
+      this.pendingAsks.set(askId, { rpcId: id, method, params });
+      this.emit({
+        type: "ask",
+        ask: {
+          id: askId,
+          kind: "permission",
+          title: method === "item/fileChange/requestApproval" ? "应用这次文件修改？" : "运行这条命令？",
+          ...(typeof params.reason === "string" && params.reason ? { message: params.reason } : {}),
+          choices: decisions.map((decision) => ({
+            id: decision,
+            label: labels[decision] ?? decision,
+            kind: decision === "accept" ? "allow" : decision === "acceptForSession" ? "allow_always" : "deny",
+          })),
+        },
+      });
+      return;
+    }
+    if (method === "item/permissions/requestApproval") {
+      this.pendingAsks.set(askId, { rpcId: id, method, params });
+      this.emit({
+        type: "ask",
+        ask: {
+          id: askId,
+          kind: "permission",
+          title: "授予额外权限？",
+          ...(typeof params.reason === "string" && params.reason ? { message: params.reason } : {}),
+          choices: [
+            { id: "turn", label: "本轮允许", kind: "allow" },
+            { id: "session", label: "本会话允许", kind: "allow_always" },
+            { id: "deny", label: "拒绝", kind: "deny" },
+          ],
+        },
+      });
+      return;
+    }
+    if (method === "item/tool/requestUserInput" || method === "tool/requestUserInput") {
+      const questions = (Array.isArray(params.questions) ? params.questions : []).map((question: any, index: number) => ({
+        id: typeof question?.id === "string" ? question.id : `q${index}`,
+        ...(typeof question?.header === "string" ? { header: question.header } : {}),
+        question: typeof question?.question === "string" ? question.question : "",
+        options: (Array.isArray(question?.options) ? question.options : []).map((option: any) => ({
+          label: String(option?.label ?? ""),
+          ...(typeof option?.description === "string" ? { description: option.description } : {}),
+        })),
+        multiSelect: question?.multiSelect === true,
+        allowOther: question?.isOther === true || !Array.isArray(question?.options) || !question.options.length,
+      }));
+      this.pendingAsks.set(askId, { rpcId: id, method, params });
+      this.emit({
+        type: "ask",
+        ask: {
+          id: askId,
+          kind: "questions",
+          title: questions.length === 1 ? questions[0]?.header || "Agent 想确认一下" : "Agent 有几个问题",
+          questions,
+        },
+      });
+      return;
+    }
+    this.rpc.respondError(id, -32601, `${method} is not supported by this client`);
+    this.emit({ type: "error", message: `Unsupported server request: ${method}` });
+  }
+
+  async answer(requestId: string, answer: AgentAnswer): Promise<void> {
+    const pending = this.pendingAsks.get(requestId);
+    if (!pending) throw new Error("This request is no longer pending");
+    this.pendingAsks.delete(requestId);
+    const cancelled = answer.cancelled === true;
+    if (pending.method === "item/commandExecution/requestApproval" || pending.method === "item/fileChange/requestApproval") {
+      const decision = cancelled ? "cancel" : answer.choice ?? "decline";
+      this.rpc.respond(pending.rpcId, { decision });
+    } else if (pending.method === "item/permissions/requestApproval") {
+      if (cancelled || !answer.choice || answer.choice === "deny") {
+        this.rpc.respond(pending.rpcId, { permissions: {}, scope: "turn" });
+      } else {
+        this.rpc.respond(pending.rpcId, {
+          permissions: pending.params.permissions ?? {},
+          scope: answer.choice === "session" ? "session" : "turn",
+        });
+      }
+    } else {
+      const answers: Record<string, { answers: string[] }> = {};
+      for (const [key, value] of Object.entries(answer.answers ?? {})) {
+        answers[key] = { answers: Array.isArray(value) ? value : [value] };
+      }
+      this.rpc.respond(pending.rpcId, { answers });
+    }
+    this.emit({ type: "ask-resolved", id: requestId });
+  }
+
+  async listModels(): Promise<AgentModel[]> {
+    const result: any = await this.rpc.request("model/list", { includeHidden: true }, 30_000);
+    const rows: any[] = Array.isArray(result?.data) ? result.data : [];
+    return rows.map((row) => ({
+      id: String(row.id ?? row.model ?? ""),
+      name: String(row.displayName ?? row.name ?? row.id ?? ""),
+      provider: typeof row.provider === "string" ? row.provider : null,
+      reasoning: Array.isArray(row.supportedReasoningEfforts)
+        ? row.supportedReasoningEfforts.map((item: any) => String(item.reasoningEffort ?? item))
+        : [],
+      defaultReasoning: typeof row.defaultReasoningEffort === "string" ? row.defaultReasoningEffort : null,
+    })).filter((model) => model.id);
+  }
+
+  private async updateThreadSettings(patch: Record<string, unknown>): Promise<void> {
+    if (!this.threadId) throw new Error("no Codex thread is open");
+    await this.rpc.request("thread/settings/update", { threadId: this.threadId, ...patch }, 30_000);
+  }
+
+  async setModel(modelId: string): Promise<void> {
+    await this.updateThreadSettings({ model: modelId });
+  }
+
+  async setThinking(level: string): Promise<void> {
+    await this.updateThreadSettings({ effort: level });
+  }
+
+  async setPermissionMode(mode: string): Promise<void> {
+    const sandbox =
+      mode === "read-only" || mode === "plan"
+        ? { type: "readOnly", networkAccess: false }
+        : mode === "full"
+          ? { type: "dangerFullAccess" }
+          : { type: "workspaceWrite", writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false };
+    const patch: Record<string, unknown> = {
+      approvalPolicy: mode === "full" ? "never" : mode === "untrusted" ? "untrusted" : "on-request",
+      sandboxPolicy: sandbox,
+    };
+    if (mode === "plan") patch.collaborationMode = { mode: "plan", settings: { model: "", reasoning_effort: null, developer_instructions: null } };
+    if (mode === "auto" || mode === "full" || mode === "read-only") patch.collaborationMode = { mode: "default", settings: { model: "", reasoning_effort: null, developer_instructions: null } };
+    await this.updateThreadSettings(patch);
   }
 
   async close(): Promise<void> {

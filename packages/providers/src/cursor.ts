@@ -1,5 +1,5 @@
 import { JsonRpcClient } from "./jsonrpc.js";
-import type { AgentAdapter, AgentEvent, Capabilities, LineTransport, SessionSummary } from "./types.js";
+import type { AgentAdapter, AgentAnswer, AgentEvent, Capabilities, LineTransport, SessionSummary } from "./types.js";
 
 export interface CursorOptions {
   transport: LineTransport;
@@ -14,6 +14,7 @@ export class CursorAdapter implements AgentAdapter {
   readonly rpc: JsonRpcClient;
   private readonly listeners = new Set<(event: AgentEvent) => void>();
   private sessionId: string | null = null;
+  private readonly pendingPermissions = new Map<string, { rpcId: number | string; optionIds: Set<string> }>();
   private closed = false;
   agentInfo: unknown = null;
 
@@ -27,6 +28,30 @@ export class CursorAdapter implements AgentAdapter {
       else this.emit({ type: "notification", method, params });
     });
     this.rpc.onRequest((id, method, params) => {
+      if (method === "session/request_permission") {
+        const p = params ?? {};
+        const options: any[] = Array.isArray(p.options) ? p.options : [];
+        const choices = options
+          .filter((option) => typeof option?.optionId === "string")
+          .map((option) => ({
+            id: String(option.optionId),
+            label: String(option.name ?? option.optionId),
+            kind: typeof option.kind === "string" ? option.kind : undefined,
+          }));
+        if (!choices.length) choices.push({ id: "allow_once", label: "允许一次", kind: "allow" }, { id: "reject_once", label: "拒绝", kind: "deny" });
+        this.pendingPermissions.set(String(id), { rpcId: id, optionIds: new Set(choices.map((choice) => choice.id)) });
+        const toolCall = p.toolCall ?? {};
+        this.emit({
+          type: "ask",
+          ask: {
+            id: String(id),
+            kind: "permission",
+            title: String(toolCall.title ?? (toolCall.name ? `允许 ${toolCall.name}？` : "允许执行操作？")),
+            choices,
+          },
+        });
+        return;
+      }
       this.emit({ type: "server-request", id, method, params: params ?? {} });
     });
     this.rpc.onClose((info) => {
@@ -135,6 +160,18 @@ export class CursorAdapter implements AgentAdapter {
   async interrupt(): Promise<void> {
     if (!this.sessionId || this.closed) return;
     this.rpc.notify("session/cancel", { sessionId: this.sessionId });
+  }
+
+  async answer(requestId: string, answer: AgentAnswer): Promise<void> {
+    const pending = this.pendingPermissions.get(requestId);
+    if (!pending) throw new Error("This permission request is no longer pending");
+    this.pendingPermissions.delete(requestId);
+    if (answer.cancelled === true || !answer.choice || !pending.optionIds.has(answer.choice)) {
+      this.rpc.respond(pending.rpcId, { outcome: { outcome: "cancelled" } });
+    } else {
+      this.rpc.respond(pending.rpcId, { outcome: { outcome: "selected", optionId: answer.choice } });
+    }
+    this.emit({ type: "ask-resolved", id: requestId });
   }
 
   async close(): Promise<void> {

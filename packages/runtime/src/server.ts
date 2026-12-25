@@ -324,6 +324,32 @@ export class RuntimeServer {
         reply(await this.sessions.send(machine, provider, sessionId, text));
         return;
       }
+      case "session.answer": {
+        const machine = typeof request.machine === "string" && request.machine ? request.machine : "local";
+        const provider = typeof request.provider === "string" ? (request.provider as ProviderId) : null;
+        const sessionId = typeof request.sessionId === "string" ? request.sessionId : "";
+        const requestId = typeof request.requestId === "string" ? request.requestId : "";
+        const answer = typeof request.answer === "object" && request.answer ? (request.answer as Record<string, unknown>) : {};
+        if (!provider || !sessionId || !requestId) {
+          fail("invalid_params", "session.answer needs provider, sessionId and requestId");
+          return;
+        }
+        reply(await this.sessions.answer(machine, provider, sessionId, requestId, answer));
+        return;
+      }
+      case "session.control": {
+        const machine = typeof request.machine === "string" && request.machine ? request.machine : "local";
+        const provider = typeof request.provider === "string" ? (request.provider as ProviderId) : null;
+        const sessionId = typeof request.sessionId === "string" ? request.sessionId : "";
+        const controlOp = typeof request.op2 === "string" ? request.op2 : typeof request.control === "string" ? request.control : "";
+        const payload = typeof request.payload === "object" && request.payload ? (request.payload as Record<string, unknown>) : {};
+        if (!provider || !sessionId || !controlOp) {
+          fail("invalid_params", "session.control needs provider, sessionId and control op");
+          return;
+        }
+        reply(await this.sessions.control(machine, provider, sessionId, controlOp, payload));
+        return;
+      }
       case "draft.get": {
         const key = typeof request.key === "string" ? request.key : "";
         reply({ key, text: key ? this.history.getDraft(key) : null });
