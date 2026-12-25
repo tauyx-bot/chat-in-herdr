@@ -25,6 +25,8 @@ interface LiveSession {
   adapter: AgentAdapter;
   status: SessionStatus;
   activeAssistantId: string | null;
+  activeThinkingId: string | null;
+  toolsStarted: Map<string, number>;
   queue: Array<{ text: string; attachments: Array<{ path?: string; data?: string; mimeType?: string; name?: string }> }>;
 }
 
@@ -152,6 +154,8 @@ export class SessionManager {
       adapter,
       status: "connected",
       activeAssistantId: null,
+      activeThinkingId: null,
+      toolsStarted: new Map(),
       queue: [],
     };
     this.sessions.set(key, live);
@@ -231,6 +235,8 @@ export class SessionManager {
       adapter,
       status: "connected",
       activeAssistantId: null,
+      activeThinkingId: null,
+      toolsStarted: new Map(),
       queue: [],
     };
     this.sessions.set(key, live);
@@ -244,12 +250,14 @@ export class SessionManager {
     switch (event.type) {
       case "turn-started":
         live.activeAssistantId = null;
+        live.activeThinkingId = null;
         this.setStatus(live, "working");
         return;
       case "prompt-accepted":
         return;
       case "turn-completed":
         live.activeAssistantId = null;
+        live.activeThinkingId = null;
         this.setStatus(live, "connected");
         if (live.queue.length) {
           const next = live.queue.shift()!;
@@ -278,30 +286,104 @@ export class SessionManager {
         });
         return;
       }
-      case "thinking-delta":
+      case "thinking-delta": {
+        if (!live.activeThinkingId) {
+          live.activeThinkingId = `t-${randomUUID()}`;
+          this.broadcast({
+            t: "event",
+            event: "session.item",
+            key: live.key,
+            item: { id: live.activeThinkingId, kind: "thinking", text: "" },
+          });
+        }
         this.broadcast({
           t: "event",
           event: "session.delta",
           key: live.key,
-          itemId: `t-${randomUUID()}`,
+          itemId: live.activeThinkingId,
           delta: String(event.delta ?? ""),
           kind: "thinking",
         });
         return;
-      case "tool-started":
+      }
+      case "tool-started": {
+        const id = String(event.callId ?? `tool-${randomUUID()}`);
+        live.toolsStarted.set(id, Date.now());
         this.broadcast({
           t: "event",
           event: "session.item",
           key: live.key,
           item: {
-            id: String(event.callId ?? `tool-${randomUUID()}`),
+            id,
             kind: "tool",
             name: String(event.name ?? "tool"),
-            text: JSON.stringify(event.args ?? {}),
+            text: typeof event.args === "string" ? event.args : JSON.stringify(event.args ?? {}),
             status: "running",
           },
         });
         return;
+      }
+      case "tool-ended": {
+        const id = String(event.callId ?? `tool-${randomUUID()}`);
+        const started = live.toolsStarted.get(id);
+        live.toolsStarted.delete(id);
+        const output = this.toolResultText(event.result);
+        this.broadcast({
+          t: "event",
+          event: "session.item",
+          key: live.key,
+          item: {
+            id,
+            kind: "tool",
+            name: String(event.name ?? "tool"),
+            status: event.isError === true ? "error" : "done",
+            ...(started ? { durationMs: Date.now() - started } : {}),
+            ...(output ? { output } : {}),
+          },
+        });
+        return;
+      }
+      case "tool-updated": {
+        const id = String(event.callId ?? "");
+        if (!id) return;
+        const raw = (event.raw ?? {}) as any;
+        const statusText = String(event.status ?? raw.status ?? "");
+        const status =
+          statusText === "failed" || statusText === "error" ? "error" : statusText === "completed" ? "done" : "running";
+        const started = live.toolsStarted.get(id);
+        if (status !== "running") live.toolsStarted.delete(id);
+        this.broadcast({
+          t: "event",
+          event: "session.item",
+          key: live.key,
+          item: {
+            id,
+            kind: "tool",
+            name: String(event.name ?? "tool"),
+            status,
+            ...(status !== "running" && started ? { durationMs: Date.now() - started } : {}),
+          },
+        });
+        return;
+      }
+      case "item-started": {
+        const item = this.codexToolItem(event.item, true);
+        if (item) {
+          live.toolsStarted.set(String(item.id), Date.now());
+          this.broadcast({ t: "event", event: "session.item", key: live.key, item });
+        }
+        return;
+      }
+      case "item-completed": {
+        const item = this.codexToolItem(event.item, false);
+        if (item) {
+          const started = live.toolsStarted.get(String(item.id));
+          live.toolsStarted.delete(String(item.id));
+          if (started && item.durationMs === undefined) item.durationMs = Date.now() - started;
+          this.broadcast({ t: "event", event: "session.item", key: live.key, item });
+        }
+        return;
+      }
       case "ask":
         this.broadcast({
           t: "event",
@@ -339,6 +421,75 @@ export class SessionManager {
       default:
         return;
     }
+  }
+
+  /** Codex app-server item → our tool item, or null for items rendered elsewhere. */
+  private codexToolItem(raw: unknown, started: boolean): Record<string, unknown> | null {
+    if (!raw || typeof raw !== "object") return null;
+    const item = raw as any;
+    const type = String(item.type ?? "");
+    if (!type || type === "reasoning" || type === "agentMessage" || type === "plan" || type === "todoList" || type === "userMessage") return null;
+    const id = typeof item.id === "string" && item.id ? item.id : null;
+    if (!id) return null;
+    const failed = item.status === "failed" || item.status === "declined" || (typeof item.exitCode === "number" && item.exitCode !== 0);
+    const status = started ? "running" : failed ? "error" : "done";
+    const out: Record<string, unknown> = { id, kind: "tool", status };
+    if (typeof item.durationMs === "number") out.durationMs = item.durationMs;
+    if (typeof item.exitCode === "number") out.exitCode = item.exitCode;
+    if (type === "commandExecution") {
+      out.name = "命令";
+      out.text = String(item.command ?? "");
+      if (typeof item.aggregatedOutput === "string" && item.aggregatedOutput) out.output = item.aggregatedOutput;
+      return out;
+    }
+    if (type === "fileChange") {
+      out.name = "文件修改";
+      const changes = Array.isArray(item.changes) ? item.changes : [];
+      const paths = changes.map((c: any) => String(c?.path ?? c?.file ?? "")).filter(Boolean);
+      out.text = paths.length ? paths.join("\n") : JSON.stringify(changes).slice(0, 2000);
+      return out;
+    }
+    if (type === "mcpToolCall") {
+      out.name = String(item.tool ?? item.name ?? "MCP 工具");
+      out.text = JSON.stringify(item.arguments ?? {});
+      if (item.error) {
+        out.status = "error";
+        out.output = JSON.stringify(item.error).slice(0, 4000);
+      } else if (item.result !== undefined) {
+        out.output = this.toolResultText(item.result).slice(0, 4000);
+      }
+      return out;
+    }
+    if (type === "webSearch") {
+      out.name = "网络搜索";
+      out.text = String(item.query ?? "");
+      return out;
+    }
+    out.name = type || "工具";
+    out.text = JSON.stringify(item).slice(0, 1000);
+    return out;
+  }
+
+  private toolResultText(result: unknown): string {
+    if (result === undefined || result === null) return "";
+    if (typeof result === "string") return result;
+    if (Array.isArray(result)) {
+      return result
+        .map((entry) => this.toolResultText(entry))
+        .filter(Boolean)
+        .join("\n");
+    }
+    if (typeof result === "object") {
+      const value = result as any;
+      if (typeof value.text === "string") return value.text;
+      if (Array.isArray(value.content)) return this.toolResultText(value.content);
+      try {
+        return JSON.stringify(result).slice(0, 4000);
+      } catch {
+        return "";
+      }
+    }
+    return String(result);
   }
 
   async send(
