@@ -53,7 +53,7 @@ function topRow(view, cx) {
     .child(
       popover("cip-machine-menu", "top_left", view.machineMenuOpen, (open, c) => {
         view.machineMenuOpen = open;
-        c.notify();
+        view.changed();
       }, trigger, menu),
     )
     .child(div().flex_1())
@@ -170,6 +170,9 @@ function sessionRow(view, session, cx) {
     .when(selected, (el) => el.bg(T.selected))
     .hover((s) => s.bg(selected ? T.selected : T.hover))
     .on_click((_e, c) => view.selectSession(session, c))
+    .on_hover((over) => {
+      if (over) view.prefetch(session);
+    })
     .when(session.pinned, (el) => el.child(icon("star", 11, T.amber)))
     .child(
       div()

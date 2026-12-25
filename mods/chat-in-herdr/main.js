@@ -1,10 +1,8 @@
 // Chat in Herdr native page: DSH-style sidebar, timeline, composer and cards
-// over one local Runtime (WebSocket) that drives official agents via Herdr.
-import { Buffer } from "buffer";
-import { WebSocket } from "websocket";
+// over one local Runtime (transport.js) that drives official agents via Herdr.
 import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex, InputState } from "gpui-base";
-import { appHome, hc, pickFiles, pickFolder, readTextFile, terminals } from "herdr";
+import { appHome, checking, hc, pickFiles, pickFolder, readTextFile, terminals } from "herdr";
 import { T, F, R, COLUMN, uiScale } from "./render/tokens.js";
 import { hasMath, mathParts, prose } from "./render/markdown.js";
 import { renderSidebar, AGENTS } from "./render/sidebar.js";
@@ -13,9 +11,12 @@ import { renderComposer } from "./render/composer.js";
 import { renderCards } from "./render/cards.js";
 import { icon, iconBtn, linkBtn, menuShell, menuItem, popover, dot } from "./render/ui.js";
 import { Timeline } from "./render/vlist.js";
+import { openLink } from "./transport.js";
 
 const MOD = "chat-in-herdr";
 const PROTOCOL = 1;
+const PREVIEWS_KEPT = 40;
+const PREFETCH = 4; // sessions at the top of the list read ahead of a click
 
 function stateDirFromHome() {
   return appHome().replace(/([\\/])herdr-app[\\/]?$/, "$1chat-in-herdr");
@@ -41,9 +42,24 @@ function sessionLiveKey(provider, id, machine) {
   return `${machine || "local"}:${provider}:${id}`;
 }
 
+/**
+ * A retained child view: Herdr re-runs its render only when it is notified, so
+ * a streamed token or a scroll step doesn't rebuild the sidebar's rows.
+ */
+function pane(draw) {
+  return class extends View {
+    render(cx) {
+      return draw(cx);
+    }
+  };
+}
+
 export default class ChatInHerdr extends View {
   init(_props, cx) {
     this.viewCx = cx;
+    this.sidebarSeen = [];
+    this.sidebar = cx.new(pane((c) => renderSidebar(this, c)));
+    this.panel = cx.new(pane((c) => this.rightPanel(c)));
     this.state = "starting";
     this.detail = "正在连接本地 Runtime…";
     this.runtime = null;
@@ -80,7 +96,9 @@ export default class ChatInHerdr extends View {
     this.attachments = [];
     this.attachmentDrafts = {};
     this.timelineLimit = 30;
-    this.previewCache = new Map();
+    this.previewCache = new Map(); // key → {items, rev}
+    this.prefetching = new Set();
+    this.mathWaiting = false;
     this.timeline = new Timeline("cip-timeline", uiScale);
     this.hoverItem = null;
     this.copied = null;
@@ -105,22 +123,41 @@ export default class ChatInHerdr extends View {
     this.composer = InputState.new({ placeholder: "询问 Agent，或描述你想完成的任务…" });
     this.search.on("change", () => {
       this.query = this.search.value();
-      cx.notify();
+      this.changed();
     });
     this.composer.on("submit", (_event, cx) => {
       this.send(cx);
     });
     this.composer.on("change", (_event, cx) => {
       this.onComposerChange();
-      cx.notify();
+      this.changed();
     });
     this.askInput.on("change", () => {
       const question = this.currentAskQuestion();
       if (question) this.askCustom[question.id] = this.askInput.value();
     });
     cx.spawn(async (cx) => {
-      await this.boot(cx);
+      // `herdr-app check` runs init() for real; it must not start or stop a Runtime.
+      if (!checking()) await this.boot(cx);
     });
+  }
+
+  /** Redraws what changed: always the panel, the sidebar only when something it shows did. */
+  changed() {
+    // Everything the sidebar reads. These are replaced, never mutated, so comparing references is enough.
+    const seen = [
+      this.machines, this.activeMachine, this.machineMenuOpen, this.activeAgent, this.query, this.projects, this.sessions,
+      this.collapsed, this.selectedKey, this.live, this.state, this.error, this.detail,
+    ];
+    if (seen.some((value, i) => value !== this.sidebarSeen[i]) || !this.sidebarSeen.length) {
+      this.sidebarSeen = seen;
+      this.viewCx.notify(this.sidebar);
+    }
+    this.viewCx.notify(this.panel);
+  }
+
+  close() {
+    this.closeLink();
   }
 
   async config() {
@@ -138,21 +175,18 @@ export default class ChatInHerdr extends View {
     return parseJson(await readTextFile(`${stateDir}/runtime.json`));
   }
 
-  async readMessage(ws) {
-    const raw = await ws.read();
-    return typeof raw === "string" ? raw : Buffer.from(raw).toString("utf8");
-  }
-
   async connect(record, expectedBuildId) {
-    const ws = await WebSocket.connect(`ws://127.0.0.1:${record.port}/`);
-    await ws.write(JSON.stringify({ t: "hello", v: PROTOCOL, token: record.token, client: "mod" }));
-    const welcome = parseJson(await this.readMessage(ws));
+    // A Runtime from before the TCP link: replace it, as with any other old build.
+    if (!record.tcpPort) throw Object.assign(new Error("Runtime 版本过期"), { stale: true });
+    const ws = await openLink(record.tcpPort);
+    await ws.send({ t: "hello", v: PROTOCOL, token: record.token, client: "mod" });
+    const welcome = parseJson((await ws.next())?.[0]);
     if (!welcome || welcome.t !== "welcome") {
-      await ws.close();
+      ws.close();
       throw new Error("Runtime 拒绝了连接");
     }
     if (expectedBuildId && welcome.buildId !== expectedBuildId) {
-      await ws.close().catch(() => {});
+      ws.close();
       const error = new Error("Runtime 版本过期");
       error.stale = true;
       throw error;
@@ -179,8 +213,14 @@ export default class ChatInHerdr extends View {
   closeLink() {
     const old = this.ws;
     this.ws = null;
+    this.failPending("连接已关闭");
+    if (old) old.close();
+  }
+
+  failPending(reason) {
+    const waiting = [...this.pending.values()];
     this.pending = new Map();
-    if (old) old.close().catch(() => {});
+    for (const { reject } of waiting) reject(new Error(reason));
   }
 
   async request(op, extra = {}) {
@@ -189,7 +229,7 @@ export default class ChatInHerdr extends View {
     const id = `m${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
-      ws.write(JSON.stringify({ t: "req", id, op, ...extra })).catch((error) => {
+      ws.send({ t: "req", id, op, ...extra }).catch((error) => {
         this.pending.delete(id);
         reject(error);
       });
@@ -200,27 +240,30 @@ export default class ChatInHerdr extends View {
     cx.spawn(async (cx) => {
       try {
         for (;;) {
-          const raw = await this.readMessage(ws);
+          const texts = await ws.next();
           if (this.ws !== ws) break;
-          const msg = parseJson(raw);
-          if (!msg) continue;
-          if (msg.t === "res") {
-            const pending = this.pending.get(msg.id);
-            if (!pending) continue;
-            this.pending.delete(msg.id);
-            if (msg.ok) pending.resolve(msg.data);
-            else pending.reject(new Error(msg.error?.message ?? `${msg.id} 失败`));
-          } else if (msg.t === "event") {
-            this.onRuntimeEvent(msg, cx);
+          if (!texts) throw new Error("Runtime 已断开");
+          for (const text of texts) {
+            const msg = parseJson(text);
+            if (!msg) continue;
+            if (msg.t === "res") {
+              const pending = this.pending.get(msg.id);
+              if (!pending) continue;
+              this.pending.delete(msg.id);
+              if (msg.ok) pending.resolve(msg.data);
+              else pending.reject(new Error(msg.error?.message ?? `${msg.id} 失败`));
+            } else if (msg.t === "event") {
+              this.onRuntimeEvent(msg, cx);
+            }
           }
         }
       } catch (error) {
         if (this.ws === ws) {
-          this.ws = null;
+          this.closeLink();
           this.state = "error";
           this.detail = "连接断开";
           this.error = messageOf(error);
-          cx.notify();
+          this.changed();
         }
       }
     });
@@ -231,7 +274,19 @@ export default class ChatInHerdr extends View {
       this.live = { ...this.live, [msg.key]: msg.status };
       if (msg.status === "error") this.liveErrors = { ...this.liveErrors, [msg.key]: msg.error || "Agent 错误" };
       if (msg.key === this.selectedKey && msg.status === "connected" && !this.models.length) this.loadModels(cx);
-      cx.notify();
+      this.changed();
+      return;
+    }
+    if (msg.event === "history.changed" && msg.machine === this.activeMachine) {
+      cx.spawn(async () => {
+        await this.loadHistory(cx, { cached: true });
+        this.changed();
+      });
+      return;
+    }
+    if (msg.event === "history.error" && msg.machine === this.activeMachine) {
+      this.error = String(msg.error || "读取远程历史失败");
+      this.changed();
       return;
     }
     if (msg.event === "session.item" && msg.key === this.selectedKey) {
@@ -243,7 +298,7 @@ export default class ChatInHerdr extends View {
       } else {
         this.items = [...this.items, msg.item];
       }
-      cx.notify();
+      this.changed();
       return;
     }
     if (msg.event === "session.ask" && msg.key === this.selectedKey) {
@@ -253,19 +308,19 @@ export default class ChatInHerdr extends View {
       this.askAnswers = {};
       this.askCustom = {};
       this.askInput.set_value("");
-      cx.notify();
+      this.changed();
       return;
     }
     if (msg.event === "session.ask-resolved" && this.ask && String(this.ask.id) === String(msg.requestId)) {
       this.ask = null;
       this.askBusy = false;
       this.askIndex = 0;
-      cx.notify();
+      this.changed();
       return;
     }
     if (msg.event === "session.plan" && msg.key === this.selectedKey) {
       this.plan = { explanation: msg.explanation ?? "", steps: Array.isArray(msg.steps) ? msg.steps : [] };
-      cx.notify();
+      this.changed();
       return;
     }
     if (msg.event === "session.delta" && msg.key === this.selectedKey) {
@@ -277,8 +332,8 @@ export default class ChatInHerdr extends View {
       } else {
         this.items = [...this.items, { id: msg.itemId, kind: msg.kind || "assistant", text: String(msg.delta ?? "") }];
       }
-      if (/[$\\]/.test(String(msg.delta ?? ""))) this.prefetchMath(cx);
-      cx.notify();
+      if (/[$\\]/.test(String(msg.delta ?? ""))) this.prefetchMathSoon();
+      this.changed();
     }
   }
 
@@ -287,7 +342,7 @@ export default class ChatInHerdr extends View {
     this.state = "starting";
     this.error = null;
     this.detail = "正在连接本地 Runtime…";
-    tx.notify();
+    this.changed();
     this.closeLink();
     const cfg = await this.config();
     try {
@@ -304,14 +359,14 @@ export default class ChatInHerdr extends View {
       }
       if (stale) {
         this.detail = "Runtime 版本过期，正在重启…";
-        tx.notify();
+        this.changed();
         await this.stopOwnRuntime(cfg);
         await wait(tx, 250);
         record = null;
       }
       if (!connected) {
         this.detail = "正在启动本地 Runtime…";
-        tx.notify();
+        this.changed();
         const started = await hc([
           "run", "--bg", "--json", "--no-parent",
           "--name", cfg.name,
@@ -329,7 +384,7 @@ export default class ChatInHerdr extends View {
               connected = null;
             }
           }
-          await wait(tx, 120);
+          await wait(tx, 40);
         }
         if (!connected) {
           const reason = String(started?.stderr || started?.stdout || "").trim().slice(-200);
@@ -339,8 +394,10 @@ export default class ChatInHerdr extends View {
       this.runtime = record;
       this.ws = connected.ws;
       this.startReadLoop(connected.ws, tx);
+      const machines = this.loadMachines(tx);
       this.status = await this.request("status");
-      await this.loadMachines(tx);
+      // Asking for the machines reaches herdr-core; this computer's list needn't wait for it.
+      if (this.activeMachine !== "local") await machines;
       await this.loadHistory(tx);
       if (this.error) throw new Error(this.error);
       this.state = "ready";
@@ -349,32 +406,38 @@ export default class ChatInHerdr extends View {
         const first = this.filteredSessions()[0];
         if (first) this.selectSession(first, tx);
       }
+      this.prefetchTop();
     } catch (error) {
       this.error = messageOf(error);
       this.state = "error";
       this.detail = "连接失败";
     }
-    tx.notify();
+    this.changed();
   }
 
-  async loadHistory(cx) {
-    this.state = "loading";
-    this.viewCx.notify();
+  async loadHistory(cx, { cached = false } = {}) {
+    const machine = this.activeMachine;
+    if (!cached) {
+      this.state = "loading";
+      this.changed();
+    }
     try {
-      const out = await this.request("history.list", { machine: this.activeMachine });
+      const [out, live] = await Promise.all([this.request("history.list", { machine, cached }), this.request("session.list")]);
+      if (machine !== this.activeMachine) return;
       this.projects = out?.projects ?? [];
       this.sessions = out?.sessions ?? [];
-      const live = await this.request("session.list");
-      this.live = {};
-      for (const row of live?.sessions ?? []) this.live[row.key] = row.status;
+      const statuses = {};
+      for (const row of live?.sessions ?? []) statuses[row.key] = row.status;
+      this.live = statuses;
       if (!this.sessions.some((session) => session.provider === this.activeAgent)) {
         const first = AGENTS.find(([id]) => this.sessions.some((session) => session.provider === id));
         if (first) this.activeAgent = first[0];
       }
       this.error = null;
     } catch (error) {
-      this.error = messageOf(error);
+      if (machine === this.activeMachine) this.error = messageOf(error);
     }
+    if (this.ws && machine === this.activeMachine) this.state = "ready";
   }
 
   async loadMachines(cx) {
@@ -386,24 +449,29 @@ export default class ChatInHerdr extends View {
         if (!list.some((machine) => machine.name === this.activeMachine)) this.activeMachine = "local";
       }
     } catch {}
-    this.viewCx.notify();
+    this.changed();
   }
 
   selectMachine(name, cx) {
     if (name === this.activeMachine) return;
     this.activeMachine = name;
+    this.previewSeq++;
+    this.projects = [];
+    this.sessions = [];
     this.selected = null;
     this.selectedKey = null;
     this.items = [];
     this.ask = null;
     this.plan = null;
     this.goal = null;
-    cx.notify();
+    this.changed();
     cx.spawn(async (cx) => {
       await this.loadHistory(cx);
+      if (this.activeMachine !== name) return;
       const first = this.filteredSessions()[0];
-      if (first) this.selectSession(first, cx);
-      cx.notify();
+      if (first && !this.selectedKey) this.selectSession(first, cx);
+      this.prefetchTop();
+      this.changed();
     });
   }
 
@@ -414,28 +482,69 @@ export default class ChatInHerdr extends View {
         return;
       }
       try {
-        await this.request("history.refresh");
-        await this.loadHistory(cx);
+        await this.request("history.refresh", { machine: this.activeMachine });
+        await this.loadHistory(cx, { cached: true });
       } catch (error) {
         this.error = messageOf(error);
       }
-      cx.notify();
+      this.changed();
     });
   }
 
   selectAgent(id, cx) {
     this.activeAgent = id;
-    cx.notify();
+    this.changed();
+  }
+
+  keyOf(session) {
+    return sessionLiveKey(session.provider, session.id, session.machine || this.activeMachine);
+  }
+
+  keepPreview(key, preview) {
+    this.previewCache.delete(key);
+    this.previewCache.set(key, preview);
+    if (this.previewCache.size > PREVIEWS_KEPT) this.previewCache.delete(this.previewCache.keys().next().value);
+  }
+
+  /** Reads a session's messages; resolves to {items, rev}, or null when `known` is still current. */
+  async readPreview(session, known) {
+    const machine = session.machine || this.activeMachine;
+    const out = await this.request("preview.get", { machine, provider: session.provider, sessionId: session.id, ...(known ? { rev: known } : {}) });
+    if (out?.unchanged || (known && out?.remoteError)) return null;
+    const preview = { items: Array.isArray(out?.items) ? out.items : [], rev: out?.rev || null, stale: Boolean(out?.stale) };
+    if (!out?.remoteError) this.keepPreview(this.keyOf(session), preview);
+    return preview;
+  }
+
+  /** Has the messages ready before a click: called when the pointer reaches a session's row. */
+  prefetch(session) {
+    const key = this.keyOf(session);
+    if (!this.ws || session.fresh || this.previewCache.has(key) || this.prefetching.has(key)) return null;
+    this.prefetching.add(key);
+    return this.readPreview(session)
+      .catch(() => {})
+      .finally(() => this.prefetching.delete(key));
+  }
+
+  prefetchTop() {
+    const machine = this.activeMachine;
+    const top = this.filteredSessions().slice(0, PREFETCH);
+    this.viewCx.spawn(async () => {
+      for (const session of top) {
+        if (machine !== this.activeMachine) return;
+        await this.prefetch(session);
+      }
+    });
   }
 
   selectSession(session, cx) {
-    const key = sessionLiveKey(session.provider, session.id, session.machine || this.activeMachine);
+    const key = this.keyOf(session);
     if (this.selectedKey === key) return;
     const seq = ++this.previewSeq;
     this.selected = session;
     this.selectedKey = key;
-    const cachedItems = this.previewCache.get(key);
-    this.items = cachedItems ? cachedItems.slice() : [];
+    const cached = this.previewCache.get(key);
+    this.items = cached ? cached.items : [];
     this.ask = null;
     this.askBusy = false;
     this.askIndex = 0;
@@ -457,46 +566,52 @@ export default class ChatInHerdr extends View {
     this.hoverItem = null;
     this.copied = null;
     this.planExpanded = false;
-    this.previewLoading = !cachedItems;
+    this.previewLoading = !cached;
     this.timeline.toBottom();
     this.error = null;
     this.settingDraft = true;
     this.composer.set_value(this.drafts[key] ?? "");
     this.settingDraft = false;
-    this.viewCx.notify();
+    if (cached) this.prefetchMath(this.viewCx);
+    this.changed();
 
+    const typed = this.draftSeq[key];
     this.request("draft.get", { key })
       .then((out) => {
-        if (seq !== this.previewSeq) return;
+        // Typing since the switch wins over what was stored.
+        if (seq !== this.previewSeq || this.draftSeq[key] !== typed) return;
         const text = typeof out?.text === "string" ? out.text : "";
+        if (text === (this.drafts[key] ?? "")) return;
         this.drafts[key] = text;
         this.settingDraft = true;
         this.composer.set_value(text);
         this.settingDraft = false;
-        this.viewCx.notify();
+        this.changed();
       })
       .catch(() => {});
     if (session.fresh) {
       this.previewLoading = false;
-      this.viewCx.notify();
+      this.changed();
     } else {
-      this.request("preview.get", { machine: session.machine || this.activeMachine, provider: session.provider, sessionId: session.id })
-        .then((out) => {
-          if (seq !== this.previewSeq) return;
-          this.items = Array.isArray(out?.items) ? out.items : [];
-          this.previewCache.set(key, this.items);
-          if (this.previewCache.size > 16) this.previewCache.delete(this.previewCache.keys().next().value);
-          this.previewLoading = false;
-          this.timeline.toBottom();
-          this.prefetchMath(this.viewCx);
-          this.viewCx.notify();
-        })
+      const show = (preview) => {
+        // null: what's on screen is current, so there is nothing to redraw.
+        if (seq !== this.previewSeq || !preview) return null;
+        this.items = preview.items;
+        this.previewLoading = false;
+        this.prefetchMath(this.viewCx);
+        this.changed();
+        return preview;
+      };
+      this.readPreview(session, cached?.rev)
+        .then(show)
+        // Shown from the Runtime's memory: now check it against the remote file.
+        .then((preview) => (preview?.stale ? this.readPreview(session, preview.rev).then(show) : null))
         .catch((error) => {
           if (seq !== this.previewSeq) return;
-          this.items = [];
+          if (!cached) this.items = [];
           this.previewLoading = false;
           this.error = messageOf(error);
-          this.viewCx.notify();
+          this.changed();
         });
     }
   }
@@ -529,7 +644,7 @@ export default class ChatInHerdr extends View {
       } catch (error) {
         this.error = messageOf(error);
       }
-      cx.notify();
+      this.changed();
     });
   }
 
@@ -553,6 +668,16 @@ export default class ChatInHerdr extends View {
 
   mathFor(source, display) {
     return this.math.get(this.mathKey(source, display));
+  }
+
+  /** While an answer streams: at most one scan for new formulas per 200 ms. */
+  prefetchMathSoon() {
+    if (this.mathWaiting) return;
+    this.mathWaiting = true;
+    this.viewCx.timer.after(200, () => {
+      this.mathWaiting = false;
+      this.prefetchMath(this.viewCx);
+    });
   }
 
   prefetchMath(cx) {
@@ -579,11 +704,11 @@ export default class ChatInHerdr extends View {
         missing.forEach((entry, index) => {
           this.math.set(entry.key, svgs[index] ?? null);
         });
-        this.viewCx.notify();
+        this.changed();
       })
       .catch(() => {
         for (const entry of missing) this.math.set(entry.key, null);
-        this.viewCx.notify();
+        this.changed();
       });
   }
 
@@ -597,7 +722,7 @@ export default class ChatInHerdr extends View {
       } catch (error) {
         this.error = messageOf(error);
       }
-      cx.notify();
+      this.changed();
     });
   }
 
@@ -610,7 +735,7 @@ export default class ChatInHerdr extends View {
     const key = this.selectedKey;
     this.sending = true;
     this.error = null;
-    cx.notify();
+    this.changed();
     cx.spawn(async (cx) => {
       try {
         await this.request("session.send", {
@@ -631,7 +756,7 @@ export default class ChatInHerdr extends View {
         this.error = messageOf(error);
       }
       this.sending = false;
-      cx.notify();
+      this.changed();
     });
   }
 
@@ -648,7 +773,7 @@ export default class ChatInHerdr extends View {
       } catch (error) {
         this.error = messageOf(error);
       }
-      cx.notify();
+      this.changed();
     });
   }
 
@@ -662,10 +787,10 @@ export default class ChatInHerdr extends View {
         const next = [...(this.attachments || []), ...paths];
         this.attachments = next;
         this.attachmentDrafts[key] = next;
-        cx.notify();
+        this.changed();
       } catch (error) {
         this.error = messageOf(error);
-        cx.notify();
+        this.changed();
       }
     });
   }
@@ -675,7 +800,7 @@ export default class ChatInHerdr extends View {
     const next = (this.attachments || []).filter((_, i) => i !== index);
     this.attachments = next;
     this.attachmentDrafts[key] = next;
-    cx.notify();
+    this.changed();
   }
 
   answerAsk(answer, cx) {
@@ -684,7 +809,7 @@ export default class ChatInHerdr extends View {
     const ask = this.ask;
     this.askBusy = true;
     this.error = null;
-    cx.notify();
+    this.changed();
     cx.spawn(async (cx) => {
       try {
         await this.request("session.answer", {
@@ -699,7 +824,7 @@ export default class ChatInHerdr extends View {
         this.error = messageOf(error);
       }
       this.askBusy = false;
-      cx.notify();
+      this.changed();
     });
   }
 
@@ -714,7 +839,7 @@ export default class ChatInHerdr extends View {
     if (question.multiSelect) next = selected.includes(label) ? selected.filter((item) => item !== label) : [...selected, label];
     else next = [label];
     this.askAnswers = { ...this.askAnswers, [question.id]: next };
-    cx.notify();
+    this.changed();
   }
 
   askNavigate(delta, cx) {
@@ -724,7 +849,7 @@ export default class ChatInHerdr extends View {
     this.askIndex = next;
     const question = questions[next];
     this.askInput.set_value(question ? this.askCustom[question.id] ?? "" : "");
-    cx.notify();
+    this.changed();
   }
 
   askSubmit(cx) {
@@ -751,7 +876,7 @@ export default class ChatInHerdr extends View {
       .then((out) => {
         if (this.selected !== session) return;
         this.models = Array.isArray(out?.models) ? out.models : [];
-        this.viewCx.notify();
+        this.changed();
       })
       .catch(() => {});
   }
@@ -780,7 +905,7 @@ export default class ChatInHerdr extends View {
       } catch (error) {
         this.error = messageOf(error);
       }
-      cx.notify();
+      this.changed();
     });
   }
 
@@ -817,11 +942,11 @@ export default class ChatInHerdr extends View {
         .then((out) => {
           if (this.selected !== session) return;
           this.goal = out?.goal ?? null;
-          this.viewCx.notify();
+          this.changed();
         })
         .catch(() => {});
     }
-    this.viewCx.notify();
+    this.changed();
   }
 
   goalObjective() {
@@ -877,7 +1002,7 @@ export default class ChatInHerdr extends View {
     if (next.has(key)) next.delete(key);
     else next.add(key);
     this.collapsed = next;
-    cx.notify();
+    this.changed();
   }
 
   // ---- UI actions used by render/*.js --------------------------------
@@ -887,11 +1012,11 @@ export default class ChatInHerdr extends View {
       cx.write_to_clipboard(String(text ?? ""));
     } catch {}
     this.copied = key;
-    cx.notify();
+    this.changed();
     this.viewCx.timer.after(1400, () => {
       if (this.copied !== key) return;
       this.copied = null;
-      this.viewCx.notify();
+      this.changed();
     });
   }
 
@@ -900,7 +1025,7 @@ export default class ChatInHerdr extends View {
     if (next.has(key)) next.delete(key);
     else next.add(key);
     this.expandedGroups = next;
-    cx.notify();
+    this.changed();
   }
 
   toggleCode(key, cx) {
@@ -908,7 +1033,7 @@ export default class ChatInHerdr extends View {
     if (next.has(key)) next.delete(key);
     else next.add(key);
     this.expandedCode = next;
-    cx.notify();
+    this.changed();
   }
 
   toggleTool(key, cx) {
@@ -916,7 +1041,7 @@ export default class ChatInHerdr extends View {
     if (next.has(key)) next.delete(key);
     else next.add(key);
     this.expandedTools = next;
-    cx.notify();
+    this.changed();
   }
 
   toggleMsg(id, cx) {
@@ -924,24 +1049,24 @@ export default class ChatInHerdr extends View {
     if (next.has(id)) next.delete(id);
     else next.add(id);
     this.expandedMsgs = next;
-    cx.notify();
+    this.changed();
   }
 
   togglePlanExpanded(cx) {
     this.planExpanded = !this.planExpanded;
-    cx.notify();
+    this.changed();
   }
 
   closeGoal(cx) {
     this.goalOpen = false;
-    cx.notify();
+    this.changed();
   }
 
   loadEarlier(cx) {
     if (this.items.length <= this.timelineLimit) return;
     this.timeline.prepended();
     this.timelineLimit += 30;
-    cx.notify();
+    this.changed();
   }
 
   implementPlan(cx) {
@@ -963,7 +1088,7 @@ export default class ChatInHerdr extends View {
       } catch (error) {
         this.error = messageOf(error);
       }
-      cx.notify();
+      this.changed();
     });
   }
 
@@ -1006,7 +1131,7 @@ export default class ChatInHerdr extends View {
       .child(
         popover("cip-more-menu", "top_right", this.moreMenuOpen, (open, c) => {
           this.moreMenuOpen = open;
-          c.notify();
+          this.changed();
         }, trigger, menuShell(160).children(items)),
       );
   }
@@ -1063,7 +1188,7 @@ export default class ChatInHerdr extends View {
                 .hover((s) => s.bg(T.hover))
                 .on_click((_e, c) => {
                   this.timeline.toBottom();
-                  c.notify();
+                  this.changed();
                 })
                 .child(icon("arrow-down", 16, T.ink2)),
             ),
@@ -1095,7 +1220,7 @@ export default class ChatInHerdr extends View {
       .min_h(0)
       .bg(T.bg)
       .text_color(T.ink)
-      .child(renderSidebar(this, cx))
-      .child(this.rightPanel(cx));
+      .child(this.sidebar)
+      .child(this.panel);
   }
 }

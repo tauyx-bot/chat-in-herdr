@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { WebSocketServer, WebSocket } from "ws";
+import type { Server } from "node:net";
 import {
   PROTOCOL_VERSION,
   isClientHello,
@@ -21,9 +21,9 @@ import {
   type InstanceRecord,
 } from "./instance.js";
 import { syncLocalHistory } from "../../storage/src/sync.js";
-import { HistoryStore } from "../../storage/src/history-store.js";
+import { HistoryStore, type StoredSession } from "../../storage/src/history-store.js";
 import type { ProviderId } from "../../providers/src/types.js";
-import { readSessionPreview } from "../../history/src/preview.js";
+import { PreviewCache, type Preview } from "../../history/src/preview-cache.js";
 import {
   listMachines,
   readRemoteCodexHistory,
@@ -32,8 +32,12 @@ import {
   readRemotePiPreview,
 } from "../../history/src/remote.js";
 import { SessionManager } from "./sessions.js";
+import { EventBatcher } from "./event-batcher.js";
+import { listenTcp, type Peer, type PeerHandler } from "./peers.js";
 import { readBuildInfo } from "./build-info.js";
 import { renderMathBatch, type MathRequestItem } from "../../renderer/src/math.js";
+
+const PREVIEW_LIMIT = 120;
 
 export interface RuntimeOptions {
   stateDir?: string;
@@ -60,9 +64,14 @@ export class RuntimeServer {
   private readonly appHome: string;
   private readonly log: (message: string) => void;
   private readonly lock: InstanceLock;
-  private readonly wss: WebSocketServer;
-  private readonly allSockets = new Set<WebSocket>();
-  private readonly clients = new Set<WebSocket>();
+  private readonly tcp: Server;
+  private readonly allPeers = new Set<Peer>();
+  private readonly clients = new Set<Peer>();
+  private readonly events = new EventBatcher((message) => this.broadcast(message));
+  private readonly previews = new PreviewCache();
+  private readonly remotePreviews = new Map<string, Promise<Preview>>();
+  private readonly remoteHistory = new Map<string, Promise<boolean>>();
+  private readonly remoteSeen = new Map<string, string>();
   private readonly epoch = randomUUID();
   private readonly runtimeId = randomUUID();
   private readonly history: HistoryStore;
@@ -79,7 +88,7 @@ export class RuntimeServer {
     stateDir: string,
     idleMs: number,
     lock: InstanceLock,
-    wss: WebSocketServer,
+    tcp: Server,
     port: number,
     log: (message: string) => void,
     home?: string,
@@ -88,12 +97,12 @@ export class RuntimeServer {
     this.stateDir = stateDir;
     this.idleMs = idleMs;
     this.lock = lock;
-    this.wss = wss;
+    this.tcp = tcp;
     this.log = log;
     this.home = home;
     this.appHome = appHome ?? join(homedir(), ".config", "herdr-app");
     this.history = new HistoryStore(stateDir);
-    this.sessions = new SessionManager(this.history, home, (message) => this.broadcast(message));
+    this.sessions = new SessionManager(this.history, home, (message) => this.events.push(message as Record<string, unknown>));
     this.record = newInstanceRecord(
       port,
       randomBytes(32).toString("hex"),
@@ -112,70 +121,52 @@ export class RuntimeServer {
     const stateDir = options.stateDir ?? defaultStateDir();
     await ensureStateDir(stateDir);
     const lock = await acquireInstanceLock(stateDir);
-    let wss: WebSocketServer | null = null;
+    let tcp: Server | null = null;
     try {
-      wss = new WebSocketServer({
-        host: "127.0.0.1",
-        port: options.port ?? 0,
-        perMessageDeflate: false,
-        maxPayload: 32 * 1024 * 1024,
-      });
-      await new Promise<void>((resolve, reject) => {
-        const onError = (error: Error) => reject(error);
-        wss!.once("error", onError);
-        wss!.once("listening", () => {
-          wss!.off("error", onError);
-          resolve();
-        });
-      });
-      const address = wss.address();
-      if (!address || typeof address === "string") throw new Error("runtime WebSocket server has no TCP address");
-      const server = new RuntimeServer(
+      let server: RuntimeServer;
+      tcp = await listenTcp((peer) => server.accept(peer), options.port);
+      const address = tcp.address();
+      if (!address || typeof address === "string") throw new Error("runtime server has no TCP address");
+      server = new RuntimeServer(
         stateDir,
         options.idleMs ?? 10 * 60_000,
         lock,
-        wss,
+        tcp,
         address.port,
         options.log ?? (() => {}),
         options.home,
         options.appHome,
       );
       await writeInstanceRecord(stateDir, server.record);
-      wss.on("connection", (socket, req) => server.onConnection(socket, req));
       server.scheduleIdle();
       return server;
     } catch (error) {
-      try {
-        await new Promise<void>((resolve) => (wss ? wss.close(() => resolve()) : resolve()));
-      } catch {}
+      tcp?.close();
       await lock.release();
       throw error;
     }
   }
 
-  private onConnection(socket: WebSocket, req: { headers: Record<string, string | string[] | undefined> }): void {
-    if (req.headers.origin) {
-      socket.close(1008, "origin not allowed");
-      return;
-    }
-    this.allSockets.add(socket);
+  /** The protocol for one client: hello and token first, then requests. */
+  private accept(socket: Peer): PeerHandler {
+    this.allPeers.add(socket);
     let authenticated = false;
     const authTimer = setTimeout(() => {
-      if (!authenticated) socket.close(1008, "hello timeout");
+      if (!authenticated) socket.close();
     }, 5_000);
     authTimer.unref?.();
 
-    socket.on("message", (data) => {
+    const onMessage = (data: string): void => {
       let message: unknown;
       try {
-        message = JSON.parse(String(data));
+        message = JSON.parse(data);
       } catch {
-        socket.close(1008, "invalid json");
+        socket.close();
         return;
       }
       if (!authenticated) {
         if (!isClientHello(message) || message.v !== PROTOCOL_VERSION || !this.tokenMatches(message.token)) {
-          socket.close(1008, "authentication failed");
+          socket.close();
           return;
         }
         authenticated = true;
@@ -205,15 +196,17 @@ export class RuntimeServer {
         return;
       }
       if (isObject(message) && message.t === "ack") return;
-      socket.close(1008, "invalid message");
-    });
-    socket.on("close", () => {
-      clearTimeout(authTimer);
-      this.allSockets.delete(socket);
-      this.clients.delete(socket);
-      if (this.clients.size === 0) this.scheduleIdle();
-    });
-    socket.on("error", () => {});
+      socket.close();
+    };
+    return {
+      message: onMessage,
+      closed: () => {
+        clearTimeout(authTimer);
+        this.allPeers.delete(socket);
+        this.clients.delete(socket);
+        if (this.clients.size === 0) this.scheduleIdle();
+      },
+    };
   }
 
   private tokenMatches(token: string): boolean {
@@ -222,11 +215,11 @@ export class RuntimeServer {
     return a.length === b.length && timingSafeEqual(a, b);
   }
 
-  private send(socket: WebSocket, message: ServerResponse | Record<string, unknown>): void {
-    if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
+  private send(socket: Peer, message: ServerResponse | Record<string, unknown>): void {
+    socket.send(JSON.stringify(message));
   }
 
-  private async onRequest(socket: WebSocket, id: string, op: string, request: Record<string, unknown>): Promise<void> {
+  private async onRequest(socket: Peer, id: string, op: string, request: Record<string, unknown>): Promise<void> {
     const reply = (data?: unknown): void => this.send(socket, { t: "res", id, ok: true, ...(data === undefined ? {} : { data }) });
     const fail = (code: string, message: string, retryable = false): void =>
       this.send(socket, { t: "res", id, ok: false, error: { code, message, retryable } });
@@ -242,17 +235,16 @@ export class RuntimeServer {
         const provider = typeof request.provider === "string" ? (request.provider as ProviderId) : undefined;
         if (machine === "local") this.ensureLocalHistory();
         else {
-          try {
-            const conn = await this.sessions.coreConnection();
-            if (!provider || provider === "codex") {
-              this.history.replaceProfile(machine, "codex", await readRemoteCodexHistory(conn, machine));
+          // What the last read stored answers at once; a client is told if the machine has since changed.
+          if (this.history.getMeta(`synced:${machine}`)) {
+            if (request.cached !== true) this.revalidateRemote(machine);
+          } else {
+            try {
+              await this.refreshRemote(machine);
+            } catch (error) {
+              fail("unavailable", error instanceof Error ? error.message : String(error));
+              return;
             }
-            if (!provider || provider === "pi") {
-              this.history.replaceProfile(machine, "pi", await readRemotePiHistory(conn, machine));
-            }
-          } catch (error) {
-            fail("unavailable", error instanceof Error ? error.message : String(error));
-            return;
           }
         }
         reply({
@@ -289,6 +281,14 @@ export class RuntimeServer {
         return;
       }
       case "history.refresh": {
+        if (typeof request.machine === "string" && request.machine && request.machine !== "local") {
+          try {
+            reply({ changed: await this.refreshRemote(request.machine) });
+          } catch (error) {
+            fail("unavailable", error instanceof Error ? error.message : String(error));
+          }
+          return;
+        }
         const counts = syncLocalHistory(this.history, this.home);
         this.historySynced = true;
         reply({ counts });
@@ -299,28 +299,33 @@ export class RuntimeServer {
         const provider = typeof request.provider === "string" ? (request.provider as ProviderId) : null;
         const sessionId = typeof request.sessionId === "string" ? request.sessionId : "";
         if (machine === "local") this.ensureLocalHistory();
-        const session = (provider ? this.history.listSessions(machine, provider) : this.history.listSessions(machine)).find((row) => row.id === sessionId);
+        const session = this.history.getSession(machine, sessionId, provider ?? undefined);
         if (!session) {
           fail("not_found", "Session not found in the history index");
           return;
         }
-        let items: unknown[] = [];
+        const known = typeof request.rev === "string" && request.rev ? request.rev : null;
+        const cacheKey = `${machine}:${session.provider}:${session.id}`;
+        let preview: Preview = { rev: "", items: [] };
         let remoteError: string | undefined;
+        // stale: read earlier and not checked against the machine; the client asks again with its rev.
+        let stale = false;
         if (machine === "local") {
-          items = readSessionPreview(session, 120, this.home);
-        } else if (session.provider === "codex" && session.path) {
-          try {
-            items = await readRemoteCodexPreview(await this.sessions.coreConnection(), machine, session.path, 120);
-          } catch (error) {
-            remoteError = error instanceof Error ? error.message : String(error);
-          }
-        } else if (session.provider === "pi" && session.path) {
-          try {
-            items = await readRemotePiPreview(await this.sessions.coreConnection(), machine, session.path, 120);
-          } catch (error) {
-            remoteError = error instanceof Error ? error.message : String(error);
+          preview = this.previews.local(cacheKey, session, PREVIEW_LIMIT, this.home);
+        } else {
+          const cached = this.previews.get(cacheKey);
+          if (cached && !known) {
+            preview = cached;
+            stale = true;
+          } else {
+            try {
+              preview = await this.remotePreview(cacheKey, machine, session);
+            } catch (error) {
+              remoteError = error instanceof Error ? error.message : String(error);
+            }
           }
         }
+        const unchanged = known !== null && preview.rev === known;
         reply({
           session: {
             id: session.id,
@@ -330,7 +335,9 @@ export class RuntimeServer {
             projectKey: session.projectKey,
             projectName: session.projectName,
           },
-          items,
+          rev: preview.rev,
+          ...(unchanged ? { unchanged: true } : { items: preview.items }),
+          ...(stale ? { stale: true } : {}),
           ...(machine === "local" ? {} : { remote: true }),
           ...(remoteError ? { remoteError } : {}),
         });
@@ -346,7 +353,13 @@ export class RuntimeServer {
             display: item.display === true,
             ink: typeof item.ink === "string" ? item.ink : undefined,
           }));
-        reply({ svgs: renderMathBatch(items, this.appHome) });
+        const svgs: ReturnType<typeof renderMathBatch> = [];
+        for (const item of items) {
+          svgs.push(...renderMathBatch([item], this.appHome));
+          // One formula at a time, so a page of them doesn't hold up other requests.
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+        reply({ svgs });
         return;
       }
       case "session.list": {
@@ -477,10 +490,53 @@ export class RuntimeServer {
     this.historySynced = true;
   }
 
-  private broadcast(message: unknown): void {
-    for (const socket of this.clients) {
-      this.send(socket, message as Record<string, unknown>);
+  /** Reads a machine's history once however many ask; resolves to whether it differs from the last read. */
+  private refreshRemote(machine: string): Promise<boolean> {
+    let running = this.remoteHistory.get(machine);
+    if (!running) {
+      running = (async () => {
+        const conn = await this.sessions.coreConnection();
+        const [codex, pi] = await Promise.all([readRemoteCodexHistory(conn, machine), readRemotePiHistory(conn, machine)]);
+        const seen = JSON.stringify([codex, pi]);
+        if (this.closed || this.remoteSeen.get(machine) === seen) return false;
+        this.history.replaceProfile(machine, "codex", codex);
+        this.history.replaceProfile(machine, "pi", pi);
+        this.history.setMeta(`synced:${machine}`, String(Date.now()));
+        this.remoteSeen.set(machine, seen);
+        return true;
+      })().finally(() => this.remoteHistory.delete(machine));
+      this.remoteHistory.set(machine, running);
     }
+    return running;
+  }
+
+  private revalidateRemote(machine: string): void {
+    this.refreshRemote(machine).then(
+      (changed) => {
+        if (changed) this.events.push({ t: "event", event: "history.changed", machine });
+      },
+      (error) => this.events.push({ t: "event", event: "history.error", machine, error: error instanceof Error ? error.message : String(error) }),
+    );
+  }
+
+  private remotePreview(key: string, machine: string, session: StoredSession): Promise<Preview> {
+    if (!session.path || session.provider === "cursor") return Promise.resolve({ rev: "", items: [] });
+    let running = this.remotePreviews.get(key);
+    if (!running) {
+      const read = session.provider === "codex" ? readRemoteCodexPreview : readRemotePiPreview;
+      const path = session.path;
+      running = (async () => {
+        const conn = await this.sessions.coreConnection();
+        return this.previews.set(key, await read(conn, machine, path, PREVIEW_LIMIT, this.previews.get(key)));
+      })().finally(() => this.remotePreviews.delete(key));
+      this.remotePreviews.set(key, running);
+    }
+    return running;
+  }
+
+  private broadcast(message: Record<string, unknown>): void {
+    const text = JSON.stringify(message);
+    for (const socket of this.clients) socket.send(text);
   }
 
   private status(): Record<string, unknown> {
@@ -525,14 +581,11 @@ export class RuntimeServer {
     if (this.closed) return;
     this.closed = true;
     this.clearIdle();
-    for (const socket of this.allSockets) {
-      try {
-        socket.close(1001, "runtime closing");
-      } catch {}
-    }
-    this.allSockets.clear();
+    this.events.flush();
+    for (const socket of this.allPeers) socket.close();
+    this.allPeers.clear();
     this.clients.clear();
-    await new Promise<void>((resolve) => this.wss.close(() => resolve()));
+    await new Promise<void>((resolve) => this.tcp.close(() => resolve()));
     await this.sessions.close();
     await removeInstanceRecordIfOwned(this.stateDir, process.pid);
     await this.lock.release();

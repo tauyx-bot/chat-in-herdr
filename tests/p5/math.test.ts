@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import WebSocket from "ws";
+import { LineSocket } from "../line-socket.js";
 import { PROTOCOL_VERSION } from "../../packages/protocol/src/index.js";
 import { startRuntime } from "../../packages/runtime/src/server.js";
 import { renderMathBatch } from "../../packages/renderer/src/math.js";
@@ -49,7 +49,7 @@ test("runtime render.math returns cached SVG paths for the Mod", async () => {
   let runtime: Awaited<ReturnType<typeof startRuntime>> | null = null;
   try {
     runtime = await startRuntime({ stateDir, appHome, idleMs: 60_000 });
-    const ws = new WebSocket(`ws://127.0.0.1:${runtime.record.port}/`);
+    const ws = new LineSocket(runtime.record.tcpPort);
     const messages: any[] = [];
     ws.on("message", (data) => messages.push(JSON.parse(String(data))));
     await new Promise<void>((resolve, reject) => {

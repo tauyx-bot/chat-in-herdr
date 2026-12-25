@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import WebSocket from "ws";
+import { LineSocket } from "../line-socket.js";
 import { PROTOCOL_VERSION } from "../../packages/protocol/src/index.js";
 import { AlreadyRunningError, readInstanceRecord } from "../../packages/runtime/src/instance.js";
 import { startRuntime } from "../../packages/runtime/src/server.js";
@@ -13,17 +13,15 @@ async function tempDir(): Promise<string> {
 }
 
 interface Client {
-  ws: WebSocket;
+  ws: LineSocket;
   next(predicate?: (msg: any) => boolean, timeoutMs?: number): Promise<any>;
   request(op: string, extra?: Record<string, unknown>): Promise<any>;
   close(): Promise<void>;
 }
 
-function connect(port: number, token: string, options: { origin?: string; badToken?: string } = {}): Promise<Client> {
+function connect(port: number, token: string, options: { badToken?: string } = {}): Promise<Client> {
   return new Promise((resolve, reject) => {
-    const ws = options.origin
-      ? new WebSocket(`ws://127.0.0.1:${port}/`, { origin: options.origin })
-      : new WebSocket(`ws://127.0.0.1:${port}/`);
+    const ws = new LineSocket(port);
     const queue: any[] = [];
     const waiters: Array<{ predicate: (m: any) => boolean; resolve: (m: any) => void }> = [];
     ws.on("message", (data) => {
@@ -64,7 +62,7 @@ function connect(port: number, token: string, options: { origin?: string; badTok
             },
             close: () =>
               new Promise<void>((res) => {
-                if (ws.readyState === WebSocket.CLOSED) return res();
+                if (ws.closed) return res();
                 ws.once("close", () => res());
                 ws.close();
               }),
@@ -85,33 +83,30 @@ test("runtime is single-instance, authenticated and shares its server across cli
     first = await startRuntime({ stateDir, idleMs: 60_000 });
     const record = await readInstanceRecord(stateDir);
     assert.ok(record);
-    assert.equal(record.port, first.record.port);
+    assert.equal(record.tcpPort, first.record.tcpPort);
     assert.equal(record.pid, process.pid);
 
     await assert.rejects(() => startRuntime({ stateDir, idleMs: 60_000 }), AlreadyRunningError);
 
-    c1 = await connect(first.record.port, first.record.token);
-    c2 = await connect(first.record.port, first.record.token);
+    c1 = await connect(first.record.tcpPort, first.record.token);
+    c2 = await connect(first.record.tcpPort, first.record.token);
     const status = await c1.request("status");
     assert.equal(status.clients, 2);
     assert.equal((await c2.request("ping")).now > 0, true);
 
-    const rejected = await new Promise<number>((resolve) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${first!.record.port}/`);
-      ws.on("open", () => ws.send(JSON.stringify({ t: "hello", v: PROTOCOL_VERSION, token: "wrong" })));
-      ws.on("close", (code) => resolve(code));
-      ws.on("error", () => {});
-    });
-    assert.equal(rejected, 1008);
-
-    const rejectedOrigin = await new Promise<number>((resolve) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${first!.record.port}/`, { origin: "https://evil.example" });
-      ws.on("open", () => ws.send(JSON.stringify({ t: "hello", v: PROTOCOL_VERSION, token: first!.record.token })));
-      ws.on("close", (code) => resolve(code));
-      ws.on("error", () => {});
-    });
-    assert.equal(rejectedOrigin, 1008);
-
+    // Neither a wrong token nor a web page's HTTP request gets an answer: both are hung up on.
+    const rejected = (firstLine: string) =>
+      new Promise<unknown[]>((resolve) => {
+        const ws = new LineSocket(first!.record.tcpPort);
+        const received: unknown[] = [];
+        ws.on("message", (line) => received.push(line));
+        ws.on("open", () => ws.send(firstLine));
+        ws.on("close", () => resolve(received));
+        ws.on("error", () => {});
+      });
+    assert.deepEqual(await rejected(JSON.stringify({ t: "hello", v: PROTOCOL_VERSION, token: "wrong" })), []);
+    const hello = JSON.stringify({ t: "hello", v: PROTOCOL_VERSION, token: first.record.token });
+    assert.deepEqual(await rejected(`POST / HTTP/1.1\r\nOrigin: https://evil.example\r\n\r\n${hello}`), []);
     await c1.close();
     await c2.close();
     c1 = null;

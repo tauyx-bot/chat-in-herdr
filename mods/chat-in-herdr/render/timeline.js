@@ -54,25 +54,40 @@ function mathNode(view, part) {
   return div().text_size(12).text_color(T.caption).child("…");
 }
 
+// Parsed messages, by item. A changed item is a new object, so an entry can't be
+// out of date; only a streaming message is parsed again.
+const parsed = new WeakMap();
+
+function parseBlocks(item, long) {
+  const known = parsed.get(item);
+  if (known && known.long === long) return known.blocks;
+  const text = String(item.text ?? "");
+  const blocks = splitBlocks(long ? text.slice(0, 1200) : text);
+  for (const block of blocks) {
+    if (block.type === "code") block.lines = block.code.split("\n");
+    else block.parts = hasMath(block.text) ? mathParts(block.text) : null;
+  }
+  parsed.set(item, { long, blocks });
+  return blocks;
+}
+
 /** Markdown + math + fenced code cards of one message. */
 export function richBlocks(view, item, idPrefix) {
-  let text = String(item.text ?? "");
-  const long = text.length > MSG_MAX && !view.expandedMsgs.has(item.id);
-  if (long) text = text.slice(0, 1200);
-  const blocks = splitBlocks(text);
+  const long = String(item.text ?? "").length > MSG_MAX && !view.expandedMsgs.has(item.id);
+  const blocks = parseBlocks(item, long);
   const nodes = [];
   blocks.forEach((block, bi) => {
     if (block.type === "code") {
       nodes.push(codeCard(view, item, idPrefix, block));
       return;
     }
-    if (!hasMath(block.text)) {
+    if (!block.parts) {
       const el = prose(`${idPrefix}-p${bi}`, block.text);
       nodes.push(div().w_full().min_w(0).text_size(F.body).line_height(`${F.bodyLh}px`).text_color(T.ink).child(el ?? block.text));
       return;
     }
     let n = 0;
-    for (const part of mathParts(block.text)) {
+    for (const part of block.parts) {
       if (part.kind === "math") {
         nodes.push(
           h_flex()
@@ -95,7 +110,7 @@ export function richBlocks(view, item, idPrefix) {
 
 function codeCard(view, item, idPrefix, block) {
   const key = `${idPrefix}:${block.index}`;
-  const lines = block.code.split("\n");
+  const lines = block.lines;
   const total = lines.length;
   const expanded = view.expandedCode.has(key);
   const shown = expanded ? lines.slice(0, CODE_MAX) : lines.slice(0, CODE_CAP);

@@ -56,7 +56,6 @@ export function mathCacheDir(appHome: string): string {
 }
 
 export function renderMathBatch(items: MathRequestItem[], appHome: string): Array<MathResult | null> {
-  init();
   const dir = mathCacheDir(appHome);
   mkdirSync(dir, { recursive: true });
   return items.map((item) => {
@@ -77,6 +76,7 @@ export function renderMathBatch(items: MathRequestItem[], appHome: string): Arra
           }
         } catch {}
       }
+      init(); // loading MathJax takes a while: only when a formula isn't on disk yet
       const doc = mathjax.document("", {
         InputJax: new TeX({ packages: ["base", "ams", "newcommand"], maxMacros: 300, maxBuffer: 12000 }),
         OutputJax: new SVG({ fontCache: "none" }),

@@ -63,7 +63,8 @@ export function previewCodex(session: HistorySession, limit = 120): PreviewItem[
   const text = readTail(session.path);
   const items: PreviewItem[] = [];
   for (const line of text.split("\n")) {
-    if (!line.trim()) continue;
+    // Tool outputs are most of a rollout's bytes and are never shown: skip them unparsed.
+    if (!line.includes('"response_item"') || line.includes('"type":"function_call_output"') || line.includes('"type":"custom_tool_call_output"')) continue;
     let record: any;
     try {
       record = JSON.parse(line);

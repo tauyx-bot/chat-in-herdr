@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import WebSocket from "ws";
+import { LineSocket } from "../line-socket.js";
 import { PROTOCOL_VERSION } from "../../packages/protocol/src/index.js";
 import { startRuntime } from "../../packages/runtime/src/server.js";
 
@@ -13,7 +13,7 @@ async function removeDir(path: string): Promise<void> {
 }
 
 async function client(port: number, token: string) {
-  const ws = new WebSocket(`ws://127.0.0.1:${port}/`);
+  const ws = new LineSocket(port);
   const queue: any[] = [];
   const waiters: Array<{ predicate: (m: any) => boolean; resolve: (m: any) => void }> = [];
   ws.on("message", (data) => {
@@ -80,7 +80,7 @@ test("runtime history API returns project metadata without paths and persists dr
     db.close();
 
     runtime = await startRuntime({ stateDir, home, idleMs: 60_000 });
-    connection = await client(runtime.record.port, runtime.record.token);
+    connection = await client(runtime.record.tcpPort, runtime.record.token);
     const listed = await connection.request("history.list");
     assert.equal(listed.available, true);
     assert.equal(listed.sessions.length, 2);

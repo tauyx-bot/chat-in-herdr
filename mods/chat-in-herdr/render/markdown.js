@@ -20,6 +20,7 @@ export function mathParts(text) {
 }
 
 export function hasMath(text) {
+  if (!text.includes("$") && !text.includes("\\(") && !text.includes("\\[")) return false;
   return /\\\[|\\\(|\$\$/.test(text) || /(^|[^\\$])\$(?![\s$])[^\n$]+?(?<!\s)\$(?!\d)/.test(text);
 }
 

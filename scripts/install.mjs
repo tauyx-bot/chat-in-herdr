@@ -42,9 +42,18 @@ await writeFile(
 );
 await writeFile(join(stateDir, "last-backup.json"), JSON.stringify({ backupDir, stamp }, null, 2) + "\n", "utf8");
 
+// The Runtime goes first and main.js last: writing the mod hot-reloads an open
+// tab, which starts the new Runtime at once.
+await rm(runtimeRoot, { recursive: true, force: true });
+await mkdir(runtimeRoot, { recursive: true });
+await cp(join(dist, "packages"), join(runtimeRoot, "packages"), { recursive: true });
+await cp(join(dist, "build-info.json"), join(runtimeRoot, "build-info.json"));
+await cp(join(root, "package.json"), join(runtimeRoot, "package.json"));
+await cp(join(root, "node_modules"), join(runtimeRoot, "node_modules"), { recursive: true, dereference: true });
+
 await rm(installedMod, { recursive: true, force: true });
 await mkdir(installedMod, { recursive: true });
-await cp(join(root, "mods", "chat-in-herdr", "main.js"), join(installedMod, "main.js"));
+await cp(join(root, "mods", "chat-in-herdr", "transport.js"), join(installedMod, "transport.js"));
 await cp(join(root, "mods", "chat-in-herdr", "mod.json"), join(installedMod, "mod.json"));
 await cp(join(root, "mods", "chat-in-herdr", "render"), join(installedMod, "render"), { recursive: true });
 await cp(join(root, "mods", "chat-in-herdr", "icons"), join(installedMod, "icons"), { recursive: true });
@@ -57,13 +66,7 @@ const config = {
   buildId: buildInfo.buildId,
 };
 await writeFile(join(installedMod, "config.json"), JSON.stringify(config, null, 2) + "\n", "utf8");
-
-await rm(runtimeRoot, { recursive: true, force: true });
-await mkdir(runtimeRoot, { recursive: true });
-await cp(join(dist, "packages"), join(runtimeRoot, "packages"), { recursive: true });
-await cp(join(dist, "build-info.json"), join(runtimeRoot, "build-info.json"));
-await cp(join(root, "package.json"), join(runtimeRoot, "package.json"));
-await cp(join(root, "node_modules"), join(runtimeRoot, "node_modules"), { recursive: true, dereference: true });
+await cp(join(root, "mods", "chat-in-herdr", "main.js"), join(installedMod, "main.js"));
 
 // ---- pinned, unclosable tab for the Chat in Herdr pane -------------------
 // Herdr draws its tab strip with a mod (sheet-tabs, or a clone of it). We clone

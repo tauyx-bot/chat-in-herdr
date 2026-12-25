@@ -182,7 +182,18 @@ export class HistoryStore {
           .prepare("SELECT * FROM sessions WHERE machine_id = ? AND provider = ? ORDER BY ordinal")
           .all(machineId, provider) as any[])
       : (this.db.prepare("SELECT * FROM sessions WHERE machine_id = ? ORDER BY provider, ordinal").all(machineId) as any[]);
-    return rows.map((row) => ({
+    return rows.map((row) => this.toSession(row));
+  }
+
+  getSession(machineId: string, id: string, provider?: ProviderId): StoredSession | undefined {
+    const row = provider
+      ? this.db.prepare("SELECT * FROM sessions WHERE machine_id = ? AND provider = ? AND id = ?").get(machineId, provider, id)
+      : this.db.prepare("SELECT * FROM sessions WHERE machine_id = ? AND id = ? ORDER BY provider LIMIT 1").get(machineId, id);
+    return row ? this.toSession(row) : undefined;
+  }
+
+  private toSession(row: any): StoredSession {
+    return {
       machineId: row.machine_id,
       id: row.id,
       provider: row.provider,
@@ -197,7 +208,7 @@ export class HistoryStore {
       path: row.path ?? undefined,
       ordinal: row.ordinal,
       syncedAt: row.synced_at,
-    }));
+    };
   }
 
   setDraft(sessionKey: string, text: string): void {

@@ -10,7 +10,8 @@ export const LOG_DIR = "logs";
 
 export interface InstanceRecord {
   pid: number;
-  port: number;
+  /** Newline-delimited JSON over loopback TCP (see peers.ts). */
+  tcpPort: number;
   token: string;
   protocol: number;
   epoch: string;
@@ -63,7 +64,7 @@ export async function readInstanceRecord(stateDir: string): Promise<InstanceReco
     const value = JSON.parse(raw) as Partial<InstanceRecord>;
     if (
       typeof value.pid !== "number" ||
-      typeof value.port !== "number" ||
+      typeof value.tcpPort !== "number" ||
       typeof value.token !== "string" ||
       typeof value.protocol !== "number"
     ) {
@@ -152,7 +153,7 @@ export async function removeInstanceRecordIfOwned(stateDir: string, pid: number)
 }
 
 export function newInstanceRecord(
-  port: number,
+  tcpPort: number,
   token: string,
   runtimeId: string,
   epoch: string,
@@ -162,7 +163,7 @@ export function newInstanceRecord(
 ): InstanceRecord {
   return {
     pid: process.pid,
-    port,
+    tcpPort,
     token,
     protocol: PROTOCOL_VERSION,
     epoch,

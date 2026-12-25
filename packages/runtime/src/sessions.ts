@@ -30,6 +30,10 @@ interface LiveSession {
   queue: Array<{ text: string; attachments: Array<{ path?: string; data?: string; mimeType?: string; name?: string }> }>;
 }
 
+/** The timeline shows at most 12,000 characters of a tool's text; megabytes of output would only stall it. */
+const MAX_TOOL_TEXT = 16_000;
+const clipText = (value: string): string => (value.length > MAX_TOOL_TEXT ? value.slice(0, MAX_TOOL_TEXT) + "…" : value);
+
 export function sessionKey(machine: string, provider: ProviderId, id: string): string {
   return `${machine}:${provider}:${id}`;
 }
@@ -41,6 +45,7 @@ export class SessionManager {
   private readonly home: string | undefined;
   private readonly broadcast: (message: unknown) => void;
   private closing = false;
+  private readonly connecting = new Map<string, Promise<{ key: string; status: SessionStatus }>>();
 
   constructor(store: HistoryStore, home: string | undefined, broadcast: (message: unknown) => void) {
     this.store = store;
@@ -73,7 +78,7 @@ export class SessionManager {
   }
 
   private find(machine: string, provider: ProviderId, id: string): StoredSession | undefined {
-    return this.store.listSessions(machine, provider).find((session) => session.id === id);
+    return this.store.getSession(machine, id, provider);
   }
 
   private setStatus(live: LiveSession, status: SessionStatus, error?: string): void {
@@ -90,8 +95,18 @@ export class SessionManager {
     });
   }
 
-  async connect(machine: string, provider: ProviderId, id: string): Promise<{ key: string; status: SessionStatus }> {
+  /** Callers that overlap (sending while the model menu loads) share one agent launch. */
+  connect(machine: string, provider: ProviderId, id: string): Promise<{ key: string; status: SessionStatus }> {
     const key = sessionKey(machine, provider, id);
+    let running = this.connecting.get(key);
+    if (!running) {
+      running = this.launch(key, machine, provider, id).finally(() => this.connecting.delete(key));
+      this.connecting.set(key, running);
+    }
+    return running;
+  }
+
+  private async launch(key: string, machine: string, provider: ProviderId, id: string): Promise<{ key: string; status: SessionStatus }> {
     const existing = this.sessions.get(key);
     if (existing && existing.status !== "error") return { key, status: existing.status };
     if (existing) {
@@ -317,7 +332,7 @@ export class SessionManager {
             id,
             kind: "tool",
             name: String(event.name ?? "tool"),
-            text: typeof event.args === "string" ? event.args : JSON.stringify(event.args ?? {}),
+            text: clipText(typeof event.args === "string" ? event.args : JSON.stringify(event.args ?? {})),
             status: "running",
           },
         });
@@ -327,7 +342,7 @@ export class SessionManager {
         const id = String(event.callId ?? `tool-${randomUUID()}`);
         const started = live.toolsStarted.get(id);
         live.toolsStarted.delete(id);
-        const output = this.toolResultText(event.result);
+        const output = clipText(this.toolResultText(event.result));
         this.broadcast({
           t: "event",
           event: "session.item",
@@ -438,8 +453,8 @@ export class SessionManager {
     if (typeof item.exitCode === "number") out.exitCode = item.exitCode;
     if (type === "commandExecution") {
       out.name = "命令";
-      out.text = String(item.command ?? "");
-      if (typeof item.aggregatedOutput === "string" && item.aggregatedOutput) out.output = item.aggregatedOutput;
+      out.text = clipText(String(item.command ?? ""));
+      if (typeof item.aggregatedOutput === "string" && item.aggregatedOutput) out.output = clipText(item.aggregatedOutput);
       return out;
     }
     if (type === "fileChange") {
@@ -451,7 +466,7 @@ export class SessionManager {
     }
     if (type === "mcpToolCall") {
       out.name = String(item.tool ?? item.name ?? "MCP 工具");
-      out.text = JSON.stringify(item.arguments ?? {});
+      out.text = clipText(JSON.stringify(item.arguments ?? {}));
       if (item.error) {
         out.status = "error";
         out.output = JSON.stringify(item.error).slice(0, 4000);

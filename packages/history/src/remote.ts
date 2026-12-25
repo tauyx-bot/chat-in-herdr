@@ -3,6 +3,7 @@ import type { ProviderId } from "../../providers/src/types.js";
 import { applyCodexDesktopOrdering, projectFromCwd } from "./local.js";
 import type { HistorySession } from "./types.js";
 import type { PreviewItem } from "./preview.js";
+import type { Preview } from "./preview-cache.js";
 
 const REMOTE_CODEX_SCRIPT = `
 import sqlite3, os, json
@@ -66,9 +67,15 @@ const REMOTE_PREVIEW_SCRIPT = `
 import json, os, sys
 path = sys.argv[1]
 limit = int(sys.argv[2])
+known = sys.argv[3]
+rev = ''
 items = []
 try:
     size = os.path.getsize(path)
+    rev = str(size) + ':' + str(os.stat(path).st_mtime_ns)
+    if rev == known:
+        print(json.dumps({'rev': rev, 'unchanged': True}))
+        raise SystemExit(0)
     start = max(0, size - 4 * 1024 * 1024)
     with open(path, 'rb') as f:
         f.seek(start)
@@ -87,7 +94,7 @@ try:
                 parts.append(block['text'])
         return '\\n'.join(parts).strip()
     for line in text.split('\\n'):
-        if not line.strip():
+        if '"response_item"' not in line:
             continue
         try:
             rec = json.loads(line)
@@ -110,25 +117,32 @@ try:
 except Exception as e:
     print(json.dumps({'error': str(e)}))
     raise SystemExit(0)
-print(json.dumps({'items': items[-limit:]}))
+print(json.dumps({'rev': rev, 'items': items[-limit:]}))
 `;
+
+/** The script's answer; "unchanged" means the file still is what `cached` was read from. */
+function previewFrom(stdout: string, cached?: Preview): Preview {
+  const payload = JSON.parse(stdout) as { error?: string; rev?: string; unchanged?: boolean; items?: PreviewItem[] };
+  if (payload.error) throw new Error(payload.error);
+  if (payload.unchanged && cached) return cached;
+  return { rev: payload.rev ?? "", items: Array.isArray(payload.items) ? payload.items : [] };
+}
 
 export async function readRemoteCodexPreview(
   conn: CoreConnection,
   machine: string,
   path: string,
   limit = 120,
-): Promise<PreviewItem[]> {
+  cached?: Preview,
+): Promise<Preview> {
   const result = await conn.request<any>(
     "machine.exec",
-    { on: machine, argv: ["python3", "-c", REMOTE_PREVIEW_SCRIPT, path, String(limit)], timeout: 25 },
+    { on: machine, argv: ["python3", "-c", REMOTE_PREVIEW_SCRIPT, path, String(limit), cached?.rev ?? ""], timeout: 25 },
     35_000,
   );
   if (result?.code !== 0) throw new Error("remote preview read failed");
   const stdout = Buffer.from(result.stdout ?? "", "base64").toString("utf8");
-  const payload = JSON.parse(stdout) as { error?: string; items?: PreviewItem[] };
-  if (payload.error) throw new Error(payload.error);
-  return Array.isArray(payload.items) ? payload.items : [];
+  return previewFrom(stdout, cached);
 }
 
 const REMOTE_PI_HISTORY_SCRIPT = `
@@ -195,9 +209,13 @@ export async function readRemotePiHistory(conn: CoreConnection, machine: string)
 
 const REMOTE_PI_PREVIEW_SCRIPT = `
 import json, os, sys
-path = sys.argv[1]; limit = int(sys.argv[2]); items = []
+path = sys.argv[1]; limit = int(sys.argv[2]); known = sys.argv[3]; rev = ''; items = []
 try:
     size = os.path.getsize(path); start = max(0, size - 4 * 1024 * 1024)
+    rev = str(size) + ':' + str(os.stat(path).st_mtime_ns)
+    if rev == known:
+        print(json.dumps({'rev': rev, 'unchanged': True}))
+        raise SystemExit(0)
     with open(path, 'rb') as f:
         f.seek(start); text = f.read().decode('utf-8', 'replace')
     if start > 0 and '\\n' in text: text = text.split('\\n', 1)[1]
@@ -222,19 +240,17 @@ try:
                     items.append({'id': 'tl-' + str(len(items)), 'kind': 'tool', 'name': str(b.get('name') or 'tool'), 'text': json.dumps(b.get('arguments') or {})[:16000], 'status': 'completed'})
 except Exception as e:
     print(json.dumps({'error': str(e)})); raise SystemExit(0)
-print(json.dumps({'items': items[-limit:]}))
+print(json.dumps({'rev': rev, 'items': items[-limit:]}))
 `;
 
-export async function readRemotePiPreview(conn: CoreConnection, machine: string, path: string, limit = 120): Promise<PreviewItem[]> {
+export async function readRemotePiPreview(conn: CoreConnection, machine: string, path: string, limit = 120, cached?: Preview): Promise<Preview> {
   const result = await conn.request<any>(
     "machine.exec",
-    { on: machine, argv: ["python3", "-c", REMOTE_PI_PREVIEW_SCRIPT, path, String(limit)], timeout: 25 },
+    { on: machine, argv: ["python3", "-c", REMOTE_PI_PREVIEW_SCRIPT, path, String(limit), cached?.rev ?? ""], timeout: 25 },
     35_000,
   );
   if (result?.code !== 0) throw new Error("remote Pi preview read failed");
-  const payload = JSON.parse(Buffer.from(result.stdout ?? "", "base64").toString("utf8")) as { error?: string; items?: PreviewItem[] };
-  if (payload.error) throw new Error(payload.error);
-  return Array.isArray(payload.items) ? payload.items : [];
+  return previewFrom(Buffer.from(result.stdout ?? "", "base64").toString("utf8"), cached);
 }
 
 export async function listMachines(conn: CoreConnection): Promise<Array<{ name: string; label: string; state?: string }>> {

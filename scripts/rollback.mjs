@@ -20,13 +20,14 @@ async function exists(path) {
 const pointer = JSON.parse(await readFile(join(stateDir, "last-backup.json"), "utf8"));
 const backupDir = pointer.backupDir;
 const manifest = JSON.parse(await readFile(join(backupDir, "manifest.json"), "utf8"));
-await rm(installedMod, { recursive: true, force: true });
+// The Runtime first: restoring the mod hot-reloads an open tab, which starts it.
 await rm(runtimeRoot, { recursive: true, force: true });
-if (manifest.hadMod && (await exists(join(backupDir, "mod")))) {
-  await cp(join(backupDir, "mod"), installedMod, { recursive: true });
-}
 if (manifest.hadRuntime && (await exists(join(backupDir, "runtime")))) {
   await cp(join(backupDir, "runtime"), runtimeRoot, { recursive: true });
+}
+await rm(installedMod, { recursive: true, force: true });
+if (manifest.hadMod && (await exists(join(backupDir, "mod")))) {
+  await cp(join(backupDir, "mod"), installedMod, { recursive: true });
 }
 // Restore the tab strip layout edit made by the pinned-tab install, if any.
 try {

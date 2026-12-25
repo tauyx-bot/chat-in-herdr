@@ -228,7 +228,7 @@ function toolbar(view, cx) {
         view.permMenuOpen,
         (open, c) => {
           view.permMenuOpen = open;
-          c.notify();
+          view.changed();
         },
         chip("cip-perm-btn", permissionLabel(view.permission), {
           icon: "shield",
@@ -255,7 +255,7 @@ function toolbar(view, cx) {
         (open, c) => {
           view.modelMenuOpen = open;
           if (open && !view.models.length) view.loadModels(c);
-          c.notify();
+          view.changed();
         },
         chip("cip-model-btn", modelLabel(view), { chevron: true, active: false }),
         modelMenu(view),
@@ -270,7 +270,7 @@ function toolbar(view, cx) {
         view.thinkMenuOpen,
         (open, c) => {
           view.thinkMenuOpen = open;
-          c.notify();
+          view.changed();
         },
         chip("cip-think-btn", thinkingLabel(view.thinking), { chevron: true, active: false }),
         thinkingMenu(view),
