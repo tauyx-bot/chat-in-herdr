@@ -34,6 +34,17 @@ function messageOf(error) {
   return String(error?.message ?? error);
 }
 
+/** Plan2 §5.7: what happened, in a sentence — the raw text stays behind "详情". */
+function friendlyError(raw) {
+  const text = String(raw ?? "");
+  if (/not found|未安装|ENOENT|no such file/i.test(text)) return "这台机器上没有找到对应的 Agent";
+  if (/login|未登录|unauthorized|401|authentication/i.test(text)) return "Agent 需要登录，请在终端里登录后再试";
+  if (/unavailable|connect|ECONNREFUSED|timed out|连接/i.test(text)) return "连不上这台机器，历史仍可查看";
+  if (/not supported|未支持|不支持/i.test(text)) return "当前 Agent 不支持这个操作";
+  if (/HTTP|status|500|400|failed|错误|error/i.test(text)) return "出错了，已输入的内容已保留";
+  return text || "出错了";
+}
+
 function wait(cx, ms) {
   return new Promise((resolve) => cx.timer.after(ms, () => resolve()));
 }
@@ -602,6 +613,15 @@ export default class ChatInHerdr extends View {
           }
         })
         .catch(() => {});
+      this.request("pref.get", { key: "sidebarWidth" })
+        .then((out) => {
+          const width = Number(out?.value);
+          if (Number.isFinite(width) && width >= 220 && width <= 400) {
+            this.sidebarWidth = Math.round(width);
+            this.changed();
+          }
+        })
+        .catch(() => {});
       this.scheduleHistorySync();
       this.request("pref.get", { key: "appearance" })
         .then((out) => {
@@ -787,6 +807,10 @@ export default class ChatInHerdr extends View {
     this.previewLoading = !cached;
     this.newWhileAway = false;
     this.usage = null;
+    this.sidebarWidth = 272;
+    this.sidebarDragging = false;
+    this.narrow = false;
+    this.errorDetail = false;
     this.fileMenu = null;
     this.fileSeq = 0;
     this.progress = null;
@@ -1071,6 +1095,37 @@ export default class ChatInHerdr extends View {
     const next = text.slice(0, menu.start) + insert + text.slice(menu.start + 1 + menu.query.length);
     this.fileMenu = null;
     this.setComposer(next);
+    this.changed();
+  }
+
+  sidebarDragStart(cx) {
+    this.sidebarDragging = true;
+    this.changed();
+  }
+
+  sidebarDragMove(event, cx) {
+    if (!this.sidebarDragging) return;
+    const x = Number(event?.position?.x ?? 0) / uiScale();
+    const next = Math.max(220, Math.min(400, Math.round(x)));
+    if (next !== this.sidebarWidth) {
+      this.sidebarWidth = next;
+      this.changed();
+    }
+  }
+
+  sidebarDragEnd(cx) {
+    if (!this.sidebarDragging) return;
+    this.sidebarDragging = false;
+    this.request("pref.set", { key: "sidebarWidth", value: this.sidebarWidth }).catch(() => {});
+    this.changed();
+  }
+
+  addDroppedFiles(paths, cx) {
+    const key = this.selectedKey;
+    if (!key || !Array.isArray(paths) || !paths.length) return;
+    const next = [...(this.attachments || []), ...paths];
+    this.attachments = next;
+    this.attachmentDrafts = { ...this.attachmentDrafts, [key]: next };
     this.changed();
   }
 
@@ -1656,6 +1711,7 @@ export default class ChatInHerdr extends View {
       .border_b(1)
       .border_color(T.line1)
       .bg(T.bg)
+      .child(iconBtn("cip-sidebar-toggle", "panel", (c) => this.toggleSidebar(c), { color: T.ink3, box: 28, size: 15 }))
       .child(div().flex_1().min_w(0).whitespace_nowrap().truncate().text_size(F.body).line_height("22px").font_semibold().text_color(T.ink).child(title))
       .when(Boolean(statusNode), (el) => el.child(statusNode))
       .child(
@@ -1731,15 +1787,28 @@ export default class ChatInHerdr extends View {
       .when(Boolean(this.error), (el) =>
         el.child(
           h_flex().w_full().justify_center().child(
-            h_flex()
+            v_flex()
               .w_full()
               .max_w(COLUMN)
               .px(24)
               .pb(4)
-              .gap(6)
-              .items_center()
-              .child(icon("alert", 13, T.red))
-              .child(div().flex_1().min_w(0).text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.red).child(prose("cip-error", String(this.error), T.red))),
+              .gap(2)
+              .child(
+                h_flex()
+                  .gap(6)
+                  .items_center()
+                  .child(icon("alert", 13, T.red))
+                  .child(div().flex_1().min_w(0).text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.red).child(friendlyError(this.error)))
+                  .child(
+                    linkBtn("cip-error-detail", this.errorDetail ? "收起" : "详情", (c) => {
+                      this.errorDetail = !this.errorDetail;
+                      this.changed();
+                    }, T.ink3),
+                  ),
+              )
+              .when(Boolean(this.errorDetail), (child) =>
+                child.child(div().pl(19).text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink3).child(prose("cip-error-raw", String(this.error), T.ink3))),
+              ),
           ),
         ),
       )
@@ -1788,7 +1857,14 @@ export default class ChatInHerdr extends View {
       .min_h(0)
       .bg(T.bg)
       .text_color(T.ink)
-      .when(!this.sidebarCollapsed, (el) => el.child(this.sidebar))
+      .on_size_change((size, cx) => {
+        const narrow = size.width / uiScale() < 760;
+        if (narrow !== this.narrow) {
+          this.narrow = narrow;
+          this.changed();
+        }
+      })
+      .when(!this.sidebarCollapsed && !this.narrow, (el) => el.child(this.sidebar))
       .child(this.panel);
   }
 }

@@ -299,15 +299,30 @@ function errorBar(view, cx) {
 export function renderSidebar(view, cx) {
   return v_flex()
     .id("cip-sidebar")
-    .w(272)
+    .relative()
+    .w(Math.max(220, Math.min(400, Number(view.sidebarWidth) || 272)))
     .h_full()
     .min_h(0)
     .bg(T.sidebar)
     .border_r(1)
     .border_color(T.line1)
+    .on_window_mouse_move((e, c) => view.sidebarDragMove(e, c))
+    .on_window_mouse_up("left", (_e, c) => view.sidebarDragEnd(c))
     .child(topRow(view, cx))
     .child(agentSeg(view))
     .child(searchRow(view))
     .child(listArea(view, cx))
-    .when(view.state === "error", (el) => el.child(errorBar(view, cx)));
+    .when(view.state === "error", (el) => el.child(errorBar(view, cx)))
+    .child(
+      div()
+        .id("cip-sidebar-resize")
+        .absolute()
+        .right(0)
+        .top(0)
+        .bottom(0)
+        .w(5)
+        .cursor_pointer()
+        .hover((s) => s.bg(T.line2))
+        .on_mouse_down("left", (_e, c) => view.sidebarDragStart(c)),
+    );
 }

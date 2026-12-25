@@ -416,6 +416,7 @@ export function renderComposer(view, cx) {
     .on_action("cih_ask_7", (_e, c) => view.askPick(6, c))
     .on_action("cih_ask_8", (_e, c) => view.askPick(7, c))
     .on_action("cih_ask_9", (_e, c) => view.askPick(8, c))
+    .on_drop((event, c) => view.addDroppedFiles(event?.paths, c))
     .when(Boolean(fileMenu(view, cx)), (el) => el.child(fileMenu(view, cx)))
     .when(Boolean(queueRows(view, cx)), (el) => el.child(queueRows(view, cx)))
     .child(card)
