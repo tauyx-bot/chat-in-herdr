@@ -281,6 +281,20 @@ function toolbar(view, cx) {
       ),
     );
   }
+  if (view.usage && view.usage.limit > 0) {
+    const pct = Math.min(999, Math.round(((Number(view.usage.used) || 0) / Number(view.usage.limit)) * 100));
+    right.push(
+      h_flex()
+        .w(28)
+        .h(28)
+        .rounded_full()
+        .border_1()
+        .border_color(pct > 80 ? T.amber : T.line2)
+        .items_center()
+        .justify_center()
+        .child(div().text_size(9).line_height("12px").text_color(pct > 80 ? T.amber : T.ink3).child(`${pct}%`)),
+    );
+  }
   right.push(sendButton(view, cx));
   return h_flex()
     .w_full()

@@ -2,7 +2,7 @@
 // over one local Runtime (transport.js) that drives official agents via Herdr.
 import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex, InputState, TextareaState } from "gpui-base";
-import { appHome, checking, hc, pickFiles, pickFolder, readTextFile, terminals, window as herdrWindow } from "herdr";
+import { appHome, checking, hc, notify, pickFiles, pickFolder, readTextFile, terminals, window as herdrWindow } from "herdr";
 import { T, F, R, COLUMN, uiScale, applyTheme } from "./render/tokens.js";
 import { hasMath, mathParts, prose } from "./render/markdown.js";
 import { renderSidebar, AGENTS } from "./render/sidebar.js";
@@ -183,6 +183,10 @@ export default class ChatInHerdr extends View {
       { keystroke: "alt-enter", action: "cih_queue", context: "cih-empty > Input" },
       { keystroke: "up", action: "cih_recall_prev", context: "cih-empty > Input" },
       { keystroke: "down", action: "cih_recall_next", context: "cih-empty > Input" },
+      { keystroke: "ctrl-n", action: "cih_new_chat", context: "cih-root" },
+      { keystroke: "ctrl-k", action: "cih_focus_search", context: "cih-root" },
+      { keystroke: "ctrl-b", action: "cih_toggle_sidebar", context: "cih-root" },
+      { keystroke: "escape", action: "cih_escape", context: "cih-root" },
     ]);
     this.askInput.on("change", () => {
       const question = this.currentAskQuestion();
@@ -427,7 +431,9 @@ export default class ChatInHerdr extends View {
     if (msg.event === "session.summary") {
       const summary = msg.summary;
       if (summary && summary.key) {
+        const previous = this.summaries[summary.key];
         this.summaries = { ...this.summaries, [summary.key]: summary };
+        this.notifySummary(previous, summary);
         const status = phaseStatus(summary.phase);
         if (this.live[summary.key] !== status) this.live = { ...this.live, [summary.key]: status };
         if (summary.key === this.selectedKey && summary.phase !== "idle" && !this.stateByKey[summary.key]) this.openState(summary.key);
@@ -519,6 +525,7 @@ export default class ChatInHerdr extends View {
       if (state.settings.permission) this.permission = state.settings.permission;
     }
     if (state.progress) this.plan = { explanation: "", steps: state.progress };
+    this.usage = state.usage ?? null;
     if ((state.phase === "idle" || state.phase === "working") && !this.models.length && state.items.length) this.loadModels(this.viewCx);
   }
 
@@ -776,8 +783,15 @@ export default class ChatInHerdr extends View {
     this.planExpanded = false;
     this.previewLoading = !cached;
     this.newWhileAway = false;
+    this.usage = null;
+    this.sidebarCollapsed = false;
+    this.stopArmedAt = 0;
+    this.escHint = "";
     this.pageMore = true;
     this.pageBusy = false;
+    this.usage = null;
+    this.stopArmedAt = 0;
+    this.escHint = "";
     this.recall = null;
     const remembered = this.scrollMemory[key];
     if (remembered && !remembered.sticky) {
@@ -981,6 +995,55 @@ export default class ChatInHerdr extends View {
   editQueued(id, text, cx) {
     this.setComposer(text);
     this.queueAction("remove", id, undefined, cx);
+  }
+
+  notifySummary(previous, summary) {
+    const w = herdrWindow ? herdrWindow() : null;
+    const away = Boolean(w) && (w.visible === false || w.active === false);
+    if (!away) return;
+    const session = this.sessions.find((entry) => this.keyOf(entry) === summary.key);
+    const title = session ? String(session.title || "对话") : "对话";
+    if (summary.asks > 0 && (!previous || previous.asks === 0)) {
+      try {
+        notify({ title: "需要你处理", body: title, level: "warning" });
+      } catch {}
+    } else if (previous && previous.phase === "working" && summary.phase !== "working" && summary.phase !== "error") {
+      try {
+        notify({ title: "回复完成", body: title, level: "info" });
+      } catch {}
+    }
+  }
+
+  toggleSidebar(cx) {
+    this.sidebarCollapsed = !this.sidebarCollapsed;
+    this.changed();
+  }
+
+  handleEscape(cx) {
+    if (this.permConfirm) {
+      this.permConfirm = null;
+      this.changed();
+      return;
+    }
+    const working = this.live[this.selectedKey] === "working";
+    if (!working) return;
+    const now = Date.now();
+    if (this.stopArmedAt && now - this.stopArmedAt < 2500) {
+      this.stopArmedAt = 0;
+      this.escHint = "";
+      this.stopSelected(cx);
+      return;
+    }
+    this.stopArmedAt = now;
+    this.escHint = "再按一次停止";
+    this.changed();
+    this.viewCx.timer.after(2500, () => {
+      if (this.stopArmedAt && Date.now() - this.stopArmedAt >= 2500) {
+        this.stopArmedAt = 0;
+        this.escHint = "";
+        this.changed();
+      }
+    });
   }
 
   composerContext() {
@@ -1580,6 +1643,19 @@ export default class ChatInHerdr extends View {
           ),
         ),
       )
+      .when(Boolean(this.escHint), (el) =>
+        el.child(
+          h_flex().w_full().justify_center().child(
+            h_flex()
+              .w_full()
+              .max_w(COLUMN)
+              .px(24)
+              .pb(4)
+              .items_center()
+              .child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink3).child(String(this.escHint))),
+          ),
+        ),
+      )
       .when(Boolean(this.reconnectHint), (el) =>
         el.child(
           h_flex().w_full().justify_center().child(
@@ -1603,11 +1679,16 @@ export default class ChatInHerdr extends View {
     applyTheme(this.appearance);
     return h_flex()
       .id("chat-in-herdr")
+      .key_context("cih-root")
+      .on_action("cih_toggle_sidebar", (_e, c) => this.toggleSidebar(c))
+      .on_action("cih_new_chat", (_e, c) => this.newSession(null, c))
+      .on_action("cih_focus_search", () => this.search.focus())
+      .on_action("cih_escape", (_e, c) => this.handleEscape(c))
       .size_full()
       .min_h(0)
       .bg(T.bg)
       .text_color(T.ink)
-      .child(this.sidebar)
+      .when(!this.sidebarCollapsed, (el) => el.child(this.sidebar))
       .child(this.panel);
   }
 }

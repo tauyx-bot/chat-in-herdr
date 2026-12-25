@@ -121,6 +121,13 @@ export class CodexAdapter implements AgentAdapter {
         this.rememberItem(params?.item);
         this.emit({ type: "item-completed", item: params?.item ?? null });
         return;
+      case "thread/tokenUsage/updated": {
+        const usage = params?.tokenUsage ?? params?.usage ?? params ?? {};
+        const used = Number(usage?.total?.totalTokens ?? usage?.last?.totalTokens ?? usage?.totalTokens);
+        const limit = Number(usage?.modelContextWindow ?? params?.modelContextWindow ?? usage?.total?.modelContextWindow);
+        if (Number.isFinite(used) && Number.isFinite(limit) && limit > 0) this.emit({ type: "usage", used, limit });
+        return;
+      }
       case "error":
         this.emit({ type: "error", message: String(params?.message ?? params?.error ?? "agent error"), raw: params });
         return;

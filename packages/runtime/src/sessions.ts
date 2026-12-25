@@ -51,6 +51,8 @@ export class SessionManager {
   private readonly connecting = new Map<string, Promise<{ key: string; status: SessionStatus }>>();
 
   private readonly sentClients = new Map<string, number>();
+  private readonly releaseTimers = new Map<string, NodeJS.Timeout>();
+  private readonly releaseMs = Number(process.env.CHAT_IN_HERDR_AGENT_IDLE_MS ?? 15 * 60_000) || 15 * 60_000;
 
   constructor(store: HistoryStore, home: string | undefined, broadcast: (message: unknown) => void, private readonly state: SessionStateStore) {
     this.store = store;
@@ -91,6 +93,40 @@ export class SessionManager {
     return this.store.getSession(machine, id, provider);
   }
 
+  private cancelRelease(key: string): void {
+    const timer = this.releaseTimers.get(key);
+    if (timer) {
+      clearTimeout(timer);
+      this.releaseTimers.delete(key);
+    }
+  }
+
+  private armRelease(key: string, ms: number): void {
+    this.cancelRelease(key);
+    if (!(ms > 0)) return;
+    const timer = setTimeout(() => {
+      this.releaseTimers.delete(key);
+      void this.releaseIdle(key);
+    }, ms);
+    timer.unref?.();
+    this.releaseTimers.set(key, timer);
+  }
+
+  /** An idle agent process is let go; history stays, the next send connects again. */
+  private async releaseIdle(key: string): Promise<void> {
+    const live = this.sessions.get(key);
+    if (!live) return;
+    if (live.status !== "connected" || live.pendingAsks > 0 || live.queue.length > 0) return;
+    this.sessions.delete(key);
+    await live.adapter.close().catch(() => {});
+    this.broadcast({ t: "event", event: "session.status", key, status: "idle" });
+  }
+
+  /** Wakes the state store's patch delivery for a change made outside the event switch. */
+  private stateChanged(key: string): void {
+    this.broadcast({ t: "event", event: "session.state", key });
+  }
+
   private setStatus(live: LiveSession, status: SessionStatus, error?: string): void {
     live.status = status;
     this.broadcast({
@@ -103,6 +139,8 @@ export class SessionManager {
       status,
       ...(error ? { error } : {}),
     });
+    if (status === "connected") this.armRelease(live.key, this.releaseMs);
+    else this.cancelRelease(live.key);
   }
 
   /** Callers that overlap (sending while the model menu loads) share one agent launch. */
@@ -440,6 +478,7 @@ export class SessionManager {
       }
       case "ask":
         live.pendingAsks += 1;
+        this.cancelRelease(live.key);
         this.broadcast({
           t: "event",
           event: "session.ask",
@@ -452,6 +491,7 @@ export class SessionManager {
         return;
       case "ask-resolved":
         live.pendingAsks = Math.max(0, live.pendingAsks - 1);
+        if (live.pendingAsks === 0 && live.status === "connected") this.armRelease(live.key, this.releaseMs);
         this.broadcast({
           t: "event",
           event: "session.ask-resolved",
@@ -468,6 +508,17 @@ export class SessionManager {
           steps: Array.isArray(event.steps) ? event.steps : [],
         });
         return;
+      case "usage": {
+        const used = Number(event.used);
+        const limit = Number(event.limit);
+        if (!Number.isFinite(used) || !Number.isFinite(limit) || limit <= 0) return;
+        this.state.patch(live.key, (state, ops) => {
+          state.usage = { used, limit };
+          ops.push({ op: "set", field: "usage", value: state.usage });
+        });
+        this.stateChanged(live.key);
+        return;
+      }
       case "error":
         this.setStatus(live, "error", String(event.message ?? "Agent error"));
         return;
@@ -597,6 +648,7 @@ export class SessionManager {
       state.settings = { ...state.settings, ...patch };
       ops.push({ op: "set", field: "settings", value: state.settings });
     });
+    this.stateChanged(key);
   }
 
   /** Anything that would be hurt by the Runtime exiting (or an agent being released) right now. */
@@ -735,6 +787,8 @@ export class SessionManager {
   async close(): Promise<void> {
     if (this.closing) return;
     this.closing = true;
+    for (const timer of this.releaseTimers.values()) clearTimeout(timer);
+    this.releaseTimers.clear();
     for (const live of this.sessions.values()) {
       await live.adapter.close().catch(() => {});
     }
