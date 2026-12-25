@@ -1,8 +1,12 @@
 import { randomUUID } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { JsonRpcClient } from "./jsonrpc.js";
 import type {
   AgentAdapter,
   AgentAnswer,
+  AgentAttachment,
   AgentEvent,
   AgentModel,
   Capabilities,
@@ -156,13 +160,26 @@ export class CodexAdapter implements AgentAdapter {
     return { sessionId: id };
   }
 
-  async send(text: string): Promise<{ accepted: true; turnId?: string | null }> {
+  async send(text: string, attachments: AgentAttachment[] = []): Promise<{ accepted: true; turnId?: string | null }> {
     if (!this.threadId) throw new Error("no Codex thread is open");
+    const input: Array<Record<string, unknown>> = [{ type: "text", text }];
+    for (const attachment of attachments) {
+      if (attachment.kind !== "image") continue;
+      let path = attachment.path;
+      if (!path && attachment.data) {
+        const dir = join(tmpdir(), "chat-in-herdr-images");
+        mkdirSync(dir, { recursive: true });
+        const ext = attachment.mimeType === "image/jpeg" ? "jpg" : attachment.mimeType === "image/webp" ? "webp" : "png";
+        path = join(dir, `${randomUUID()}.${ext}`);
+        writeFileSync(path, Buffer.from(attachment.data, "base64"));
+      }
+      if (path) input.push({ type: "localImage", path });
+    }
     const result: any = await this.rpc.request(
       "turn/start",
       {
         threadId: this.threadId,
-        input: [{ type: "text", text }],
+        input,
         clientUserMessageId: randomUUID(),
       },
       60_000,

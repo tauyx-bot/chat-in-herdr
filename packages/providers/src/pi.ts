@@ -2,6 +2,7 @@ import { RpcError } from "./jsonrpc.js";
 import type {
   AgentAdapter,
   AgentAnswer,
+  AgentAttachment,
   AgentEvent,
   AgentModel,
   Capabilities,
@@ -169,10 +170,13 @@ export class PiAdapter implements AgentAdapter {
     return { sessionId: this.sessionFile ?? "current" };
   }
 
-  async send(text: string): Promise<{ accepted: true }> {
+  async send(text: string, attachments: AgentAttachment[] = []): Promise<{ accepted: true }> {
     // Pi's prompt response may arrive only when the run is complete. Dispatch without
     // blocking; completion/failure is reported through the event stream.
-    void this.request("prompt", { message: text }, 0)
+    const images = attachments
+      .filter((attachment) => attachment.kind === "image" && attachment.data && attachment.mimeType)
+      .map((attachment) => ({ type: "image", data: attachment.data, mimeType: attachment.mimeType }));
+    void this.request("prompt", { message: text, ...(images.length ? { images } : {}) }, 0)
       .then((data) => this.emit({ type: "prompt-accepted", data }))
       .catch((error) => this.emit({ type: "error", message: error instanceof Error ? error.message : String(error) }));
     return { accepted: true };

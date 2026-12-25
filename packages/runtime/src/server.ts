@@ -317,11 +317,21 @@ export class RuntimeServer {
         const provider = typeof request.provider === "string" ? (request.provider as ProviderId) : null;
         const sessionId = typeof request.sessionId === "string" ? request.sessionId : "";
         const text = typeof request.text === "string" ? request.text : "";
-        if (!provider || !sessionId || !text.trim()) {
+        const attachments = Array.isArray(request.attachments)
+          ? request.attachments
+              .filter((item): item is Record<string, unknown> => typeof item === "object" && item !== null)
+              .map((item) => ({
+                path: typeof item.path === "string" ? item.path : undefined,
+                data: typeof item.data === "string" ? item.data : undefined,
+                mimeType: typeof item.mimeType === "string" ? item.mimeType : undefined,
+                name: typeof item.name === "string" ? item.name : undefined,
+              }))
+          : [];
+        if (!provider || !sessionId || (!text.trim() && !attachments.length)) {
           fail("invalid_params", "session.send needs provider, id and text");
           return;
         }
-        reply(await this.sessions.send(machine, provider, sessionId, text));
+        reply(await this.sessions.send(machine, provider, sessionId, text, attachments));
         return;
       }
       case "session.answer": {

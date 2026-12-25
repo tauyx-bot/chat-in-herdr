@@ -80,12 +80,20 @@ export interface AgentModel {
   defaultReasoning?: string | null;
 }
 
+export interface AgentAttachment {
+  kind: "image";
+  path?: string;
+  data?: string;
+  mimeType?: string;
+  name?: string;
+}
+
 export interface AgentAdapter {
   readonly provider: ProviderId;
   onEvent(listener: (event: AgentEvent) => void): () => void;
   listSessions(limit?: number): Promise<SessionSummary[]>;
   openSession(sessionId?: string, cwd?: string): Promise<{ sessionId: string }>;
-  send(text: string): Promise<{ accepted: true; turnId?: string | null }>;
+  send(text: string, attachments?: AgentAttachment[]): Promise<{ accepted: true; turnId?: string | null }>;
   interrupt(): Promise<void>;
   answer?(requestId: string, answer: AgentAnswer): Promise<void>;
   listModels?(): Promise<AgentModel[]>;

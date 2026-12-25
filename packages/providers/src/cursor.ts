@@ -1,5 +1,5 @@
 import { JsonRpcClient } from "./jsonrpc.js";
-import type { AgentAdapter, AgentAnswer, AgentEvent, Capabilities, LineTransport, SessionSummary } from "./types.js";
+import type { AgentAdapter, AgentAnswer, AgentAttachment, AgentEvent, Capabilities, LineTransport, SessionSummary } from "./types.js";
 
 export interface CursorOptions {
   transport: LineTransport;
@@ -147,11 +147,17 @@ export class CursorAdapter implements AgentAdapter {
     return { sessionId: id };
   }
 
-  async send(text: string): Promise<{ accepted: true }> {
+  async send(text: string, attachments: AgentAttachment[] = []): Promise<{ accepted: true }> {
     if (!this.sessionId) throw new Error("no Cursor session is open");
+    const prompt: Array<Record<string, unknown>> = [{ type: "text", text }];
+    for (const attachment of attachments) {
+      if (attachment.kind === "image" && attachment.data && attachment.mimeType) {
+        prompt.push({ type: "image", data: attachment.data, mimeType: attachment.mimeType });
+      }
+    }
     // session/prompt's reply means the turn finished; completion is emitted on resolve.
     void this.rpc
-      .request("session/prompt", { sessionId: this.sessionId, prompt: [{ type: "text", text }] }, 0)
+      .request("session/prompt", { sessionId: this.sessionId, prompt }, 0)
       .then((data) => this.emit({ type: "turn-completed", data }))
       .catch((error) => this.emit({ type: "error", message: error instanceof Error ? error.message : String(error) }));
     return { accepted: true };

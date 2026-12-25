@@ -196,3 +196,46 @@ test("Codex goal calls and turn/plan/updated map to native protocol and plan eve
   assert.equal(plan.steps[1].status, "inProgress");
   await adapter.close();
 });
+
+test("image attachments map to each provider's native prompt block", async () => {
+  const codexTransport = new FakeTransport();
+  codexTransport.onSent = (m) => {
+    if (m.method === "initialize") codexTransport.reply(m.id, { userAgent: "codex/0.180.0" });
+    else if (m.method === "thread/start") codexTransport.reply(m.id, { thread: { id: "th1" } });
+    else codexTransport.reply(m.id, { turn: { id: "turn1" } });
+  };
+  const codex = await CodexAdapter.start({ transport: codexTransport, cwd: "/work" });
+  await codex.openSession();
+  await codex.send("look", [{ kind: "image", path: "C:/tmp/a.png" }]);
+  assert.deepEqual(codexTransport.sent.find((m) => m.method === "turn/start")?.params.input, [
+    { type: "text", text: "look" },
+    { type: "localImage", path: "C:/tmp/a.png" },
+  ]);
+  await codex.close();
+
+  const piTransport = new FakeTransport();
+  piTransport.onSent = (m) => {
+    if (m.type === "get_state")
+      queueMicrotask(() => piTransport.receive({ id: m.id, type: "response", command: "get_state", success: true, data: {} }));
+  };
+  const pi = await PiAdapter.start({ transport: piTransport, cwd: "/work" });
+  await pi.send("look", [{ kind: "image", data: "AAAA", mimeType: "image/png" }]);
+  assert.deepEqual(piTransport.sent.find((m) => m.type === "prompt")?.images, [
+    { type: "image", data: "AAAA", mimeType: "image/png" },
+  ]);
+  await pi.close();
+
+  const cursorTransport = new FakeTransport();
+  cursorTransport.onSent = (m) => {
+    if (m.method === "initialize") cursorTransport.reply(m.id, { protocolVersion: 1 });
+    else if (m.method === "session/new") cursorTransport.reply(m.id, { sessionId: "s1" });
+  };
+  const cursor = await CursorAdapter.start({ transport: cursorTransport, cwd: "/work" });
+  await cursor.openSession();
+  await cursor.send("look", [{ kind: "image", data: "AAAA", mimeType: "image/png" }]);
+  assert.deepEqual(cursorTransport.sent.find((m) => m.method === "session/prompt")?.params.prompt, [
+    { type: "text", text: "look" },
+    { type: "image", data: "AAAA", mimeType: "image/png" },
+  ]);
+  await cursor.close();
+});

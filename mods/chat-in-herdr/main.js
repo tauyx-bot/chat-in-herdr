@@ -4,7 +4,7 @@ import { Buffer } from "buffer";
 import { WebSocket } from "websocket";
 import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, TextView } from "gpui-base";
-import { appHome, hc, readTextFile, theme } from "herdr";
+import { appHome, hc, pickFiles, readTextFile, theme } from "herdr";
 
 const MOD = "chat-in-herdr";
 const PROTOCOL = 1;
@@ -64,6 +64,10 @@ function normalizeInk(color) {
   return /^#[0-9a-f]{6}$/i.test(value) ? value.toLowerCase() : "#222222";
 }
 
+function fileName(path) {
+  return String(path || "").split(/[\\/]/).pop() || "文件";
+}
+
 function mathParts(text) {
   const parts = [];
   let start = 0;
@@ -118,6 +122,8 @@ export default class ChatInHerdr extends View {
     this.askIndex = 0;
     this.askAnswers = {};
     this.askCustom = {};
+    this.attachments = [];
+    this.attachmentDrafts = {};
     this.models = [];
     this.modelId = null;
     this.thinking = null;
@@ -250,6 +256,7 @@ export default class ChatInHerdr extends View {
       this.askAnswers = {};
       this.askCustom = {};
       this.askInput.set_value("");
+    this.attachments = this.attachmentDrafts[key] ? [...this.attachmentDrafts[key]] : [];
       cx.notify();
       return;
     }
@@ -542,7 +549,8 @@ export default class ChatInHerdr extends View {
   send(cx) {
     if (!this.selected || !this.ws || this.sending) return;
     const text = this.composer.value().trim();
-    if (!text) return;
+    const attachments = (this.attachments || []).map((path) => ({ path }));
+    if (!text && !attachments.length) return;
     const session = this.selected;
     const key = this.selectedKey;
     this.sending = true;
@@ -550,11 +558,19 @@ export default class ChatInHerdr extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        await this.request("session.send", { machine: "local", provider: session.provider, sessionId: session.id, text });
+        await this.request("session.send", {
+          machine: "local",
+          provider: session.provider,
+          sessionId: session.id,
+          text,
+          attachments,
+        });
         this.settingDraft = true;
         this.composer.set_value("");
         this.settingDraft = false;
         this.drafts[key] = "";
+        this.attachments = [];
+        this.attachmentDrafts[key] = [];
         await this.request("draft.set", { key, text: "" }).catch(() => {});
       } catch (error) {
         this.error = messageOf(error);
@@ -562,6 +578,32 @@ export default class ChatInHerdr extends View {
       this.sending = false;
       cx.notify();
     });
+  }
+
+  pickAttachments(cx) {
+    if (!this.selected) return;
+    const key = this.selectedKey;
+    cx.spawn(async (cx) => {
+      try {
+        const paths = await pickFiles({ prompt: "选择图片附件", multiple: true });
+        if (!paths || !paths.length || this.selectedKey !== key) return;
+        const next = [...(this.attachments || []), ...paths];
+        this.attachments = next;
+        this.attachmentDrafts[key] = next;
+        cx.notify();
+      } catch (error) {
+        this.error = messageOf(error);
+        cx.notify();
+      }
+    });
+  }
+
+  removeAttachment(index, cx) {
+    const key = this.selectedKey;
+    const next = (this.attachments || []).filter((_, i) => i !== index);
+    this.attachments = next;
+    this.attachmentDrafts[key] = next;
+    cx.notify();
   }
 
   answerAsk(answer, cx) {
@@ -1049,7 +1091,8 @@ export default class ChatInHerdr extends View {
             .text_color(light ? "#0f1115" : "#eef2f7")
             .text_size(14)
             .min_w(0)
-            .child(this.richText(item, t)),
+            .child(this.richText(item, t))
+            .when(Boolean(item.images), (el) => el.child(div().pt(4).text_size(11).text_color(t.muted).child(`图片 ${item.images} 张`))),
         );
     }
     if (item.kind === "thinking") {
@@ -1203,6 +1246,29 @@ export default class ChatInHerdr extends View {
               .border_color(t.border)
               .bg(t.popover)
               .child(Input.new(this.composer).min_h(40).text_size(14).line_height("22px"))
+              .when(this.attachments.length > 0, (el) =>
+                el.child(
+                  h_flex()
+                    .gap(6)
+                    .flex_wrap()
+                    .children(
+                      this.attachments.map((path, index) =>
+                        h_flex()
+                          .id(`cip-att-${index}`)
+                          .h(22)
+                          .px(7)
+                          .gap(4)
+                          .items_center()
+                          .rounded(6)
+                          .bg(t.raised)
+                          .text_size(11)
+                          .cursor_pointer()
+                          .on_click(() => this.removeAttachment(index, cx))
+                          .child(`${fileName(path)} ×`),
+                      ),
+                    ),
+                ),
+              )
               .when(this.modelMenu, (el) =>
                 el.child(
                   v_flex()
@@ -1228,6 +1294,7 @@ export default class ChatInHerdr extends View {
                 h_flex()
                   .gap(6)
                   .items_center()
+                  .child(this.button("cip-attach-btn", "＋", () => this.pickAttachments(cx), false, t))
                   .child(
                     this.button(
                       "cip-model-btn",

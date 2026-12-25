@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { basename, extname } from "node:path";
 import { CoreConnection } from "../../core-client/src/index.js";
 import {
   CodexAdapter,
@@ -7,6 +9,7 @@ import {
   launchAgent,
   type AgentAdapter,
   type AgentAnswer,
+  type AgentAttachment,
   type AgentEvent,
   type ProviderId,
 } from "../../providers/src/index.js";
@@ -225,20 +228,39 @@ export class SessionManager {
     }
   }
 
-  async send(machine: string, provider: ProviderId, id: string, text: string): Promise<{ accepted: true }> {
+  async send(
+    machine: string,
+    provider: ProviderId,
+    id: string,
+    text: string,
+    attachments: Array<{ path?: string; data?: string; mimeType?: string; name?: string }> = [],
+  ): Promise<{ accepted: true }> {
     const key = sessionKey(machine, provider, id);
     if (!this.sessions.has(key) || this.sessions.get(key)!.status === "error") {
       await this.connect(machine, provider, id);
     }
     const live = this.sessions.get(key)!;
+    if (attachments.length && machine !== "local") throw new Error("Remote attachments are not supported yet");
+    const resolved: AgentAttachment[] = attachments.map((attachment) => {
+      const path = typeof attachment.path === "string" && attachment.path ? attachment.path : undefined;
+      const name = attachment.name ?? (path ? basename(path) : "image");
+      let mimeType = attachment.mimeType;
+      if (!mimeType && path) {
+        const ext = extname(path).toLowerCase();
+        mimeType = ext === ".jpg" || ext === ".jpeg" ? "image/jpeg" : ext === ".webp" ? "image/webp" : ext === ".gif" ? "image/gif" : "image/png";
+      }
+      let data = attachment.data;
+      if (!data && path && provider !== "codex") data = readFileSync(path).toString("base64");
+      return { kind: "image" as const, ...(path && provider === "codex" ? { path } : {}), ...(data ? { data } : {}), ...(mimeType ? { mimeType } : {}), name };
+    });
     this.broadcast({
       t: "event",
       event: "session.item",
       key,
-      item: { id: `u-${randomUUID()}`, kind: "user", text },
+      item: { id: `u-${randomUUID()}`, kind: "user", text, images: resolved.length },
     });
     live.activeAssistantId = null;
-    await live.adapter.send(text);
+    await live.adapter.send(text, resolved);
     return { accepted: true };
   }
 
