@@ -13,74 +13,13 @@ import { icon, iconBtn, linkBtn, menuShell, menuItem, popover, dot } from "./ren
 import { renderGallery } from "./render/components.js";
 import { Timeline } from "./render/vlist.js";
 import { openLink } from "./transport.js";
+import { applyOps, phaseStatus, sessionLiveKey, friendlyError, messageOf, parseJson, wait, stateDirFromHome } from "./store.js";
+import { readConfig, readRecord as readRecordFile, connectRuntime, stopOwnRuntime as stopRuntimeProcess } from "./connection.js";
 
 const MOD = "chat-in-herdr";
 const PROTOCOL = 2;
 const PREVIEWS_KEPT = 40;
 const PREFETCH = 4; // sessions at the top of the list read ahead of a click
-
-function stateDirFromHome() {
-  return appHome().replace(/([\\/])herdr-app[\\/]?$/, "$1chat-in-herdr");
-}
-
-function parseJson(text) {
-  try {
-    return text ? JSON.parse(text) : null;
-  } catch {
-    return null;
-  }
-}
-
-function messageOf(error) {
-  return String(error?.message ?? error);
-}
-
-/** Plan2 §5.7: what happened, in a sentence — the raw text stays behind "详情". */
-function friendlyError(raw) {
-  const text = String(raw ?? "");
-  if (/not found|未安装|ENOENT|no such file/i.test(text)) return "这台机器上没有找到对应的 Agent";
-  if (/login|未登录|unauthorized|401|authentication/i.test(text)) return "Agent 需要登录，请在终端里登录后再试";
-  if (/unavailable|connect|ECONNREFUSED|timed out|连接/i.test(text)) return "连不上这台机器，历史仍可查看";
-  if (/not supported|未支持|不支持/i.test(text)) return "当前 Agent 不支持这个操作";
-  if (/HTTP|status|500|400|failed|错误|error/i.test(text)) return "出错了，已输入的内容已保留";
-  return text || "出错了";
-}
-
-function wait(cx, ms) {
-  return new Promise((resolve) => cx.timer.after(ms, () => resolve()));
-}
-
-function sessionLiveKey(provider, id, machine) {
-  return `${machine || "local"}:${provider}:${id}`;
-}
-
-/** Runtime session phase → the status the existing widgets understand. */
-function phaseStatus(phase) {
-  if (phase === "working") return "working";
-  if (phase === "starting") return "connecting";
-  if (phase === "error") return "error";
-  return "connected";
-}
-
-/** Applies a session.patch's ops on a local copy of the snapshot. */
-function applyOps(state, ops) {
-  const next = { ...state, items: [...(state.items || [])], asks: [...(state.asks || [])], queue: [...(state.queue || [])] };
-  for (const op of ops) {
-    if (op.op === "set") next[op.field] = op.value;
-    else if (op.op === "upsert") {
-      const index = next.items.findIndex((item) => item.id === op.item.id);
-      if (index >= 0) next.items[index] = { ...next.items[index], ...op.item };
-      else next.items.push(op.item);
-    } else if (op.op === "append") {
-      const index = next.items.findIndex((item) => item.id === op.id);
-      if (index >= 0) next.items[index] = { ...next.items[index], text: String(next.items[index].text ?? "") + op.text };
-    } else if (op.op === "remove") next.items = next.items.filter((item) => item.id !== op.id);
-    else if (op.op === "asks") next.asks = [...op.list];
-    else if (op.op === "queue") next.queue = [...op.list];
-  }
-  next.rev = state.rev + 1;
-  return next;
-}
 
 /**
  * A retained child view: Herdr re-runs its render only when it is notified, so
@@ -302,65 +241,19 @@ export default class ChatInHerdr extends View {
   }
 
   async config() {
-    const cfg = parseJson(await readTextFile(`${appHome()}/mods/${MOD}/config.json`)) ?? {};
-    return {
-      stateDir: cfg.stateDir || stateDirFromHome(),
-      node: cfg.node || "node",
-      runtime: cfg.runtime || `${appHome()}/mods/${MOD}/runtime/main.js`,
-      name: cfg.runtimeName || "chat-in-herdr-runtime",
-      buildId: cfg.buildId || null,
-    };
+    return readConfig({ appHome, readTextFile, mod: MOD });
   }
 
   async readRecord(stateDir) {
-    return parseJson(await readTextFile(`${stateDir}/runtime.json`));
+    return readRecordFile(stateDir, readTextFile);
   }
 
   async connect(record, expectedBuildId) {
-    // A Runtime from before the TCP link: replace it, as with any other old build.
-    if (!record.tcpPort) throw Object.assign(new Error("Runtime 版本过期"), { stale: true });
-    const ws = await openLink(record.tcpPort);
-    await ws.send({ t: "hello", v: PROTOCOL, token: record.token, client: "mod" });
-    const welcome = parseJson((await ws.next())?.[0]);
-    if (!welcome || welcome.t !== "welcome") {
-      ws.close();
-      // An older Runtime closes the link on a newer hello: that is a version we must replace.
-      if (expectedBuildId && record.buildId && record.buildId !== expectedBuildId) {
-        const error = new Error("Runtime 版本过期");
-        error.stale = true;
-        throw error;
-      }
-      throw new Error("Runtime 拒绝了连接");
-    }
-    if (welcome.ok === false) {
-      ws.close();
-      const error = new Error("协议不兼容，请重新安装");
-      error.protocol = true;
-      throw error;
-    }
-    if (expectedBuildId && welcome.buildId !== expectedBuildId) {
-      ws.close();
-      const error = new Error("Runtime 版本过期");
-      error.stale = true;
-      throw error;
-    }
-    return { ws, welcome };
+    return connectRuntime({ record, expectedBuildId, protocol: PROTOCOL, openLink });
   }
 
   async stopOwnRuntime(cfg) {
-    try {
-      const list = terminals();
-      for (const terminal of list) {
-        if (terminal?.name !== cfg.name || terminal?.state !== "live") continue;
-        const argv = Array.isArray(terminal.argv) ? terminal.argv : [];
-        const ours = argv.some((value) => {
-          const text = String(value).replace(/\\/g, "/").toLowerCase();
-          return text.includes("chat-in-herdr") && /packages\/runtime\/src\/main\.js$/.test(text);
-        });
-        if (argv.length && !ours) continue;
-        await hc(["kill", terminal.address]).catch(() => {});
-      }
-    } catch {}
+    return stopRuntimeProcess(cfg, { terminals, hc });
   }
 
   closeLink() {

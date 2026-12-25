@@ -53,8 +53,9 @@ await cp(join(root, "node_modules"), join(runtimeRoot, "node_modules"), { recurs
 
 await rm(installedMod, { recursive: true, force: true });
 await mkdir(installedMod, { recursive: true });
-await cp(join(root, "mods", "chat-in-herdr", "transport.js"), join(installedMod, "transport.js"));
-await cp(join(root, "mods", "chat-in-herdr", "mod.json"), join(installedMod, "mod.json"));
+for (const name of ["transport.js", "store.js", "connection.js", "mod.json"]) {
+  await cp(join(root, "mods", "chat-in-herdr", name), join(installedMod, name));
+}
 await cp(join(root, "mods", "chat-in-herdr", "render"), join(installedMod, "render"), { recursive: true });
 await cp(join(root, "mods", "chat-in-herdr", "icons"), join(installedMod, "icons"), { recursive: true });
 const runtimeEntry = join(runtimeRoot, "packages", "runtime", "src", "main.js");
