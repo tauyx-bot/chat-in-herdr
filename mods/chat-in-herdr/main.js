@@ -867,6 +867,9 @@ export default class ChatInHerdr extends View {
     if (cached) this.prefetchMath(this.viewCx);
     if (this.summaries[key] && this.summaries[key].phase !== "idle") this.openState(key);
     this.changed();
+    try {
+      this.composer.focus();
+    } catch {}
 
     const typed = this.draftSeq[key];
     this.request("draft.get", { key })

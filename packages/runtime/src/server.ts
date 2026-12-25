@@ -405,15 +405,41 @@ export class RuntimeServer {
         const provider = typeof request.provider === "string" ? (request.provider as ProviderId) : null;
         const sessionId = typeof request.sessionId === "string" ? request.sessionId : "";
         const query = typeof request.query === "string" ? request.query.toLowerCase() : "";
-        if (machine !== "local") {
-          fail("unsupported", "仅本机会话支持 @ 文件");
-          return;
-        }
-        this.ensureLocalHistory();
+        if (machine === "local") this.ensureLocalHistory();
         const session = this.history.getSession(machine, sessionId, provider ?? undefined);
         const root = session?.cwd;
         if (!root) {
           reply({ files: [] });
+          return;
+        }
+        if (machine !== "local") {
+          const script =
+            "import os,sys,json\n" +
+            "root=sys.argv[1]; q=sys.argv[2].lower(); limit=int(sys.argv[3]); out=[]\n" +
+            "skip={'node_modules','.git','dist','build','target','.next','.venv','__pycache__'}\n" +
+            "for dp,dn,fn in os.walk(root):\n" +
+            " d=os.path.relpath(dp,root).count(os.sep)\n" +
+            " if d>4: dn[:]=[]; continue\n" +
+            " dn[:]=[x for x in dn if not x.startswith('.') and x not in skip]\n" +
+            " for f in fn:\n" +
+            "  if len(out)>=limit: break\n" +
+            "  rel=os.path.relpath(os.path.join(dp,f),root).replace(os.sep,'/')\n" +
+            "  if not q or q in f.lower() or q in rel.lower(): out.append(rel)\n" +
+            " if len(out)>=limit: break\n" +
+            "print(json.dumps({'files':out}))";
+          try {
+            const conn = await this.sessions.coreConnection();
+            const result = await conn.request<any>(
+              "machine.exec",
+              { on: machine, argv: ["python3", "-c", script, root, query, "50"], timeout: 20 },
+              30_000,
+            );
+            if (result?.code !== 0) throw new Error("远端文件搜索失败");
+            const payload = JSON.parse(Buffer.from(result.stdout ?? "", "base64").toString("utf8"));
+            reply({ files: Array.isArray(payload.files) ? payload.files : [] });
+          } catch (error) {
+            fail("unavailable", error instanceof Error ? error.message : "远端文件搜索失败");
+          }
           return;
         }
         const files: string[] = [];
