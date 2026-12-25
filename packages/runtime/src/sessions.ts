@@ -31,6 +31,7 @@ interface LiveSession {
   pendingAsks: number;
   toolsStarted: Map<string, number>;
   queue: Array<{ id: string; text: string; attachments: Array<{ path?: string; data?: string; mimeType?: string; name?: string }> }>;
+  fullOutputs: Map<string, string>;
 }
 
 /** The timeline shows at most 12,000 characters of a tool's text; megabytes of output would only stall it. */
@@ -222,6 +223,7 @@ export class SessionManager {
       pendingAsks: 0,
       toolsStarted: new Map(),
       queue: [],
+      fullOutputs: new Map(),
     };
     this.sessions.set(key, live);
     adapter.onEvent((event) => this.onEvent(live, event));
@@ -305,6 +307,7 @@ export class SessionManager {
       pendingAsks: 0,
       toolsStarted: new Map(),
       queue: [],
+      fullOutputs: new Map(),
     };
     this.sessions.set(key, live);
     adapter.onEvent((event) => this.onEvent(live, event));
@@ -416,7 +419,9 @@ export class SessionManager {
         const id = String(event.callId ?? `tool-${randomUUID()}`);
         const started = live.toolsStarted.get(id);
         live.toolsStarted.delete(id);
-        const output = clipText(this.toolResultText(event.result));
+        const rawOutput = this.toolResultText(event.result);
+        if (rawOutput) live.fullOutputs.set(id, rawOutput.slice(0, 2_000_000));
+        const output = clipText(rawOutput);
         this.broadcast({
           t: "event",
           event: "session.item",
@@ -428,6 +433,7 @@ export class SessionManager {
             status: event.isError === true ? "error" : "done",
             ...(started ? { durationMs: Date.now() - started } : {}),
             ...(output ? { output } : {}),
+            ...(rawOutput.length > MAX_TOOL_TEXT ? { outputTruncated: true } : {}),
           },
         });
         return;
@@ -467,11 +473,23 @@ export class SessionManager {
         return;
       }
       case "item-completed": {
+        const rawItem = (event.item ?? {}) as any;
         const item = this.codexToolItem(event.item, false);
         if (item) {
           const started = live.toolsStarted.get(String(item.id));
           live.toolsStarted.delete(String(item.id));
           if (started && item.durationMs === undefined) item.durationMs = Date.now() - started;
+          let rawOut = "";
+          if (typeof rawItem?.aggregatedOutput === "string") rawOut = rawItem.aggregatedOutput;
+          else if (rawItem?.error) rawOut = JSON.stringify(rawItem.error);
+          else if (rawItem?.result !== undefined) rawOut = this.toolResultText(rawItem.result);
+          if (rawOut) {
+            live.fullOutputs.set(String(item.id), rawOut.slice(0, 2_000_000));
+            if (rawOut.length > MAX_TOOL_TEXT) {
+              item.output = clipText(rawOut);
+              item.outputTruncated = true;
+            }
+          }
           this.broadcast({ t: "event", event: "session.item", key: live.key, item });
         }
         return;
@@ -762,6 +780,15 @@ export class SessionManager {
     if (!live.adapter.answer) throw new Error(`${provider} does not support interactive answers`);
     await live.adapter.answer(requestId, answer);
     return { ok: true };
+  }
+
+  async toolOutput(machine: string, provider: ProviderId, id: string, itemId: string): Promise<{ output: string; truncated: boolean }> {
+    const live = this.sessions.get(sessionKey(machine, provider, id));
+    const full = live?.fullOutputs.get(itemId);
+    if (full !== undefined) return { output: full, truncated: false };
+    const state = this.state.snapshot(sessionKey(machine, provider, id));
+    const item = state.items.find((entry) => entry.id === itemId) as any;
+    return { output: String(item?.output ?? ""), truncated: Boolean(item?.outputTruncated) };
   }
 
   async interrupt(machine: string, provider: ProviderId, id: string): Promise<{ ok: true }> {

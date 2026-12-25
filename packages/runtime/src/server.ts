@@ -618,6 +618,18 @@ export class RuntimeServer {
         reply(await this.sessions.send(machine, provider, sessionId, text, finalAttachments, clientId));
         return;
       }
+      case "tool.output": {
+        const machine = typeof request.machine === "string" && request.machine ? request.machine : "local";
+        const provider = typeof request.provider === "string" ? (request.provider as ProviderId) : null;
+        const sessionId = typeof request.sessionId === "string" ? request.sessionId : "";
+        const itemId = typeof request.itemId === "string" ? request.itemId : "";
+        if (!provider || !sessionId || !itemId) {
+          fail("invalid_params", "tool.output needs provider, sessionId and itemId");
+          return;
+        }
+        reply(await this.sessions.toolOutput(machine, provider, sessionId, itemId));
+        return;
+      }
       case "session.answer": {
         const machine = typeof request.machine === "string" && request.machine ? request.machine : "local";
         const provider = typeof request.provider === "string" ? (request.provider as ProviderId) : null;

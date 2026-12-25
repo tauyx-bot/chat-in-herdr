@@ -432,7 +432,12 @@ function toolRow(view, item) {
         if (change.diff) nodes.push(diffBlock(`td-${item.id}-diff-${i}`, change.diff));
       }
     }
-    if (item.output) nodes.push(detailBlock(`td-${item.id}-out`, failed ? `输出 · 退出码 ${item.exitCode ?? ""}`.trim() : "输出", String(item.output)));
+    const fullOutput = view.fullToolOutputs && view.fullToolOutputs[item.id];
+    const outputText = fullOutput !== undefined ? fullOutput : item.output;
+    if (outputText) nodes.push(detailBlock(`td-${item.id}-out`, failed ? `输出 · 退出码 ${item.exitCode ?? ""}`.trim() : "输出", String(outputText)));
+    if (item.outputTruncated && fullOutput === undefined) {
+      nodes.push(h_flex().px(4).child(linkBtn(`td-${item.id}-full`, "加载完整输出", (c) => view.loadToolOutput(item, c), T.ink3)));
+    }
   }
   return v_flex().w_full().min_w(0).children(nodes);
 }
@@ -479,7 +484,7 @@ function detailBlock(id, label, text) {
   const omitted = all.length > 200 ? `… 前面省略 ${all.length - 200} 行\n` : "";
   const hasAnsi = /\x1b\[/.test(String(text ?? ""));
   const shown = omitted + lines.join("\n");
-  const el = prose(`db-${id}`, "```\n" + shown.slice(0, 16000) + "\n```");
+  const el = prose(`db-${id}`, "```\n" + shown.slice(0, 120000) + "\n```");
   const colored = hasAnsi
     ? v_flex().w_full().min_w(0).px(10).pb(8).children(
         (omitted ? [omitted.trimEnd()] : []).concat(lines).map((line) =>

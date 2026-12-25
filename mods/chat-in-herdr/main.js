@@ -105,6 +105,7 @@ export default class ChatInHerdr extends View {
     this.processDetail = "standard";
     this.fontSize = 14;
     this.codeWrap = false;
+    this.fullToolOutputs = {};
     this.prefetchTimers = {};
     this.copied = null;
     this.expandedCode = new Set();
@@ -1468,6 +1469,26 @@ export default class ChatInHerdr extends View {
       this.settingDraft = false;
     }
     this.changed();
+  }
+
+  loadToolOutput(item, cx) {
+    if (!this.selected || !this.ws) return;
+    const session = this.selected;
+    const id = String(item.id);
+    this.request("tool.output", {
+      machine: session.machine || this.activeMachine,
+      provider: session.provider,
+      sessionId: session.id,
+      itemId: id,
+    })
+      .then((out) => {
+        this.fullToolOutputs = { ...this.fullToolOutputs, [id]: String(out?.output ?? "") };
+        this.changed();
+      })
+      .catch((error) => {
+        this.error = messageOf(error);
+        this.changed();
+      });
   }
 
   stopSelected(cx) {
