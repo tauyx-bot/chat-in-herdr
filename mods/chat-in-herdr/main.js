@@ -153,7 +153,11 @@ export default class ChatInHerdr extends View {
       for (const terminal of list) {
         if (terminal?.name !== cfg.name || terminal?.state !== "live") continue;
         const argv = Array.isArray(terminal.argv) ? terminal.argv : [];
-        if (argv.length && !argv.some((value) => String(value).replace(/\\/g, "/").toLowerCase() === String(cfg.runtime).replace(/\\/g, "/").toLowerCase())) continue;
+        const ours = argv.some((value) => {
+          const text = String(value).replace(/\\/g, "/").toLowerCase();
+          return text.includes("chat-in-herdr") && /packages\/runtime\/src\/main\.js$/.test(text);
+        });
+        if (argv.length && !ours) continue;
         await hc(["kill", terminal.address]).catch(() => {});
       }
     } catch {}

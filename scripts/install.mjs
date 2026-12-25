@@ -45,6 +45,7 @@ await rm(installedMod, { recursive: true, force: true });
 await mkdir(installedMod, { recursive: true });
 await cp(join(root, "mods", "chat-in-herdr", "main.js"), join(installedMod, "main.js"));
 await cp(join(root, "mods", "chat-in-herdr", "mod.json"), join(installedMod, "mod.json"));
+await cp(join(root, "mods", "chat-in-herdr", "render"), join(installedMod, "render"), { recursive: true });
 const runtimeEntry = join(runtimeRoot, "packages", "runtime", "src", "main.js");
 const config = {
   node: process.env.CHAT_IN_HERDR_NODE || "node",
@@ -58,6 +59,7 @@ await writeFile(join(installedMod, "config.json"), JSON.stringify(config, null, 
 await rm(runtimeRoot, { recursive: true, force: true });
 await mkdir(runtimeRoot, { recursive: true });
 await cp(join(dist, "packages"), join(runtimeRoot, "packages"), { recursive: true });
+await cp(join(dist, "build-info.json"), join(runtimeRoot, "build-info.json"));
 await cp(join(root, "package.json"), join(runtimeRoot, "package.json"));
 await cp(join(root, "node_modules"), join(runtimeRoot, "node_modules"), { recursive: true, dereference: true });
 
