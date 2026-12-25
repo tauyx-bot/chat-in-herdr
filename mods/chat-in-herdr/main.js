@@ -126,6 +126,7 @@ export default class ChatInHerdr extends View {
     this.askCustom = {};
     this.attachments = [];
     this.attachmentDrafts = {};
+    this.timelineLimit = 240;
     this.models = [];
     this.modelId = null;
     this.thinking = null;
@@ -134,6 +135,7 @@ export default class ChatInHerdr extends View {
     this.plan = null;
     this.goal = null;
     this.goalOpen = false;
+    this.timelineLimit = 240;
     this.goalInput = InputState.new({ placeholder: "输入目标…" });
     this.search = InputState.new({ placeholder: "搜索标题或项目…" });
     this.composer = InputState.new({ placeholder: "询问 Agent，输入消息开始实时对话…" });
@@ -1210,17 +1212,38 @@ export default class ChatInHerdr extends View {
     if (this.previewLoading) return [div().text_size(12).text_color(t.dim).child("正在读取预览…")];
     if (!this.items.length) return [div().text_size(12).text_color(t.dim).child("暂无可用预览；可以点击连接，让 Agent 恢复该会话。")];
     const nodes = [];
+    const hidden = Math.max(0, this.items.length - this.timelineLimit);
+    if (hidden > 0) {
+      nodes.push(
+        h_flex()
+          .id("cip-show-earlier")
+          .h(28)
+          .justify_center()
+          .items_center()
+          .rounded(6)
+          .cursor_pointer()
+          .hover((style) => style.bg(t.hover))
+          .text_size(11.5)
+          .text_color(t.dim)
+          .on_click((_event, cx) => {
+            this.timelineLimit += 240;
+            cx.notify();
+          })
+          .child(`显示更早的 ${hidden} 条`),
+      );
+    }
+    const visible = hidden > 0 ? this.items.slice(-this.timelineLimit) : this.items;
     let i = 0;
-    while (i < this.items.length) {
-      const item = this.items[i];
+    while (i < visible.length) {
+      const item = visible[i];
       if (item.kind === "thinking" || item.kind === "tool") {
         const start = i;
         const group = [];
-        while (i < this.items.length && (this.items[i].kind === "thinking" || this.items[i].kind === "tool")) {
-          group.push(this.items[i]);
+        while (i < visible.length && (visible[i].kind === "thinking" || visible[i].kind === "tool")) {
+          group.push(visible[i]);
           i++;
         }
-        const key = `${this.selectedKey}:${start}`;
+        const key = `${this.selectedKey}:${start + hidden}`;
         const open = this.expandedGroups.has(key);
         const tools = group.filter((x) => x.kind === "tool").length;
         const summary = tools > 0 ? `已运行 ${tools} 条命令${group.length > tools ? " · 含思考" : ""}` : "思考过程";
