@@ -596,13 +596,18 @@ export class RuntimeServer {
         const machine = typeof request.machine === "string" && request.machine ? request.machine : "local";
         const provider = typeof request.provider === "string" ? (request.provider as ProviderId) : null;
         const sessionId = typeof request.sessionId === "string" ? request.sessionId : "";
-        const requestId = typeof request.requestId === "string" ? request.requestId : "";
+        const requestId = typeof request.requestId === "string" && request.requestId ? request.requestId : typeof request.askId === "string" ? request.askId : "";
         const answer = typeof request.answer === "object" && request.answer ? (request.answer as Record<string, unknown>) : {};
         if (!provider || !sessionId || !requestId) {
           fail("invalid_params", "session.answer needs provider, sessionId and requestId");
           return;
         }
-        reply(await this.sessions.answer(machine, provider, sessionId, requestId, answer));
+        try {
+          reply(await this.sessions.answer(machine, provider, sessionId, requestId, answer));
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          fail("expired", /no longer pending|not pending/i.test(message) ? "这个请求已失效" : message);
+        }
         return;
       }
       case "session.interrupt": {

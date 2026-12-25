@@ -3,13 +3,15 @@
 import { div } from "gpui-kit";
 import { h_flex, v_flex, Input } from "gpui-base";
 import { T, F, R, COLUMN } from "./tokens.js";
-import { icon, primaryBtn, softBtn, linkBtn, spinner } from "./ui.js";
+import { icon, primaryBtn, softBtn, linkBtn, spinner, menuShell, menuItem, popover } from "./ui.js";
 import { prose } from "./markdown.js";
 
 function detailBox(id, text) {
   return div()
     .w_full()
     .min_w(0)
+    .max_h(220)
+    .overflow_y_scrollbar()
     .rounded(R.sm)
     .bg(T.block)
     .border_1()
@@ -18,7 +20,15 @@ function detailBox(id, text) {
     .py(4)
     .text_size(F.code)
     .line_height(`${F.codeLh}px`)
-    .child(prose(id, "```\n" + String(text).slice(0, 8000) + "\n```"));
+    .child(prose(id, "```\n" + String(text) + "\n```"));
+}
+
+function diffBox(id, diff) {
+  const lines = String(diff || "").split("\n").slice(0, 160);
+  return v_flex().w_full().min_w(0).rounded(R.sm).bg(T.block).border_1().border_color(T.line1).overflow_y_scrollbar()
+    .children(lines.map((line, i) => div().h(F.codeLh).px(10).whitespace_nowrap().text_size(F.code).line_height(`${F.codeLh}px`)
+      .text_color(line.startsWith("+") ? T.green : line.startsWith("-") ? T.red : T.ink2)
+      .child(`${String(i + 1).padStart(3, " ")}  ${line || " "}`)));
 }
 
 function card(children) {
@@ -84,7 +94,9 @@ function questionsCard(view, ask, cx) {
   const questions = ask.questions;
   const question = view.currentAskQuestion();
   const selected = question && Array.isArray(view.askAnswers[question.id]) ? view.askAnswers[question.id] : [];
-  const nodes = [askHeader(view, ask, `${view.askIndex + 1} / ${questions.length}`, cx)];
+  const listMeta = view.askListMeta ? view.askListMeta(ask) : "";
+  const pageMeta = `${view.askIndex + 1} / ${questions.length}`;
+  const nodes = [askHeader(view, ask, listMeta ? `${listMeta} · ${pageMeta}` : pageMeta, cx)];
   if (ask.message) nodes.push(div().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink2).child(String(ask.message)));
   if (question) {
     nodes.push(
@@ -164,8 +176,12 @@ function questionsCard(view, ask, cx) {
 }
 
 function choicesCard(view, ask, cx) {
-  const nodes = [askHeader(view, ask, "", cx)];
+  const nodes = [askHeader(view, ask, view.askListMeta ? view.askListMeta(ask) : "", cx)];
   if (ask.message) nodes.push(div().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink2).child(String(ask.message)));
+  const hasDetails = Boolean(ask.command) || Boolean(ask.cwd) || (Array.isArray(ask.changes) && ask.changes.length > 0);
+  if (ask.kind === "permission" && !hasDetails) {
+    nodes.push(div().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.caption).child("Agent 未提供详情"));
+  }
   if (ask.command) {
     nodes.push(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink3).child("命令"));
     nodes.push(detailBox(`ask-cmd-${ask.id}`, ask.command));
@@ -180,29 +196,72 @@ function choicesCard(view, ask, cx) {
   if (Array.isArray(ask.changes) && ask.changes.length) {
     nodes.push(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink3).child("文件修改"));
     for (const [i, change] of ask.changes.slice(0, 12).entries()) {
+      const key = `${ask.id}:${i}`;
+      const open = view.expandedAskDiff && view.expandedAskDiff.has(key);
+      const added = String(change.diff || "").split("\n").filter((l) => l.startsWith("+")).length;
+      const removed = String(change.diff || "").split("\n").filter((l) => l.startsWith("-")).length;
       nodes.push(
-        h_flex().gap(6).items_center()
+        h_flex().id(`cip-ask-file-${ask.id}-${i}`).gap(6).items_center().rounded(R.sm).cursor_pointer()
+          .when(Boolean(change.diff), (el) => el.hover((s) => s.bg(T.hover)).on_click((_e, c) => view.toggleAskDiff(key, c)))
           .child(icon("file-text", 13, T.ink3))
-          .child(div().flex_1().min_w(0).truncate().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink).child(String(change.path || ""))),
+          .child(div().flex_1().min_w(0).truncate().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink).child(String(change.path || "")))
+          .when(Boolean(change.diff), (el) => el.child(div().text_size(F.cap).text_color(T.green).child(`+${added}`)).child(div().text_size(F.cap).text_color(T.red).child(`−${removed}`)))
+          .when(Boolean(change.diff), (el) => el.child(icon(open ? "chevron-down" : "chevron-right", 12, T.caption))),
       );
+      if (open && change.diff) nodes.push(diffBox(`ask-diff-${ask.id}-${i}`, change.diff));
     }
   }
   const choices = Array.isArray(ask.choices) ? ask.choices : [];
-  nodes.push(
-    h_flex().gap(8).flex_wrap().children(
-      choices.map((choice, index) => {
-        const label = String(choice.label ?? choice.id);
-        const answer = () => view.answerAsk({ choice: choice.id }, cx);
-        if (choice.kind === "allow") return primaryBtn(`cip-ask-choice-${index}`, label, (c) => view.answerAsk({ choice: choice.id }, c));
-        return softBtn(`cip-ask-choice-${index}`, label, (c) => view.answerAsk({ choice: choice.id }, c), choice.kind === "deny" ? T.ink : T.ink);
-      }),
-    ),
-  );
+  const allows = choices.filter((choice) => choice.kind === "allow" || choice.kind === "allow_always");
+  const denies = choices.filter((choice) => choice.kind !== "allow" && choice.kind !== "allow_always");
+  const buttons = [];
+  for (const [index, choice] of allows.entries()) {
+    const label = String(choice.label ?? choice.id);
+    const id = `cip-ask-choice-${index}`;
+    if (choice.kind === "allow") buttons.push(primaryBtn(id, label, (c) => view.answerAsk({ choice: choice.id }, c)));
+    else buttons.push(softBtn(id, label, (c) => view.answerAsk({ choice: choice.id }, c)));
+  }
+  if (denies.length === 1) {
+    const choice = denies[0];
+    buttons.push(softBtn("cip-ask-choice-deny", String(choice.label ?? choice.id), (c) => view.answerAsk({ choice: choice.id }, c)));
+  } else if (denies.length > 1) {
+    const first = denies[0];
+    const menu = menuShell(180).children(
+      denies.map((choice, i) => menuItem(`cip-deny-${i}`, String(choice.label ?? choice.id), false, (c) => {
+        view.rejectMenuOpen = false;
+        view.answerAsk({ choice: choice.id }, c);
+      })),
+    );
+    const trigger = h_flex()
+      .id("cip-ask-choice-deny")
+      .h(30)
+      .px(12)
+      .gap(4)
+      .items_center()
+      .justify_center()
+      .rounded(R.sm)
+      .border_1()
+      .border_color(T.line2)
+      .bg(T.bg)
+      .cursor_pointer()
+      .hover((s) => s.bg(T.hover))
+      .on_click((_e, c) => {
+        view.rejectMenuOpen = !view.rejectMenuOpen;
+        view.changed();
+      })
+      .child(div().text_size(F.sm).line_height(`${F.smLh}px`).font_medium().text_color(T.ink).child(String(first.label ?? first.id)))
+      .child(icon("chevron-down", 12, T.caption));
+    buttons.push(popover("cip-reject-menu", "bottom_right", Boolean(view.rejectMenuOpen), (open, c) => {
+      view.rejectMenuOpen = open;
+      view.changed();
+    }, trigger, menu));
+  }
+  nodes.push(h_flex().gap(8).flex_wrap().items_center().when(Boolean(view.askBusy), (el) => el.opacity(0.5)).children(buttons));
   return card(nodes);
 }
 
 function simpleCard(view, ask, cx) {
-  const nodes = [askHeader(view, ask, "", cx)];
+  const nodes = [askHeader(view, ask, view.askListMeta ? view.askListMeta(ask) : "", cx)];
   if (ask.message) nodes.push(div().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink2).child(String(ask.message)));
   if (Array.isArray(ask.options) && ask.options.length) {
     nodes.push(

@@ -81,6 +81,8 @@ export default class ChatInHerdr extends View {
     this.reconnecting = false;
     this.reconnectHint = false;
     this.askSeenId = null;
+    this.expandedAskDiff = new Set();
+    this.rejectMenuOpen = false;
     this.askBusy = false;
     this.permConfirm = null;
     this.askInput = InputState.new({ placeholder: "输入回答…" });
@@ -1178,6 +1180,12 @@ export default class ChatInHerdr extends View {
       return;
     }
     if (Array.isArray(ask.choices) && ask.choices.length) {
+      const hasDetails = Boolean(ask.command) || Boolean(ask.cwd) || (Array.isArray(ask.changes) && ask.changes.length > 0);
+      if (ask.kind === "permission" && !hasDetails) {
+        const deny = this.denyChoice(ask);
+        this.answerAsk({ choice: deny ? deny.id : "decline" }, cx);
+        return;
+      }
       const allow = ask.choices.find((choice) => choice.kind === "allow") || ask.choices[0];
       this.answerAsk({ choice: allow.id }, cx);
       return;
@@ -1208,6 +1216,11 @@ export default class ChatInHerdr extends View {
     if (this.permConfirm) {
       this.permConfirm = null;
       this.changed();
+      return;
+    }
+    if (this.ask && !this.askBusy && (Array.isArray(this.ask.choices) || this.ask.kind === "confirm")) {
+      const deny = this.denyChoice(this.ask);
+      this.answerAsk(deny ? { choice: deny.id } : { cancelled: true }, cx);
       return;
     }
     const working = this.live[this.selectedKey] === "working";
@@ -1439,6 +1452,7 @@ export default class ChatInHerdr extends View {
           provider: session.provider,
           sessionId: session.id,
           requestId: String(ask.id),
+          askId: String(ask.id),
           answer,
         });
         const list = this.asksByKey[key] || [];
@@ -1460,6 +1474,26 @@ export default class ChatInHerdr extends View {
   cancelFullAccess(cx) {
     this.permConfirm = null;
     this.changed();
+  }
+
+  askListMeta(ask) {
+    const list = (this.asksByKey && this.asksByKey[this.selectedKey]) || [];
+    if (list.length <= 1) return "";
+    const index = list.findIndex((entry) => String(entry.id) === String(ask && ask.id));
+    return `${index >= 0 ? index + 1 : 1} / ${list.length}`;
+  }
+
+  toggleAskDiff(key, cx) {
+    const next = new Set(this.expandedAskDiff || []);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    this.expandedAskDiff = next;
+    this.changed();
+  }
+
+  denyChoice(ask) {
+    const choices = ask && Array.isArray(ask.choices) ? ask.choices : [];
+    return choices.find((choice) => choice.kind === "deny") || choices.find((choice) => choice.kind !== "allow" && choice.kind !== "allow_always") || null;
   }
 
   currentAskQuestion() {
