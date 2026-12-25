@@ -45,8 +45,13 @@ export class SessionManager {
     this.broadcast = broadcast;
   }
 
-  private core(): Promise<CoreConnection> {
-    this.corePromise ??= CoreConnection.open();
+  private async core(): Promise<CoreConnection> {
+    if (this.corePromise) {
+      const existing = await this.corePromise.catch(() => null);
+      if (existing && !existing.isClosed) return existing;
+      this.corePromise = null;
+    }
+    this.corePromise = CoreConnection.open();
     return this.corePromise;
   }
 
@@ -86,6 +91,10 @@ export class SessionManager {
     const key = sessionKey(machine, provider, id);
     const existing = this.sessions.get(key);
     if (existing && existing.status !== "error") return { key, status: existing.status };
+    if (existing) {
+      this.sessions.delete(key);
+      await existing.adapter.close().catch(() => {});
+    }
     const stored = this.find(machine, provider, id);
     if (!stored) throw new Error(`Session not found: ${provider}/${id}`);
     this.broadcast({ t: "event", event: "session.status", key, machine, provider, id, status: "connecting" });
