@@ -1,7 +1,7 @@
 // DSH-style composer: one rounded card, a quiet toolbar row and popover menus
 // for model / reasoning / permission. Nothing here talks to agents directly.
 import { div } from "gpui-kit";
-import { h_flex, v_flex, Input } from "gpui-base";
+import { h_flex, v_flex, Input, Textarea } from "gpui-base";
 import { T, F, R, COLUMN, fileName } from "./tokens.js";
 import { icon, spinner, menuShell, menuItem, popover } from "./ui.js";
 
@@ -63,15 +63,16 @@ function chip(id, label, opts = {}) {
     .rounded(R.sm)
     .cursor_pointer()
     .when(opts.active, (el) => el.bg(T.blueSoft))
-    .hover((s) => s.bg(opts.active ? T.blueSoft : T.hover))
+    .when(opts.warn, (el) => el.bg("#fdf2e3"))
+    .hover((s) => s.bg(opts.active ? T.blueSoft : opts.warn ? "#fdf2e3" : T.hover))
     .when(Boolean(opts.onClick), (el) => el.on_click((_e, cx) => opts.onClick(cx)))
-    .when(Boolean(opts.icon), (el) => el.child(icon(opts.icon, 14, opts.active ? T.blue : T.ink3)))
+    .when(Boolean(opts.icon), (el) => el.child(icon(opts.icon, 14, opts.warn ? T.amber : opts.active ? T.blue : T.ink3)))
     .child(
       div()
         .text_size(F.sm)
         .line_height(`${F.smLh}px`)
         .font_medium()
-        .text_color(opts.active ? T.blue : T.ink2)
+        .text_color(opts.warn ? T.amber : opts.active ? T.blue : T.ink2)
         .child(label),
     )
     .when(Boolean(opts.chevron), (el) => el.child(icon("chevron-down", 12, opts.active ? T.blue : T.caption)));
@@ -156,7 +157,9 @@ function permissionMenu(view) {
       view.permission === mode,
       (c) => {
         view.permMenuOpen = false;
-        view.setControl("set_permission_mode", { mode }, c);
+        if (mode === "full") view.permConfirm = "full";
+        else view.setControl("set_permission_mode", { mode }, c);
+        view.changed();
       },
     ),
   );
@@ -167,7 +170,7 @@ function sendButton(view, cx) {
   const key = view.selectedKey;
   const working = view.live[key] === "working";
   const hasText = String(view.composer.value() ?? "").trim().length > 0 || (view.attachments || []).length > 0;
-  if (working) {
+  if (working && !hasText) {
     return h_flex()
       .id("cip-send")
       .w(32)
@@ -233,7 +236,8 @@ function toolbar(view, cx) {
         chip("cip-perm-btn", permissionLabel(view.permission), {
           icon: "shield",
           chevron: true,
-          active: Boolean(view.permission) && view.permission !== "auto",
+          active: Boolean(view.permission) && view.permission !== "auto" && view.permission !== "full",
+          warn: view.permission === "full",
         }),
         permissionMenu(view),
       ),
@@ -305,35 +309,36 @@ export function renderComposer(view, cx) {
     .overflow_hidden()
     .when(attachments > 0, (el) => el.child(attachmentChips(view, cx)))
     .child(
-      Input.new(view.composer)
+      Textarea.new(view.composer)
         .w_full()
-        .h(44)
         .px(16)
+        .pt(10)
+        .pb(4)
         .text_size(F.body)
         .line_height(`${F.bodyLh}px`)
         .text_color(T.ink)
-        .bg(T.bg)
-        .border_1()
-        .border_color(T.bg),
+        .bg(T.bg),
     )
     .child(toolbar(view, cx));
   const project = view.selected && view.selected.projectName ? ` · ${view.selected.projectName}` : "";
-  return h_flex()
+  const wrap = v_flex()
     .w_full()
-    .justify_center()
+    .max_w(COLUMN)
+    .px(24)
+    .pb(10)
+    .pt(6)
+    .key_context(view.composerContext())
+    .on_action("cih_send", (_e, c) => view.send(c))
+    .on_action("cih_newline", (_e, c) => view.insertNewline(c))
+    .on_action("cih_queue", (_e, c) => view.queueCurrent(c))
+    .on_action("cih_recall_prev", (_e, c) => view.recallHistory(-1, c))
+    .on_action("cih_recall_next", (_e, c) => view.recallHistory(1, c))
+    .child(card)
     .child(
-      v_flex()
-        .w_full()
-        .max_w(COLUMN)
-        .px(24)
-        .pb(10)
-        .pt(6)
-        .child(card)
-        .child(
           h_flex()
             .pt(6)
             .px(6)
             .child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.caption).child(`${machineLabel(view)}${project}`)),
-        ),
-    );
+        );
+  return h_flex().w_full().justify_center().child(wrap);
 }

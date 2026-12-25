@@ -62,6 +62,16 @@ export interface AgentAsk {
   options?: string[];
   placeholder?: string;
   prefill?: string;
+  /** Permission asks: the exact command / directory / file changes the user is approving. */
+  command?: string;
+  cwd?: string;
+  changes?: AgentFileChange[];
+}
+
+export interface AgentFileChange {
+  path: string;
+  kind?: string;
+  diff?: string;
 }
 
 export interface AgentAnswer {

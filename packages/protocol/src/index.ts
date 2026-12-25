@@ -1,4 +1,4 @@
-export const PROTOCOL_VERSION = 1 as const;
+export const PROTOCOL_VERSION = 2 as const;
 
 export type ClientHello = {
   t: "hello";
@@ -52,3 +52,86 @@ export function isClientRequest(value: unknown): value is ClientRequest {
     typeof value.op === "string"
   );
 }
+
+// ---- Session state (protocol v2) ------------------------------------------
+
+export type SessionPhase = "idle" | "starting" | "working" | "waiting" | "error";
+
+export interface ChatItem {
+  id: string;
+  kind: string;
+  text: string;
+  name?: string;
+  status?: string;
+  output?: string;
+  exitCode?: number;
+  durationMs?: number;
+  time?: number;
+  images?: number;
+  pending?: boolean;
+  failed?: boolean;
+  clientId?: string;
+  [key: string]: unknown;
+}
+
+export interface SessionAsk {
+  id: string;
+  kind: string;
+  title: string;
+  message?: string;
+  choices?: unknown[];
+  questions?: unknown[];
+  options?: string[];
+  placeholder?: string;
+  prefill?: string;
+  command?: string;
+  cwd?: string;
+  changes?: unknown[];
+  [key: string]: unknown;
+}
+
+export interface SessionSettings {
+  model?: string;
+  thinking?: string;
+  permission?: string;
+}
+
+export interface QueuedMessage {
+  id: string;
+  text: string;
+  attachments?: unknown[];
+}
+
+export interface SessionState {
+  key: string;
+  epoch: string;
+  rev: number;
+  phase: SessionPhase;
+  turn: { id: string; startedAt: number } | null;
+  items: ChatItem[];
+  asks: SessionAsk[];
+  plan: unknown | null;
+  progress: Array<{ text?: string; status?: string }> | null;
+  queue: QueuedMessage[];
+  settings: SessionSettings;
+  usage: { used: number; limit: number } | null;
+  error: { code: string; message: string; retryable: boolean } | null;
+  unread: boolean;
+}
+
+export interface SessionSummary {
+  key: string;
+  phase: SessionPhase;
+  unread: boolean;
+  asks: number;
+  error?: string | null;
+  updatedAt?: number;
+}
+
+export type PatchOp =
+  | { op: "set"; field: string; value: unknown }
+  | { op: "upsert"; item: ChatItem }
+  | { op: "append"; id: string; text: string }
+  | { op: "remove"; id: string }
+  | { op: "asks"; list: SessionAsk[] }
+  | { op: "queue"; list: QueuedMessage[] };

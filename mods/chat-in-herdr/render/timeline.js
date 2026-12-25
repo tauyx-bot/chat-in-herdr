@@ -8,7 +8,6 @@ import { icon, spinner, linkBtn, dot } from "./ui.js";
 
 const CODE_CAP = 30;
 const CODE_MAX = 600;
-const MSG_MAX = 1600;
 
 function fmtDur(ms) {
   if (!ms || ms < 0) return "";
@@ -37,7 +36,15 @@ export function buildRows(view) {
       rows.push({ id: key, kind: "process", key, group, open: view.expandedGroups.has(key) });
       continue;
     }
-    const kind = item.kind === "user" ? "user" : item.kind === "notice" ? "notice" : item.kind === "error" ? "error" : "assistant";
+    if (item.kind === "assistant") {
+      // One row per block: a streaming answer only rewrites its last block's row.
+      const blocks = parseBlocks(item);
+      if (!blocks.length) rows.push({ id: `b:${item.id}:0`, kind: "block", item, block: { type: "prose", text: "" }, bi: 0, first: true });
+      blocks.forEach((block, bi) => rows.push({ id: `b:${item.id}:${bi}`, kind: "block", item, block, bi, first: bi === 0 }));
+      i++;
+      continue;
+    }
+    const kind = item.kind === "user" ? "user" : item.kind === "notice" ? "notice" : "error";
     rows.push({ id: `i:${item.id}`, kind, item });
     i++;
   }
@@ -54,57 +61,61 @@ function mathNode(view, part) {
   return div().text_size(12).text_color(T.caption).child("…");
 }
 
-// Parsed messages, by item. A changed item is a new object, so an entry can't be
-// out of date; only a streaming message is parsed again.
-const parsed = new WeakMap();
+// Parsed messages by item id: a streaming message gets a new object per delta,
+// but an unchanged text skips the split.
+const parsed = new Map();
 
-function parseBlocks(item, long) {
-  const known = parsed.get(item);
-  if (known && known.long === long) return known.blocks;
+function parseBlocks(item) {
   const text = String(item.text ?? "");
-  const blocks = splitBlocks(long ? text.slice(0, 1200) : text);
+  const known = parsed.get(item.id);
+  if (known && known.text === text) return known.blocks;
+  const blocks = splitBlocks(text);
   for (const block of blocks) {
     if (block.type === "code") block.lines = block.code.split("\n");
     else block.parts = hasMath(block.text) ? mathParts(block.text) : null;
   }
-  parsed.set(item, { long, blocks });
+  parsed.set(item.id, { text, blocks });
+  if (parsed.size > 80) parsed.delete(parsed.keys().next().value);
   return blocks;
 }
 
-/** Markdown + math + fenced code cards of one message. */
-export function richBlocks(view, item, idPrefix) {
-  const long = String(item.text ?? "").length > MSG_MAX && !view.expandedMsgs.has(item.id);
-  const blocks = parseBlocks(item, long);
+/** One markdown block (prose, or a code card) of a message. */
+function blockNodes(view, item, block, idPrefix, bi) {
   const nodes = [];
-  blocks.forEach((block, bi) => {
-    if (block.type === "code") {
-      nodes.push(codeCard(view, item, idPrefix, block));
-      return;
+  if (block.type === "code") {
+    nodes.push(codeCard(view, item, idPrefix, block));
+    return nodes;
+  }
+  if (!block.parts) {
+    const el = prose(`${idPrefix}-p${bi}`, block.text);
+    nodes.push(div().w_full().min_w(0).text_size(F.body).line_height(`${F.bodyLh}px`).text_color(T.ink).child(el ?? block.text));
+    return nodes;
+  }
+  let n = 0;
+  for (const part of block.parts) {
+    if (part.kind === "math") {
+      nodes.push(
+        h_flex()
+          .w_full()
+          .min_w(0)
+          .when(part.display, (el) => el.justify_center())
+          .py(part.display ? 4 : 0)
+          .child(mathNode(view, part)),
+      );
+      continue;
     }
-    if (!block.parts) {
-      const el = prose(`${idPrefix}-p${bi}`, block.text);
-      nodes.push(div().w_full().min_w(0).text_size(F.body).line_height(`${F.bodyLh}px`).text_color(T.ink).child(el ?? block.text));
-      return;
-    }
-    let n = 0;
-    for (const part of block.parts) {
-      if (part.kind === "math") {
-        nodes.push(
-          h_flex()
-            .w_full()
-            .min_w(0)
-            .when(part.display, (el) => el.justify_center())
-            .py(part.display ? 4 : 0)
-            .child(mathNode(view, part)),
-        );
-        continue;
-      }
-      if (!String(part.text || "").trim()) continue;
-      const el = prose(`${idPrefix}-m${bi}-${n++}`, part.text);
-      nodes.push(div().w_full().min_w(0).text_size(F.body).line_height(`${F.bodyLh}px`).text_color(T.ink).child(el ?? part.text));
-    }
-  });
-  if (long) nodes.push(h_flex().pt(2).child(linkBtn(`more-${item.id}`, "展开全文", (cx) => view.toggleMsg(item.id, cx), T.ink3)));
+    if (!String(part.text || "").trim()) continue;
+    const el = prose(`${idPrefix}-m${bi}-${n++}`, part.text);
+    nodes.push(div().w_full().min_w(0).text_size(F.body).line_height(`${F.bodyLh}px`).text_color(T.ink).child(el ?? part.text));
+  }
+  return nodes;
+}
+
+/** Markdown + math + fenced code cards of one message (user bubbles use this whole). */
+export function richBlocks(view, item, idPrefix) {
+  const blocks = parseBlocks(item);
+  const nodes = [];
+  blocks.forEach((block, bi) => nodes.push(...blockNodes(view, item, block, idPrefix, bi)));
   return nodes;
 }
 
@@ -180,6 +191,23 @@ function assistantRow(view, row) {
         .px(24)
         .gap(2)
         .children(richBlocks(view, item, `a-${item.id}`)),
+    );
+}
+
+function assistantBlockRow(view, row) {
+  const { item, block, bi, first } = row;
+  return h_flex()
+    .w_full()
+    .justify_center()
+    .pt(first ? 18 : 6)
+    .child(
+      v_flex()
+        .w_full()
+        .max_w(COLUMN)
+        .min_w(0)
+        .px(24)
+        .gap(2)
+        .children(blockNodes(view, item, block, `a-${item.id}`, bi)),
     );
 }
 
@@ -324,7 +352,9 @@ function renderRow(view, row) {
           ? noticeRow(view, row)
           : row.kind === "error"
             ? noticeRow(view, row)
-            : assistantRow(view, row);
+            : row.kind === "block"
+              ? assistantBlockRow(view, row)
+              : assistantRow(view, row);
   return div().w_full().min_w(0).child(inner);
 }
 

@@ -1,7 +1,7 @@
 // Chat in Herdr native page: DSH-style sidebar, timeline, composer and cards
 // over one local Runtime (transport.js) that drives official agents via Herdr.
 import { View, div, image } from "gpui-kit";
-import { h_flex, v_flex, InputState } from "gpui-base";
+import { h_flex, v_flex, InputState, TextareaState } from "gpui-base";
 import { appHome, checking, hc, pickFiles, pickFolder, readTextFile, terminals } from "herdr";
 import { T, F, R, COLUMN, uiScale } from "./render/tokens.js";
 import { hasMath, mathParts, prose } from "./render/markdown.js";
@@ -14,7 +14,7 @@ import { Timeline } from "./render/vlist.js";
 import { openLink } from "./transport.js";
 
 const MOD = "chat-in-herdr";
-const PROTOCOL = 1;
+const PROTOCOL = 2;
 const PREVIEWS_KEPT = 40;
 const PREFETCH = 4; // sessions at the top of the list read ahead of a click
 
@@ -40,6 +40,34 @@ function wait(cx, ms) {
 
 function sessionLiveKey(provider, id, machine) {
   return `${machine || "local"}:${provider}:${id}`;
+}
+
+/** Runtime session phase → the status the existing widgets understand. */
+function phaseStatus(phase) {
+  if (phase === "working") return "working";
+  if (phase === "starting") return "connecting";
+  if (phase === "error") return "error";
+  return "connected";
+}
+
+/** Applies a session.patch's ops on a local copy of the snapshot. */
+function applyOps(state, ops) {
+  const next = { ...state, items: [...(state.items || [])], asks: [...(state.asks || [])], queue: [...(state.queue || [])] };
+  for (const op of ops) {
+    if (op.op === "set") next[op.field] = op.value;
+    else if (op.op === "upsert") {
+      const index = next.items.findIndex((item) => item.id === op.item.id);
+      if (index >= 0) next.items[index] = { ...next.items[index], ...op.item };
+      else next.items.push(op.item);
+    } else if (op.op === "append") {
+      const index = next.items.findIndex((item) => item.id === op.id);
+      if (index >= 0) next.items[index] = { ...next.items[index], text: String(next.items[index].text ?? "") + op.text };
+    } else if (op.op === "remove") next.items = next.items.filter((item) => item.id !== op.id);
+    else if (op.op === "asks") next.asks = [...op.list];
+    else if (op.op === "queue") next.queue = [...op.list];
+  }
+  next.rev = state.rev + 1;
+  return next;
 }
 
 /**
@@ -87,8 +115,15 @@ export default class ChatInHerdr extends View {
     this.expandedGroups = new Set();
     this.settingDraft = false;
     this.math = new Map();
-    this.ask = null;
+    this.asksByKey = {};
+    this.summaries = {};
+    this.stateByKey = {};
+    this.previewBase = {};
+    this.reconnecting = false;
+    this.reconnectHint = false;
+    this.askSeenId = null;
     this.askBusy = false;
+    this.permConfirm = null;
     this.askInput = InputState.new({ placeholder: "输入回答…" });
     this.askIndex = 0;
     this.askAnswers = {};
@@ -120,18 +155,32 @@ export default class ChatInHerdr extends View {
     this.goalOpen = false;
     this.goalInput = InputState.new({ placeholder: "输入目标…" });
     this.search = InputState.new({ placeholder: "搜索对话或项目…" });
-    this.composer = InputState.new({ placeholder: "询问 Agent，或描述你想完成的任务…" });
+    this.composer = TextareaState.new({ placeholder: "询问 Agent，或描述你想完成的任务…" });
+    this.composer.set_auto_grow(1, 10);
+    this.sentHistory = {};
+    this.recall = null;
+    this.recallDraft = "";
+    this.scrollMemory = {};
     this.search.on("change", () => {
       this.query = this.search.value();
       this.changed();
-    });
-    this.composer.on("submit", (_event, cx) => {
-      this.send(cx);
     });
     this.composer.on("change", (_event, cx) => {
       this.onComposerChange();
       this.changed();
     });
+    // Enter sends, Shift+Enter is a newline, Alt+Enter queues while the agent works,
+    // and on an empty composer ↑ walks the prompts already sent in this session.
+    cx.bind_keys([
+      { keystroke: "enter", action: "cih_send", context: "cih-composer > Input" },
+      { keystroke: "enter", action: "cih_send", context: "cih-empty > Input" },
+      { keystroke: "shift-enter", action: "cih_newline", context: "cih-composer > Input" },
+      { keystroke: "shift-enter", action: "cih_newline", context: "cih-empty > Input" },
+      { keystroke: "alt-enter", action: "cih_queue", context: "cih-composer > Input" },
+      { keystroke: "alt-enter", action: "cih_queue", context: "cih-empty > Input" },
+      { keystroke: "up", action: "cih_recall_prev", context: "cih-empty > Input" },
+      { keystroke: "down", action: "cih_recall_next", context: "cih-empty > Input" },
+    ]);
     this.askInput.on("change", () => {
       const question = this.currentAskQuestion();
       if (question) this.askCustom[question.id] = this.askInput.value();
@@ -147,7 +196,7 @@ export default class ChatInHerdr extends View {
     // Everything the sidebar reads. These are replaced, never mutated, so comparing references is enough.
     const seen = [
       this.machines, this.activeMachine, this.machineMenuOpen, this.activeAgent, this.query, this.projects, this.sessions,
-      this.collapsed, this.selectedKey, this.live, this.state, this.error, this.detail,
+      this.collapsed, this.selectedKey, this.live, this.state, this.error, this.detail, this.asksByKey,
     ];
     if (seen.some((value, i) => value !== this.sidebarSeen[i]) || !this.sidebarSeen.length) {
       this.sidebarSeen = seen;
@@ -158,6 +207,27 @@ export default class ChatInHerdr extends View {
 
   close() {
     this.closeLink();
+  }
+
+  /** The ask waiting in front of a session (default: the selected one). */
+  askFor(key) {
+    const list = this.asksByKey[key || this.selectedKey];
+    return list && list.length ? list[0] : null;
+  }
+
+  get ask() {
+    return this.askFor(this.selectedKey);
+  }
+
+  resetAskUi(ask) {
+    const id = ask ? String(ask.id) : null;
+    if (id && this.askSeenId === id) return;
+    this.askSeenId = id;
+    this.askBusy = false;
+    this.askIndex = 0;
+    this.askAnswers = {};
+    this.askCustom = {};
+    this.askInput.set_value("");
   }
 
   async config() {
@@ -183,7 +253,19 @@ export default class ChatInHerdr extends View {
     const welcome = parseJson((await ws.next())?.[0]);
     if (!welcome || welcome.t !== "welcome") {
       ws.close();
+      // An older Runtime closes the link on a newer hello: that is a version we must replace.
+      if (expectedBuildId && record.buildId && record.buildId !== expectedBuildId) {
+        const error = new Error("Runtime 版本过期");
+        error.stale = true;
+        throw error;
+      }
       throw new Error("Runtime 拒绝了连接");
+    }
+    if (welcome.ok === false) {
+      ws.close();
+      const error = new Error("协议不兼容，请重新安装");
+      error.protocol = true;
+      throw error;
     }
     if (expectedBuildId && welcome.buildId !== expectedBuildId) {
       ws.close();
@@ -260,21 +342,77 @@ export default class ChatInHerdr extends View {
       } catch (error) {
         if (this.ws === ws) {
           this.closeLink();
-          this.state = "error";
-          this.detail = "连接断开";
-          this.error = messageOf(error);
-          this.changed();
+          this.scheduleReconnect();
         }
       }
     });
   }
 
-  onRuntimeEvent(msg, cx) {
-    if (msg.event === "session.status") {
-      this.live = { ...this.live, [msg.key]: msg.status };
-      if (msg.status === "error") this.liveErrors = { ...this.liveErrors, [msg.key]: msg.error || "Agent 错误" };
-      if (msg.key === this.selectedKey && msg.status === "connected" && !this.models.length) this.loadModels(cx);
+  /** Retries 0.3 s, 1 s, 2 s, 5 s, then every 5 s; says so only after a second of trying. */
+  scheduleReconnect() {
+    if (this.reconnecting) return;
+    this.reconnecting = true;
+    this.reconnectHint = false;
+    const started = Date.now();
+    this.viewCx.spawn(async (tx) => {
+      const delays = [300, 1000, 2000, 5000];
+      let attempt = 0;
+      while (this.reconnecting) {
+        await wait(tx, delays[Math.min(attempt, delays.length - 1)]);
+        attempt++;
+        if (Date.now() - started > 1000 && !this.reconnectHint) {
+          this.reconnectHint = true;
+          this.changed();
+        }
+        try {
+          const cfg = await this.config();
+          const record = await this.readRecord(cfg.stateDir);
+          if (!record) continue;
+          const connected = await this.connect(record, cfg.buildId);
+          this.ws = connected.ws;
+          this.reconnecting = false;
+          this.reconnectHint = false;
+          this.state = "ready";
+          this.detail = "已连接";
+          this.error = null;
+          this.startReadLoop(connected.ws, tx);
+          tx.notify(this.panel);
+          await this.loadSummaries(tx);
+          if (this.selectedKey) this.openState(this.selectedKey);
+          this.changed();
+          return;
+        } catch {}
+      }
+    });
+  }
+
+  async loadSummaries(cx) {
+    try {
+      const out = await this.request("state.list");
+      const map = {};
+      for (const summary of out?.summaries ?? []) map[summary.key] = summary;
+      this.summaries = map;
+      const live = {};
+      for (const [key, summary] of Object.entries(map)) live[key] = phaseStatus(summary.phase);
+      this.live = live;
       this.changed();
+    } catch {}
+  }
+
+  onRuntimeEvent(msg, cx) {
+    if (msg.event === "session.summary") {
+      const summary = msg.summary;
+      if (summary && summary.key) {
+        this.summaries = { ...this.summaries, [summary.key]: summary };
+        const status = phaseStatus(summary.phase);
+        if (this.live[summary.key] !== status) this.live = { ...this.live, [summary.key]: status };
+        if (summary.key === this.selectedKey && summary.phase !== "idle" && !this.stateByKey[summary.key]) this.openState(summary.key);
+        this.changed();
+      }
+      return;
+    }
+    if (msg.event === "session.patch") {
+      this.applyPatch(msg, cx);
       return;
     }
     if (msg.event === "history.changed" && msg.machine === this.activeMachine) {
@@ -287,54 +425,76 @@ export default class ChatInHerdr extends View {
     if (msg.event === "history.error" && msg.machine === this.activeMachine) {
       this.error = String(msg.error || "读取远程历史失败");
       this.changed();
+    }
+  }
+
+  /** Asks the Runtime for a session's full state and mirrors it into the view. */
+  openState(key) {
+    if (!key || !this.ws) return;
+    this.request("session.open", { key })
+      .then((out) => {
+        if (!out || !out.state) return;
+        this.stateByKey = { ...this.stateByKey, [key]: out.state };
+        this.bridgeState(key);
+        this.changed();
+      })
+      .catch(() => {});
+  }
+
+  applyPatch(msg, cx) {
+    const key = msg.key;
+    const current = this.stateByKey[key];
+    if (!current) {
+      this.openState(key);
       return;
     }
-    if (msg.event === "session.item" && msg.key === this.selectedKey) {
-      const index = this.items.findIndex((item) => item.id === msg.item.id);
-      if (index >= 0) {
-        const next = [...this.items];
-        next[index] = { ...next[index], ...msg.item };
-        this.items = next;
-      } else {
-        this.items = [...this.items, msg.item];
+    if (msg.epoch !== current.epoch || msg.from !== current.rev) {
+      // A missed patch or a restarted Runtime: never guess, re-open the snapshot.
+      const rest = { ...this.stateByKey };
+      delete rest[key];
+      this.stateByKey = rest;
+      this.openState(key);
+      return;
+    }
+    const next = applyOps(current, Array.isArray(msg.ops) ? msg.ops : []);
+    this.stateByKey = { ...this.stateByKey, [key]: next };
+    if (Array.isArray(msg.ops) && msg.ops.some((op) => op.op === "append" && /[$\\]/.test(String(op.text ?? "")))) this.prefetchMathSoon();
+    this.bridgeState(key, cx);
+    this.changed();
+  }
+
+  /** Mirrors the Runtime's state of one session into the fields the render code reads. */
+  bridgeState(key, cx) {
+    const state = this.stateByKey[key];
+    if (!state) return;
+    const status = phaseStatus(state.phase);
+    if (this.live[key] !== status) this.live = { ...this.live, [key]: status };
+    if (state.error) this.liveErrors = { ...this.liveErrors, [key]: state.error.message };
+    if (key !== this.selectedKey) {
+      this.asksByKey = { ...this.asksByKey, [key]: state.asks || [] };
+      return;
+    }
+    if (state.items.length || state.phase !== "idle") {
+      // History page + live items, deduplicated by native id (live wins on a shared id).
+      const liveIds = new Set(state.items.map((item) => item.id));
+      const base = (this.previewBase[key] || []).filter((item) => !liveIds.has(item.id));
+      this.items = base.length ? [...base, ...state.items] : state.items;
+    }
+    this.asksByKey = { ...this.asksByKey, [key]: state.asks || [] };
+    const pending = (state.asks || [])[0] || null;
+    if (pending) {
+      if (this.askSeenId !== String(pending.id)) {
+        this.askSeenId = null;
+        this.resetAskUi(pending);
       }
-      this.changed();
-      return;
     }
-    if (msg.event === "session.ask" && msg.key === this.selectedKey) {
-      this.ask = msg.ask;
-      this.askBusy = false;
-      this.askIndex = 0;
-      this.askAnswers = {};
-      this.askCustom = {};
-      this.askInput.set_value("");
-      this.changed();
-      return;
+    if (state.settings) {
+      if (state.settings.model) this.modelId = state.settings.model;
+      if (state.settings.thinking) this.thinking = state.settings.thinking;
+      if (state.settings.permission) this.permission = state.settings.permission;
     }
-    if (msg.event === "session.ask-resolved" && this.ask && String(this.ask.id) === String(msg.requestId)) {
-      this.ask = null;
-      this.askBusy = false;
-      this.askIndex = 0;
-      this.changed();
-      return;
-    }
-    if (msg.event === "session.plan" && msg.key === this.selectedKey) {
-      this.plan = { explanation: msg.explanation ?? "", steps: Array.isArray(msg.steps) ? msg.steps : [] };
-      this.changed();
-      return;
-    }
-    if (msg.event === "session.delta" && msg.key === this.selectedKey) {
-      const index = this.items.findIndex((item) => item.id === msg.itemId);
-      if (index >= 0) {
-        const next = [...this.items];
-        next[index] = { ...next[index], text: String(next[index].text ?? "") + String(msg.delta ?? "") };
-        this.items = next;
-      } else {
-        this.items = [...this.items, { id: msg.itemId, kind: msg.kind || "assistant", text: String(msg.delta ?? "") }];
-      }
-      if (/[$\\]/.test(String(msg.delta ?? ""))) this.prefetchMathSoon();
-      this.changed();
-    }
+    if (state.progress) this.plan = { explanation: "", steps: state.progress };
+    if ((state.phase === "idle" || state.phase === "working") && !this.models.length && state.items.length) this.loadModels(this.viewCx);
   }
 
   async boot(cx) {
@@ -398,6 +558,7 @@ export default class ChatInHerdr extends View {
       this.status = await this.request("status");
       // Asking for the machines reaches herdr-core; this computer's list needn't wait for it.
       if (this.activeMachine !== "local") await machines;
+      await this.loadSummaries(tx);
       await this.loadHistory(tx);
       if (this.error) throw new Error(this.error);
       this.state = "ready";
@@ -461,7 +622,6 @@ export default class ChatInHerdr extends View {
     this.selected = null;
     this.selectedKey = null;
     this.items = [];
-    this.ask = null;
     this.plan = null;
     this.goal = null;
     this.changed();
@@ -540,16 +700,22 @@ export default class ChatInHerdr extends View {
   selectSession(session, cx) {
     const key = this.keyOf(session);
     if (this.selectedKey === key) return;
+    if (this.selectedKey) {
+      this.scrollMemory = { ...this.scrollMemory, [this.selectedKey]: { sticky: this.timeline.sticky, top: this.timeline.top } };
+    }
     const seq = ++this.previewSeq;
     this.selected = session;
     this.selectedKey = key;
     const cached = this.previewCache.get(key);
     this.items = cached ? cached.items : [];
-    this.ask = null;
     this.askBusy = false;
+    this.askSeenId = null;
     this.askIndex = 0;
     this.askAnswers = {};
     this.askCustom = {};
+    this.askInput.set_value("");
+    const pendingAsk = this.askFor(key);
+    if (pendingAsk) this.resetAskUi(pendingAsk);
     this.models = [];
     this.modelId = null;
     this.thinking = null;
@@ -567,12 +733,20 @@ export default class ChatInHerdr extends View {
     this.copied = null;
     this.planExpanded = false;
     this.previewLoading = !cached;
-    this.timeline.toBottom();
+    this.recall = null;
+    const remembered = this.scrollMemory[key];
+    if (remembered && !remembered.sticky) {
+      this.timeline.sticky = false;
+      this.timeline.top = remembered.top;
+    } else {
+      this.timeline.toBottom();
+    }
     this.error = null;
     this.settingDraft = true;
     this.composer.set_value(this.drafts[key] ?? "");
     this.settingDraft = false;
     if (cached) this.prefetchMath(this.viewCx);
+    if (this.summaries[key] && this.summaries[key].phase !== "idle") this.openState(key);
     this.changed();
 
     const typed = this.draftSeq[key];
@@ -597,6 +771,7 @@ export default class ChatInHerdr extends View {
         // null: what's on screen is current, so there is nothing to redraw.
         if (seq !== this.previewSeq || !preview) return null;
         this.items = preview.items;
+        this.previewBase = { ...this.previewBase, [key]: preview.items };
         this.previewLoading = false;
         this.prefetchMath(this.viewCx);
         this.changed();
@@ -726,6 +901,48 @@ export default class ChatInHerdr extends View {
     });
   }
 
+  composerContext() {
+    return String(this.composer.value() ?? "").trim() ? "cih-composer" : "cih-empty";
+  }
+
+  insertNewline(cx) {
+    this.composer.replace("\n");
+    this.changed();
+  }
+
+  queueCurrent(cx) {
+    // The Runtime queues a message sent while the session is working.
+    this.send(cx);
+  }
+
+  setComposer(text) {
+    this.settingDraft = true;
+    this.composer.set_value(String(text ?? ""));
+    this.settingDraft = false;
+  }
+
+  recallHistory(dir, cx) {
+    const list = (this.sentHistory && this.sentHistory[this.selectedKey]) || [];
+    if (!list.length) return;
+    if (dir < 0) {
+      if (this.recall == null) this.recallDraft = String(this.composer.value() ?? "");
+      const next = this.recall == null ? list.length - 1 : Math.max(0, this.recall - 1);
+      this.recall = next;
+      this.setComposer(list[next]);
+    } else {
+      if (this.recall == null) return;
+      const next = this.recall + 1;
+      if (next >= list.length) {
+        this.recall = null;
+        this.setComposer(this.recallDraft ?? "");
+      } else {
+        this.recall = next;
+        this.setComposer(list[next]);
+      }
+    }
+    this.changed();
+  }
+
   send(cx) {
     if (!this.selected || !this.ws || this.sending) return;
     const text = this.composer.value().trim();
@@ -733,9 +950,28 @@ export default class ChatInHerdr extends View {
     if (!text && !attachments.length) return;
     const session = this.selected;
     const key = this.selectedKey;
+    const clientId = `c-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
+    const keptAttachments = this.attachments || [];
+    // The message leaves this session's composer at once, whatever happens to the request.
+    this.drafts[key] = "";
+    this.attachmentDrafts[key] = [];
+    this.settingDraft = true;
+    if (this.selectedKey === key) {
+      this.composer.set_value("");
+      this.attachments = [];
+    }
+    this.settingDraft = false;
+    if (text) {
+      const list = (this.sentHistory[key] || []).filter((entry) => entry !== text);
+      list.push(text);
+      this.sentHistory = { ...this.sentHistory, [key]: list.slice(-50) };
+    }
+    this.recall = null;
+    this.timeline.toBottom();
     this.sending = true;
     this.error = null;
     this.changed();
+    this.request("draft.set", { key, text: "" }).catch(() => {});
     cx.spawn(async (cx) => {
       try {
         await this.request("session.send", {
@@ -744,16 +980,21 @@ export default class ChatInHerdr extends View {
           sessionId: session.id,
           text,
           attachments,
+          clientId,
         });
-        this.settingDraft = true;
-        this.composer.set_value("");
-        this.settingDraft = false;
-        this.drafts[key] = "";
-        this.attachments = [];
-        this.attachmentDrafts[key] = [];
-        await this.request("draft.set", { key, text: "" }).catch(() => {});
       } catch (error) {
         this.error = messageOf(error);
+        // Hand the text back to the session it was typed in; never overwrite what is typed elsewhere.
+        if (!this.drafts[key]) {
+          this.drafts[key] = text;
+          this.attachmentDrafts[key] = keptAttachments;
+          if (this.selectedKey === key) {
+            this.settingDraft = true;
+            this.composer.set_value(text);
+            this.attachments = [...keptAttachments];
+            this.settingDraft = false;
+          }
+        }
       }
       this.sending = false;
       this.changed();
@@ -804,9 +1045,10 @@ export default class ChatInHerdr extends View {
   }
 
   answerAsk(answer, cx) {
-    if (!this.ask || !this.selected || this.askBusy) return;
-    const session = this.selected;
     const ask = this.ask;
+    if (!ask || !this.selected || this.askBusy) return;
+    const session = this.selected;
+    const key = this.selectedKey;
     this.askBusy = true;
     this.error = null;
     this.changed();
@@ -819,13 +1061,25 @@ export default class ChatInHerdr extends View {
           requestId: String(ask.id),
           answer,
         });
-        if (this.ask && String(this.ask.id) === String(ask.id)) this.ask = null;
+        const list = this.asksByKey[key] || [];
+        this.asksByKey = { ...this.asksByKey, [key]: list.filter((a) => String(a.id) !== String(ask.id)) };
       } catch (error) {
         this.error = messageOf(error);
       }
       this.askBusy = false;
       this.changed();
     });
+  }
+
+  confirmFullAccess(cx) {
+    this.permConfirm = null;
+    this.setControl("set_permission_mode", { mode: "full" }, cx);
+    this.changed();
+  }
+
+  cancelFullAccess(cx) {
+    this.permConfirm = null;
+    this.changed();
   }
 
   currentAskQuestion() {
@@ -1206,6 +1460,21 @@ export default class ChatInHerdr extends View {
               .items_center()
               .child(icon("alert", 13, T.red))
               .child(div().flex_1().min_w(0).text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.red).child(prose("cip-error", String(this.error)))),
+          ),
+        ),
+      )
+      .when(Boolean(this.reconnectHint), (el) =>
+        el.child(
+          h_flex().w_full().justify_center().child(
+            h_flex()
+              .w_full()
+              .max_w(COLUMN)
+              .px(24)
+              .pb(4)
+              .gap(6)
+              .items_center()
+              .child(icon("rotate", 13, T.ink3))
+              .child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink3).child("正在重新连接…")),
           ),
         ),
       )

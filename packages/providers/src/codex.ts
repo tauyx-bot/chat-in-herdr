@@ -8,6 +8,7 @@ import type {
   AgentAnswer,
   AgentAttachment,
   AgentEvent,
+  AgentFileChange,
   AgentModel,
   Capabilities,
   LineTransport,
@@ -101,6 +102,7 @@ export class CodexAdapter implements AgentAdapter {
         this.emit({ type: "thinking-delta", itemId: params?.itemId ?? null, delta: String(params?.delta ?? "") });
         return;
       case "item/started":
+        this.rememberItem(params?.item);
         this.emit({ type: "item-started", item: params?.item ?? null });
         return;
       case "turn/plan/updated": {
@@ -116,6 +118,7 @@ export class CodexAdapter implements AgentAdapter {
         return;
       }
       case "item/completed":
+        this.rememberItem(params?.item);
         this.emit({ type: "item-completed", item: params?.item ?? null });
         return;
       case "error":
@@ -198,6 +201,40 @@ export class CodexAdapter implements AgentAdapter {
     );
   }
 
+  private fileChanges = new Map<string, AgentFileChange[]>();
+
+  private normalizeChanges(list: unknown): AgentFileChange[] {
+    if (!Array.isArray(list)) return [];
+    return list
+      .filter((c) => c && typeof c === "object")
+      .map((c: any) => ({
+        path: String(c.path ?? c.file ?? ""),
+        ...(typeof c.kind === "string" ? { kind: c.kind } : {}),
+        ...(typeof c.diff === "string" ? { diff: c.diff } : {}),
+      }))
+      .filter((c) => c.path);
+  }
+
+  private rememberItem(item: any): void {
+    if (!item || item.type !== "fileChange") return;
+    if (typeof item.id !== "string" || !item.id) return;
+    const changes = this.normalizeChanges(item.changes);
+    if (!changes.length) return;
+    this.fileChanges.set(item.id, changes);
+    if (this.fileChanges.size > 20) this.fileChanges.delete(this.fileChanges.keys().next().value as string);
+  }
+
+  private changesFor(params: any): AgentFileChange[] | undefined {
+    if (Array.isArray(params?.changes)) {
+      const direct = this.normalizeChanges(params.changes);
+      if (direct.length) return direct;
+    }
+    const id = String(params?.itemId ?? params?.callId ?? "");
+    if (id && this.fileChanges.has(id)) return this.fileChanges.get(id);
+    const values = [...this.fileChanges.values()];
+    return values.length ? values[values.length - 1] : undefined;
+  }
+
   private onServerRequest(id: number | string, method: string, params: any): void {
     const askId = String(id);
     if (method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval") {
@@ -211,6 +248,15 @@ export class CodexAdapter implements AgentAdapter {
         cancel: "拒绝并停止",
       };
       this.pendingAsks.set(askId, { rpcId: id, method, params });
+      const command =
+        typeof params.command === "string"
+          ? params.command
+          : Array.isArray(params.command)
+            ? params.command.map(String).join(" ")
+            : Array.isArray(params.commandActions)
+              ? params.commandActions.map((a: any) => String(a?.command ?? "")).filter(Boolean).join(" && ")
+              : undefined;
+      const changes = method === "item/fileChange/requestApproval" ? this.changesFor(params) : undefined;
       this.emit({
         type: "ask",
         ask: {
@@ -218,6 +264,9 @@ export class CodexAdapter implements AgentAdapter {
           kind: "permission",
           title: method === "item/fileChange/requestApproval" ? "应用这次文件修改？" : "运行这条命令？",
           ...(typeof params.reason === "string" && params.reason ? { message: params.reason } : {}),
+          ...(command ? { command } : {}),
+          ...(typeof params.cwd === "string" && params.cwd ? { cwd: params.cwd } : {}),
+          ...(changes && changes.length ? { changes } : {}),
           choices: decisions.map((decision) => ({
             id: decision,
             label: labels[decision] ?? decision,

@@ -7,6 +7,7 @@ import {
   isClientHello,
   isClientRequest,
   isObject,
+  type PatchOp,
   type ServerResponse,
 } from "../../protocol/src/index.js";
 import {
@@ -32,6 +33,7 @@ import {
   readRemotePiPreview,
 } from "../../history/src/remote.js";
 import { SessionManager } from "./sessions.js";
+import { SessionStateStore } from "./session-state.js";
 import { EventBatcher } from "./event-batcher.js";
 import { listenTcp, type Peer, type PeerHandler } from "./peers.js";
 import { readBuildInfo } from "./build-info.js";
@@ -67,7 +69,10 @@ export class RuntimeServer {
   private readonly tcp: Server;
   private readonly allPeers = new Set<Peer>();
   private readonly clients = new Set<Peer>();
-  private readonly events = new EventBatcher((message) => this.broadcast(message));
+  private readonly events = new EventBatcher((message) => this.deliver(message));
+  private readonly sessionState: SessionStateStore;
+  /** Session keys each client has open (gets patches for) — everything else gets summaries only. */
+  private readonly opened = new WeakMap<Peer, Set<string>>();
   private readonly previews = new PreviewCache();
   private readonly remotePreviews = new Map<string, Promise<Preview>>();
   private readonly remoteHistory = new Map<string, Promise<boolean>>();
@@ -102,7 +107,13 @@ export class RuntimeServer {
     this.home = home;
     this.appHome = appHome ?? join(homedir(), ".config", "herdr-app");
     this.history = new HistoryStore(stateDir);
-    this.sessions = new SessionManager(this.history, home, (message) => this.events.push(message as Record<string, unknown>));
+    this.sessionState = new SessionStateStore(this.epoch);
+    this.sessions = new SessionManager(
+      this.history,
+      home,
+      (message) => this.events.push(message as Record<string, unknown>),
+      this.sessionState,
+    );
     this.record = newInstanceRecord(
       port,
       randomBytes(32).toString("hex"),
@@ -165,6 +176,11 @@ export class RuntimeServer {
         return;
       }
       if (!authenticated) {
+        if (isClientHello(message) && message.v !== PROTOCOL_VERSION && this.tokenMatches(message.token)) {
+          this.send(socket, { t: "welcome", ok: false, protocol: PROTOCOL_VERSION, error: "protocol" });
+          socket.close();
+          return;
+        }
         if (!isClientHello(message) || message.v !== PROTOCOL_VERSION || !this.tokenMatches(message.token)) {
           socket.close();
           return;
@@ -366,6 +382,50 @@ export class RuntimeServer {
         reply({ sessions: this.sessions.list() });
         return;
       }
+      case "state.list": {
+        reply({ summaries: this.sessionState.summaries() });
+        return;
+      }
+      case "session.open": {
+        const key = typeof request.key === "string" ? request.key : "";
+        if (!key) {
+          fail("invalid_params", "session.open needs a key");
+          return;
+        }
+        let set = this.opened.get(socket);
+        if (!set) {
+          set = new Set<string>();
+          this.opened.set(socket, set);
+        }
+        set.add(key);
+        reply({ state: this.sessionState.snapshot(key) });
+        if (this.sessionState.snapshot(key).unread) {
+          this.sessionState.patch(key, (state, ops) => {
+            state.unread = false;
+            ops.push({ op: "set", field: "unread", value: false });
+          });
+          this.pushState(key);
+        }
+        return;
+      }
+      case "session.close": {
+        const key = typeof request.key === "string" ? request.key : "";
+        this.opened.get(socket)?.delete(key);
+        reply({ ok: true });
+        return;
+      }
+      case "session.queue": {
+        const key = typeof request.key === "string" ? request.key : "";
+        const action = typeof request.action === "string" ? request.action : "";
+        const queueId = typeof request.id === "string" ? request.id : "";
+        const text = typeof request.text === "string" ? request.text : undefined;
+        if (!key || !action || !queueId) {
+          fail("invalid_params", "session.queue needs key, action and id");
+          return;
+        }
+        reply(await this.sessions.queueOp(key, action, queueId, text));
+        return;
+      }
       case "session.connect": {
         const machine = typeof request.machine === "string" && request.machine ? request.machine : "local";
         const provider = typeof request.provider === "string" ? (request.provider as ProviderId) : null;
@@ -408,7 +468,8 @@ export class RuntimeServer {
           fail("invalid_params", "session.send needs provider, id and text");
           return;
         }
-        reply(await this.sessions.send(machine, provider, sessionId, text, attachments));
+        const clientId = typeof request.clientId === "string" && request.clientId ? request.clientId : undefined;
+        reply(await this.sessions.send(machine, provider, sessionId, text, attachments, clientId));
         return;
       }
       case "session.answer": {
@@ -539,6 +600,38 @@ export class RuntimeServer {
     for (const socket of this.clients) socket.send(text);
   }
 
+  /** The batched stream from SessionManager: session.* becomes state patches/summaries. */
+  private deliver(message: Record<string, unknown>): void {
+    const event = typeof message.event === "string" ? message.event : "";
+    if (event.startsWith("session.")) {
+      const key = String(message.key ?? "");
+      if (key) this.pushState(key);
+      return;
+    }
+    this.broadcast(message);
+  }
+
+  /** One state change: patches to clients that have this session open, a summary to the rest. */
+  private pushState(key: string): void {
+    const change = this.sessionState.take(key);
+    if (!change) return;
+    const state = this.sessionState.snapshot(key);
+    const patch = JSON.stringify({
+      t: "event",
+      event: "session.patch",
+      key,
+      epoch: this.epoch,
+      from: change.from,
+      to: change.to,
+      ops: change.ops as PatchOp[],
+    });
+    const summary = JSON.stringify({ t: "event", event: "session.summary", summary: this.sessionState.summaryOf(state) });
+    for (const socket of this.clients) {
+      const opened = this.opened.get(socket);
+      socket.send(opened && opened.has(key) ? patch : summary);
+    }
+  }
+
   private status(): Record<string, unknown> {
     return {
       runtimeId: this.runtimeId,
@@ -564,7 +657,13 @@ export class RuntimeServer {
     this.clearIdle();
     if (this.closed) return;
     this.idleTimer = setTimeout(() => {
-      if (this.clients.size === 0 && !this.closed) void this.close();
+      if (this.closed) return;
+      if (this.clients.size === 0 && !this.sessions.hasWork()) {
+        void this.close();
+        return;
+      }
+      // Still busy (or a task just finished): look again after another idle window.
+      this.scheduleIdle();
     }, this.idleMs);
     this.idleTimer.unref?.();
   }

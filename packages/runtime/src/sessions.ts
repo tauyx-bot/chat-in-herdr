@@ -14,6 +14,7 @@ import {
   type ProviderId,
 } from "../../providers/src/index.js";
 import type { HistoryStore, StoredSession } from "../../storage/src/index.js";
+import type { SessionStateStore } from "./session-state.js";
 
 type SessionStatus = "connecting" | "connected" | "working" | "error";
 
@@ -26,8 +27,10 @@ interface LiveSession {
   status: SessionStatus;
   activeAssistantId: string | null;
   activeThinkingId: string | null;
+  seenItems: Set<string>;
+  pendingAsks: number;
   toolsStarted: Map<string, number>;
-  queue: Array<{ text: string; attachments: Array<{ path?: string; data?: string; mimeType?: string; name?: string }> }>;
+  queue: Array<{ id: string; text: string; attachments: Array<{ path?: string; data?: string; mimeType?: string; name?: string }> }>;
 }
 
 /** The timeline shows at most 12,000 characters of a tool's text; megabytes of output would only stall it. */
@@ -47,10 +50,17 @@ export class SessionManager {
   private closing = false;
   private readonly connecting = new Map<string, Promise<{ key: string; status: SessionStatus }>>();
 
-  constructor(store: HistoryStore, home: string | undefined, broadcast: (message: unknown) => void) {
+  private readonly sentClients = new Map<string, number>();
+
+  constructor(store: HistoryStore, home: string | undefined, broadcast: (message: unknown) => void, private readonly state: SessionStateStore) {
     this.store = store;
     this.home = home;
-    this.broadcast = broadcast;
+    // Every event goes through the state store first, so snapshots and patches
+    // describe exactly what the clients were told.
+    this.broadcast = (message: unknown) => {
+      this.state.apply(message as Record<string, unknown>);
+      broadcast(message);
+    };
   }
 
   private async core(): Promise<CoreConnection> {
@@ -170,6 +180,8 @@ export class SessionManager {
       status: "connected",
       activeAssistantId: null,
       activeThinkingId: null,
+      seenItems: new Set(),
+      pendingAsks: 0,
       toolsStarted: new Map(),
       queue: [],
     };
@@ -251,6 +263,8 @@ export class SessionManager {
       status: "connected",
       activeAssistantId: null,
       activeThinkingId: null,
+      seenItems: new Set(),
+      pendingAsks: 0,
       toolsStarted: new Map(),
       queue: [],
     };
@@ -276,27 +290,43 @@ export class SessionManager {
         this.setStatus(live, "connected");
         if (live.queue.length) {
           const next = live.queue.shift()!;
-          this.broadcast({ t: "event", event: "session.queue", key: live.key, count: live.queue.length });
+          this.broadcast({ t: "event", event: "session.queue", key: live.key, list: live.queue.map((q) => ({ id: q.id, text: q.text })) });
           void this.send(live.machine, live.provider, live.id, next.text, next.attachments).catch((error) => {
             this.setStatus(live, "error", error instanceof Error ? error.message : String(error));
           });
         }
         return;
       case "text-delta": {
-        if (!live.activeAssistantId) {
-          live.activeAssistantId = `a-${randomUUID()}`;
-          this.broadcast({
-            t: "event",
-            event: "session.item",
-            key: live.key,
-            item: { id: live.activeAssistantId, kind: "assistant", text: "" },
-          });
+        const explicit = typeof event.itemId === "string" && event.itemId ? event.itemId : null;
+        let id = explicit;
+        if (explicit) {
+          if (!live.seenItems.has(explicit)) {
+            live.seenItems.add(explicit);
+            this.broadcast({
+              t: "event",
+              event: "session.item",
+              key: live.key,
+              item: { id: explicit, kind: "assistant", text: "" },
+            });
+          }
+        } else {
+          if (!live.activeAssistantId) {
+            live.activeAssistantId = `a-${randomUUID()}`;
+            live.seenItems.add(live.activeAssistantId);
+            this.broadcast({
+              t: "event",
+              event: "session.item",
+              key: live.key,
+              item: { id: live.activeAssistantId, kind: "assistant", text: "" },
+            });
+          }
+          id = live.activeAssistantId;
         }
         this.broadcast({
           t: "event",
           event: "session.delta",
           key: live.key,
-          itemId: live.activeAssistantId,
+          itemId: id,
           delta: String(event.delta ?? ""),
         });
         return;
@@ -304,6 +334,7 @@ export class SessionManager {
       case "thinking-delta": {
         if (!live.activeThinkingId) {
           live.activeThinkingId = `t-${randomUUID()}`;
+          live.seenItems.add(live.activeThinkingId);
           this.broadcast({
             t: "event",
             event: "session.item",
@@ -324,6 +355,8 @@ export class SessionManager {
       case "tool-started": {
         const id = String(event.callId ?? `tool-${randomUUID()}`);
         live.toolsStarted.set(id, Date.now());
+        live.activeAssistantId = null;
+        live.activeThinkingId = null;
         this.broadcast({
           t: "event",
           event: "session.item",
@@ -385,6 +418,8 @@ export class SessionManager {
         const item = this.codexToolItem(event.item, true);
         if (item) {
           live.toolsStarted.set(String(item.id), Date.now());
+          live.activeAssistantId = null;
+          live.activeThinkingId = null;
           this.broadcast({ t: "event", event: "session.item", key: live.key, item });
         }
         return;
@@ -400,6 +435,7 @@ export class SessionManager {
         return;
       }
       case "ask":
+        live.pendingAsks += 1;
         this.broadcast({
           t: "event",
           event: "session.ask",
@@ -411,6 +447,7 @@ export class SessionManager {
         });
         return;
       case "ask-resolved":
+        live.pendingAsks = Math.max(0, live.pendingAsks - 1);
         this.broadcast({
           t: "event",
           event: "session.ask-resolved",
@@ -507,22 +544,50 @@ export class SessionManager {
     return String(result);
   }
 
+  private setSettings(key: string, patch: Record<string, string>): void {
+    this.state.patch(key, (state, ops) => {
+      state.settings = { ...state.settings, ...patch };
+      ops.push({ op: "set", field: "settings", value: state.settings });
+    });
+  }
+
+  /** Anything that would be hurt by the Runtime exiting (or an agent being released) right now. */
+  hasWork(): boolean {
+    for (const live of this.sessions.values()) {
+      if (live.status === "working" || live.status === "connecting") return true;
+      if (live.pendingAsks > 0 || live.queue.length > 0) return true;
+    }
+    return false;
+  }
+
   async send(
     machine: string,
     provider: ProviderId,
     id: string,
     text: string,
     attachments: Array<{ path?: string; data?: string; mimeType?: string; name?: string }> = [],
+    clientId?: string,
   ): Promise<{ accepted: true }> {
     const key = sessionKey(machine, provider, id);
+    if (clientId) {
+      const seen = `${key}:${clientId}`;
+      if (this.sentClients.has(seen)) return { accepted: true };
+      this.sentClients.set(seen, Date.now());
+      if (this.sentClients.size > 500) this.sentClients.delete(this.sentClients.keys().next().value as string);
+    }
     if (!this.sessions.has(key) || this.sessions.get(key)!.status === "error") {
       await this.connect(machine, provider, id);
     }
     const live = this.sessions.get(key)!;
     if (attachments.length && machine !== "local") throw new Error("Remote attachments are not supported yet");
     if (live.status === "working") {
-      live.queue.push({ text, attachments });
-      this.broadcast({ t: "event", event: "session.queue", key, count: live.queue.length });
+      live.queue.push({ id: randomUUID(), text, attachments });
+      this.broadcast({
+        t: "event",
+        event: "session.queue",
+        key,
+        list: live.queue.map((q) => ({ id: q.id, text: q.text })),
+      });
       return { accepted: true };
     }
     const resolved: AgentAttachment[] = attachments.map((attachment) => {
@@ -537,15 +602,38 @@ export class SessionManager {
       if (!data && path && provider !== "codex") data = readFileSync(path).toString("base64");
       return { kind: "image" as const, ...(path && provider === "codex" ? { path } : {}), ...(data ? { data } : {}), ...(mimeType ? { mimeType } : {}), name };
     });
+    const echoId = clientId || `u-${randomUUID()}`;
     this.broadcast({
       t: "event",
       event: "session.item",
       key,
-      item: { id: `u-${randomUUID()}`, kind: "user", text, images: resolved.length },
+      item: { id: echoId, kind: "user", text, images: resolved.length, time: Date.now(), ...(clientId ? { clientId, pending: true } : {}) },
     });
     live.activeAssistantId = null;
-    await live.adapter.send(text, resolved);
+    try {
+      await live.adapter.send(text, resolved);
+      if (clientId) this.broadcast({ t: "event", event: "session.item", key, item: { id: echoId, pending: false } });
+    } catch (error) {
+      if (clientId) this.broadcast({ t: "event", event: "session.item", key, item: { id: echoId, pending: false, failed: true } });
+      throw error;
+    }
     return { accepted: true };
+  }
+
+  async queueOp(key: string, action: string, id: string, text?: string): Promise<{ ok: true }> {
+    const live = this.sessions.get(key);
+    if (!live) throw new Error("Session is not connected");
+    if (action === "remove") live.queue = live.queue.filter((q) => q.id !== id);
+    else if (action === "update") live.queue = live.queue.map((q) => (q.id === id ? { ...q, text: text ?? q.text } : q));
+    else if (action === "promote") {
+      const index = live.queue.findIndex((q) => q.id === id);
+      if (index > 0) {
+        const entry = live.queue.splice(index, 1)[0];
+        if (entry) live.queue.unshift(entry);
+      }
+    }
+    this.broadcast({ t: "event", event: "session.queue", key, list: live.queue.map((q) => ({ id: q.id, text: q.text })) });
+    return { ok: true };
   }
 
   async answer(machine: string, provider: ProviderId, id: string, requestId: string, answer: AgentAnswer): Promise<{ ok: true }> {
@@ -576,14 +664,17 @@ export class SessionManager {
       case "set_model":
         if (!live.adapter.setModel) throw new Error(`${provider} does not support model switching`);
         await live.adapter.setModel(String(payload.modelId ?? ""));
+        this.setSettings(key, { model: String(payload.modelId ?? "") });
         return { ok: true };
       case "set_thinking":
         if (!live.adapter.setThinking) throw new Error(`${provider} does not support reasoning levels`);
         await live.adapter.setThinking(String(payload.level ?? ""));
+        this.setSettings(key, { thinking: String(payload.level ?? "") });
         return { ok: true };
       case "set_permission_mode":
         if (!live.adapter.setPermissionMode) throw new Error(`${provider} does not support permission modes`);
         await live.adapter.setPermissionMode(String(payload.mode ?? ""));
+        this.setSettings(key, { permission: String(payload.mode ?? "") });
         return { ok: true };
       case "goal":
         if (!live.adapter.goal) throw new Error(`${provider} does not support goals`);

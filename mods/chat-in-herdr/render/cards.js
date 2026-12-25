@@ -4,6 +4,22 @@ import { div } from "gpui-kit";
 import { h_flex, v_flex, Input } from "gpui-base";
 import { T, F, R, COLUMN } from "./tokens.js";
 import { icon, primaryBtn, softBtn, linkBtn, spinner } from "./ui.js";
+import { prose } from "./markdown.js";
+
+function detailBox(id, text) {
+  return div()
+    .w_full()
+    .min_w(0)
+    .rounded(R.sm)
+    .bg(T.block)
+    .border_1()
+    .border_color(T.line1)
+    .px(4)
+    .py(4)
+    .text_size(F.code)
+    .line_height(`${F.codeLh}px`)
+    .child(prose(id, "```\n" + String(text).slice(0, 8000) + "\n```"));
+}
 
 function card(children) {
   return v_flex()
@@ -136,6 +152,27 @@ function questionsCard(view, ask, cx) {
 function choicesCard(view, ask, cx) {
   const nodes = [askHeader(view, ask, "", cx)];
   if (ask.message) nodes.push(div().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink2).child(String(ask.message)));
+  if (ask.command) {
+    nodes.push(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink3).child("命令"));
+    nodes.push(detailBox(`ask-cmd-${ask.id}`, ask.command));
+  }
+  if (ask.cwd) {
+    nodes.push(
+      h_flex().gap(6).items_center()
+        .child(icon("folder", 13, T.ink3))
+        .child(div().flex_1().min_w(0).truncate().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink3).child(String(ask.cwd))),
+    );
+  }
+  if (Array.isArray(ask.changes) && ask.changes.length) {
+    nodes.push(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink3).child("文件修改"));
+    for (const [i, change] of ask.changes.slice(0, 12).entries()) {
+      nodes.push(
+        h_flex().gap(6).items_center()
+          .child(icon("file-text", 13, T.ink3))
+          .child(div().flex_1().min_w(0).truncate().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink).child(String(change.path || ""))),
+      );
+    }
+  }
   const choices = Array.isArray(ask.choices) ? ask.choices : [];
   nodes.push(
     h_flex().gap(8).flex_wrap().children(
@@ -279,8 +316,26 @@ function goalCard(view, cx) {
 }
 
 /** All floating cards above the composer, centered on the reading column. */
+function permConfirmCard(view, cx) {
+  return card([
+    h_flex()
+      .gap(8)
+      .items_center()
+      .child(icon("shield", 16, T.amber))
+      .child(div().flex_1().text_size(F.body).line_height("22px").font_semibold().text_color(T.ink).child("启用完全访问？")),
+    div().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink2).child("会关闭沙箱限制，并且不再询问就直接执行命令和修改文件。"),
+    h_flex()
+      .gap(8)
+      .items_center()
+      .child(div().flex_1())
+      .child(softBtn("cip-perm-cancel", "取消", (c) => view.cancelFullAccess(c)))
+      .child(primaryBtn("cip-perm-confirm", "确认启用", (c) => view.confirmFullAccess(c))),
+  ]);
+}
+
 export function renderCards(view, cx) {
   const kids = [];
+  if (view.permConfirm) kids.push(permConfirmCard(view, cx));
   if (view.ask) kids.push(askCard(view, cx));
   if (view.plan) kids.push(planCard(view, cx));
   if (view.goalOpen) kids.push(goalCard(view, cx));

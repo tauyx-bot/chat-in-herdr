@@ -147,8 +147,18 @@ function groupRow(view, group, cx) {
     .child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.caption).child(String(group.sessions.length)));
 }
 
+/** Session title as the sidebar shows it: no "files mentioned" filler or markdown noise. */
+export function cleanTitle(raw) {
+  let text = String(raw || "").replace(/\r/g, "").trim();
+  text = text.replace(/^#\s*Files mentioned by the user:[^\n]*\n?/i, "").trim();
+  text = text.replace(/^#{1,6}\s*/gm, "").replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").replace(/[\*_`>]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!text) text = String(raw || "").trim().split("\n")[0] || "";
+  return text.slice(0, 120) || "新对话";
+}
+
 function dotColor(status) {
   if (status === "working") return T.blue;
+  if (status === "ask") return T.amber;
   if (status === "error") return T.red;
   if (status === "connecting") return T.caption;
   return null;
@@ -157,7 +167,8 @@ function dotColor(status) {
 function sessionRow(view, session, cx) {
   const key = sessionLiveKey(session.provider, session.id, session.machine || view.activeMachine);
   const selected = key === view.selectedKey;
-  const color = dotColor(view.live[key]);
+  const waitingAsk = Boolean(view.asksByKey && (view.asksByKey[key] || []).length) || Boolean(view.summaries && view.summaries[key] && view.summaries[key].asks > 0);
+  const color = waitingAsk ? dotColor("ask") : dotColor(view.live[key]);
   return h_flex()
     .id(`cip-session-${session.provider}-${session.id}`)
     .h(30)
@@ -183,7 +194,7 @@ function sessionRow(view, session, cx) {
         .text_size(F.sm)
         .line_height(`${F.smLh}px`)
         .text_color(selected ? T.ink : T.ink2)
-        .child(String(session.title || "新对话")),
+        .child(cleanTitle(session.title)),
     )
     .when(Boolean(color), (el) => el.child(dot(color, 6)));
 }
