@@ -8,11 +8,11 @@ const LIGHT = {
   surface: "#ffffff",
   selected: "#e9edf5",
   hover: "#f0f2f5",
-  bubble: "#edf3fe",
+  bubble: "#f3f3f3",
   block: "#f6f7f9",
   control: "#f3f5f8",
   menu: "#f8f9fa",
-  ink: "#1a1c20",
+  ink: "#292929",
   ink2: "#5b616b",
   ink3: "#646a75",
   caption: "#696f7a",
@@ -92,9 +92,9 @@ export const F = { body: 14, bodyLh: 24, sm: 13, smLh: 20, cap: 12, capLh: 18, c
 
 /** User-adjustable body size 13–18; the rest of the scale follows proportionally. */
 export function applyFontSize(size) {
-  const body = Math.max(13, Math.min(18, Math.round(Number(size) || 14)));
+  const body = Math.max(13, Math.min(18, Math.round(Number(size) || 15)));
   F.body = body;
-  F.bodyLh = Math.round((body * 24) / 14);
+  F.bodyLh = Math.round((body * 24) / 15);
   F.sm = body - 1;
   F.smLh = Math.round((F.sm * 20) / 13);
   F.cap = body - 2;
@@ -104,7 +104,7 @@ export function applyFontSize(size) {
   return body;
 }
 export const R = { xs: 4, sm: 8, md: 12, lg: 16, xl: 20, panel: 28 };
-export const COLUMN = 748;
+export const COLUMN = 808;
 
 /** Herdr's UI zoom: window points per layout pixel. */
 export function uiScale() {

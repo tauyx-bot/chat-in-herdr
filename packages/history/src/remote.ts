@@ -114,12 +114,25 @@ try:
         m = re.search(r'(?:Process exited with code|Exit code:|exited with code)\\s*(-?\\d+)', output or '', re.I)
         return int(m.group(1)) if m else None
     tools = {}
+    turn_start = 0
+    turn_id = None
     for line in text.split('\\n'):
         if '"response_item"' not in line and '"event_msg"' not in line:
             continue
         try:
             rec = json.loads(line)
         except Exception:
+            continue
+        if rec.get('type') == 'event_msg':
+            event = rec.get('payload') or {}
+            if event.get('type') == 'task_started':
+                turn_start, turn_id = len(items), event.get('turn_id')
+            elif event.get('type') in ('task_complete', 'turn_aborted'):
+                if event['type'] == 'task_complete':
+                    for entry in items[turn_start:]:
+                        entry['turnDone'] = True
+                        entry['turnMs'] = event.get('duration_ms', event.get('durationMs'))
+                turn_start, turn_id = len(items), None
             continue
         if rec.get('type') != 'response_item':
             continue
@@ -128,7 +141,8 @@ try:
         if t == 'message' and p.get('role') in ('user','assistant'):
             value = blocks_text(p.get('content'))[:16000]
             if value:
-                items.append({'id': str(p.get('id') or ('m' + str(len(items)))), 'kind': p.get('role'), 'text': value})
+                if p.get('role') == 'user': turn_start = len(items)
+                items.append({'id': str(p.get('id') or ('m' + str(len(items)))), 'kind': p.get('role'), 'text': value, 'messagePhase': p.get('phase'), 'turnId': turn_id, 'turnDone': False})
         elif t == 'reasoning':
             value = blocks_text(p.get('summary'))[:16000]
             if value:

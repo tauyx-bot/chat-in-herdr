@@ -20,6 +20,9 @@ export interface PreviewItem {
   time?: number;
   cwd?: string;
   turnMs?: number;
+  turnId?: string;
+  turnDone?: boolean;
+  messagePhase?: "commentary" | "final_answer";
   changes?: Array<{ path: string; kind?: string; diff?: string }>;
 }
 
@@ -158,7 +161,9 @@ function patchChanges(input: string): Array<{ path: string; kind?: string; diff?
 function parseCodexText(text: string, idPrefix = ""): PreviewItem[] {
   const items: PreviewItem[] = [];
   const tools = new Map<string, PreviewItem>();
-  let turnStart = -1;
+  let turnStart = 0;
+  let turnId: string | undefined;
+  let started: number | undefined;
   for (const line of text.split("\n")) {
     if (!line.includes('"response_item"') && !line.includes('"event_msg"')) continue;
     let record: any;
@@ -171,22 +176,29 @@ function parseCodexText(text: string, idPrefix = ""): PreviewItem[] {
     const time = Date.parse(String(record.timestamp ?? "")) || undefined;
     if (record.type === "event_msg") {
       if (payload.type === "task_started") {
-        if (turnStart < 0) turnStart = items.length;
+        if (items.at(-1)?.kind !== "user") turnStart = items.length;
+        turnId = payload.turn_id;
+        started = time;
+      } else if (payload.type === "turn_aborted") {
+        turnStart = items.length;
+        started = turnId = undefined;
       } else if (payload.type === "task_complete") {
-        const raw = Number(payload.duration_ms ?? payload.durationMs);
-        if (Number.isFinite(raw) && raw >= 0 && turnStart >= 0) {
-          for (let i = turnStart; i < items.length; i++) items[i]!.turnMs = Math.round(raw);
+        const raw = Number(payload.duration_ms ?? payload.durationMs ?? (started && time ? time - started : NaN));
+        for (let i = turnStart; i < items.length; i++) {
+          items[i]!.turnDone = true;
+          if (Number.isFinite(raw) && raw >= 0) items[i]!.turnMs = Math.round(raw);
         }
-        turnStart = -1;
+        started = turnId = undefined;
+        turnStart = items.length;
       }
       continue;
     }
     if (record.type !== "response_item") continue;
-    const at = time ? { time } : {};
+    const at = { ...(time ? { time } : {}), turnId, turnDone: false };
     if (payload.type === "message" && (payload.role === "user" || payload.role === "assistant")) {
       if (payload.role === "user") turnStart = items.length;
       const value = clip(blocksText(payload.content));
-      if (value) items.push({ id: String(payload.id ?? `${idPrefix}m${items.length}`), kind: payload.role, text: value, ...at });
+      if (value) items.push({ id: String(payload.id ?? `${idPrefix}m${items.length}`), kind: payload.role, text: value, messagePhase: payload.phase, ...at });
     } else if (payload.type === "reasoning") {
       const summary = blocksText(payload.summary);
       if (summary) items.push({ id: String(payload.id ?? `${idPrefix}r${items.length}`), kind: "thinking", text: clip(summary), ...at });

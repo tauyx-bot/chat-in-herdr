@@ -29,7 +29,7 @@ export function hasMath(text) {
 export function prose(id, text, color) {
   try {
     // The markdown renderer paints its own ink, so the colour must sit on it, not on a parent.
-    return TextView.markdown(id, text || " ").selectable(true).w_full().text_color(color || T.ink);
+    return TextView.markdown(id, text || " ").selectable(true).min_w(0).w_full().text_color(color || T.ink);
   } catch {
     return null;
   }

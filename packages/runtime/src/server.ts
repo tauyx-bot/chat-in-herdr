@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readdirSync } from "node:fs";
+import { copyFile, mkdir, stat, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Server } from "node:net";
@@ -97,6 +98,7 @@ export class RuntimeServer {
   private historySynced = false;
   private idleTimer: NodeJS.Timeout | null = null;
   private closed = false;
+  private readonly thumbnails = new Set<string>();
   private closeResolve!: () => void;
   private readonly closedPromise: Promise<void>;
   readonly record: InstanceRecord;
@@ -313,6 +315,7 @@ export class RuntimeServer {
             pinned: session.pinned,
             projectKey: session.projectKey,
             projectName: session.projectName,
+            ...(request.workspace === true ? { cwd: session.cwd } : {}),
             machine,
           })),
         });
@@ -407,6 +410,23 @@ export class RuntimeServer {
           await new Promise((resolve) => setImmediate(resolve));
         }
         reply({ svgs });
+        return;
+      }
+      case "attach.preview": {
+        const source = String(request.path || "");
+        const extension = source.match(/\.(png|jpe?g|gif|webp)$/i)?.[0];
+        if (!extension || (await stat(source)).size > 24 * 1024 * 1024) return fail("invalid_params", "无法预览图片");
+        const path = `data/cih-preview/${randomUUID()}${extension}`;
+        await mkdir(join(this.appHome, "data/cih-preview"), { recursive: true });
+        await copyFile(source, join(this.appHome, path));
+        this.thumbnails.add(path);
+        reply({ path });
+        return;
+      }
+      case "attach.release": {
+        const path = String(request.path || "");
+        if (this.thumbnails.delete(path)) await unlink(join(this.appHome, path)).catch(() => {});
+        reply({});
         return;
       }
       case "attach.fromClipboard": {
@@ -615,6 +635,10 @@ export class RuntimeServer {
           return;
         }
         reply(await this.sessions.queueOp(key, action, queueId, text));
+        return;
+      }
+      case "workspace.home": {
+        reply({ folder: await this.sessions.homeOf(String(request.machine || "local")) });
         return;
       }
       case "session.connect": {
@@ -930,6 +954,7 @@ export class RuntimeServer {
   }
 
   async close(): Promise<void> {
+    await Promise.all([...this.thumbnails].map(path => unlink(join(this.appHome, path)).catch(() => {})));
     if (this.closed) return;
     this.closed = true;
     this.clearIdle();

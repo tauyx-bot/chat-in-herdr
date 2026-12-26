@@ -34,6 +34,8 @@ interface LiveSession extends Target {
   adapter: AgentAdapter;
   status: SessionStatus;
   activeAssistantId: string | null;
+  turnId?: string;
+  started?: number;
   activeThinkingId: string | null;
   seenItems: Set<string>;
   asks: Set<string>;
@@ -346,7 +348,7 @@ export class SessionManager {
     return { key, status: "connected" };
   }
 
-  private async homeOf(machine: string): Promise<string> {
+  async homeOf(machine: string): Promise<string> {
     return machine === "local" ? homedir() : this.remoteHome(await this.core(), machine);
   }
 
@@ -369,7 +371,7 @@ export class SessionManager {
     provider: ProviderId,
     projectKey?: string,
     cwd?: string,
-  ): Promise<{ key: string; id: string; status: SessionStatus }> {
+  ): Promise<{ key: string; id: string; status: SessionStatus; cwd: string }> {
     let requestedCwd = typeof cwd === "string" && cwd ? cwd : undefined;
     if (!requestedCwd && projectKey) {
       const found = this.store.listSessions(machine, provider).find((session) => session.projectKey === projectKey && session.cwd);
@@ -386,7 +388,7 @@ export class SessionManager {
     }
     this.attach({ key, machine, provider, id }, adapter);
     this.broadcast({ t: "event", event: "session.created", key, machine, provider, id });
-    return { key, id, status: "connected" };
+    return { key, id, status: "connected", cwd: launchCwd };
   }
 
   private publishQueue(key: string): void {
@@ -443,7 +445,7 @@ export class SessionManager {
   private appendText(live: LiveSession, kind: "assistant" | "thinking", id: string, delta: string): void {
     if (!live.seenItems.has(id)) {
       live.seenItems.add(id);
-      this.broadcast({ t: "event", event: "session.item", key: live.key, item: { id, kind, text: "", time: Date.now() } });
+      this.broadcast({ t: "event", event: "session.item", key: live.key, item: { id, kind, text: "", time: Date.now(), turnId: live.turnId, turnDone: false } });
     }
     this.broadcast({ t: "event", event: "session.delta", key: live.key, itemId: id, delta, ...(kind === "thinking" ? { kind } : {}) });
   }
@@ -456,6 +458,8 @@ export class SessionManager {
     const itemId = typeof event.itemId === "string" && event.itemId ? event.itemId : null;
     switch (event.type) {
       case "turn-started":
+        live.turnId = String(event.turnId || randomUUID());
+        live.started = Date.now();
         live.activeAssistantId = null;
         live.activeThinkingId = null;
         live.dispatchedAt = 0;
@@ -468,6 +472,11 @@ export class SessionManager {
         this.runNext(live.key);
         return;
       case "turn-completed": {
+        if (live.activeAssistantId && event.outcome !== "failed" && event.outcome !== "interrupted") {
+          this.broadcast({ t: "event", event: "session.item", key: live.key, item: {
+            id: live.activeAssistantId, turnDone: true, turnMs: live.started ? Date.now() - live.started : undefined,
+          } });
+        }
         live.activeAssistantId = null;
         live.activeThinkingId = null;
         live.dispatchedAt = 0;
@@ -577,6 +586,15 @@ export class SessionManager {
       }
       case "item-completed": {
         const rawItem = (event.item ?? {}) as any;
+        if (rawItem.type === "agentMessage" && rawItem.id) {
+          live.activeAssistantId = rawItem.id;
+          live.seenItems.add(rawItem.id);
+          this.broadcast({ t: "event", event: "session.item", key: live.key, item: {
+            id: rawItem.id, kind: "assistant", messagePhase: rawItem.phase, turnId: live.turnId,
+            turnDone: false, time: Date.now(), ...(rawItem.text ? { text: rawItem.text } : {}),
+          } });
+          return;
+        }
         if (rawItem.type === "plan" && typeof rawItem.id === "string" && rawItem.id) {
           // The finished plan is authoritative: its deltas needn't add up to it.
           live.seenItems.add(rawItem.id);

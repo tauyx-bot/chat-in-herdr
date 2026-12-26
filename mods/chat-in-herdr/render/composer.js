@@ -1,9 +1,9 @@
 // DSH-style composer: one rounded card, a quiet toolbar row and popover menus
 // for model / reasoning / permission. Nothing here talks to agents directly.
-import { div } from "gpui-kit";
+import { div, image } from "gpui-kit";
 import { h_flex, v_flex, Input, Textarea } from "gpui-base";
 import { T, F, R, COLUMN, fileName } from "./tokens.js";
-import { icon, spinner, menuShell, menuItem, popover, linkBtn, tabIndex, isActivationKey } from "./ui.js";
+import { icon, iconBtn, spinner, menuShell, menuItem, popover, linkBtn, tabIndex, isActivationKey } from "./ui.js";
 
 export const AGENT_CAPS = {
   codex: { models: true, thinking: true, permission: true, plan: true, goal: true },
@@ -61,7 +61,7 @@ export function permissionLabel(mode) {
 }
 
 function modelLabel(view) {
-  if (!view.modelId) return "模型";
+  if (!view.modelId) return "选择模型";
   const found = view.models.find((m) => m.id === view.modelId);
   return String((found && (found.name || found.id)) || view.modelId);
 }
@@ -109,14 +109,16 @@ function attachButton(view, cx) {
     .bg(T.control)
     .cursor_pointer()
     .hover((s) => s.bg(T.hover))
-    .on_click((_e, c) => view.pickAttachments(c))
-    .tooltip("添加附件")
-    .child(icon("plus", 16, T.ink2));
+    .tooltip(view.permission === "full" ? "完全访问已开启" : "附件与设置")
+    .child(icon("plus", 16, view.permission === "full" ? T.amber : T.ink));
 }
 
 function attachmentChips(view, cx) {
   return h_flex().w_full().px(14).pt(10).gap(6).flex_wrap().children(
     (view.attachments || []).map((path, index) =>
+      view.thumbnails?.get(path)?.path ? h_flex().id(`photo-${index}`).items_start()
+        .child(image(view.thumbnails.get(path).path).size(108).rounded(8))
+        .child(iconBtn(`remove-photo-${index}`, "x", c => view.removeAttachment(index, c), { tip: "移除图片" })) :
       h_flex()
         .id(`cip-att-${index}`)
         .tab_index(tabIndex(`cip-att-${index}`))
@@ -168,6 +170,7 @@ function thinkingMenu(view) {
           level === view.thinking,
           (c) => {
             view.thinkMenuOpen = false;
+            view.toolsOpen = false;
             view.setControl("set_thinking", { level }, c);
           },
         ),
@@ -184,6 +187,7 @@ function permissionMenu(view) {
       view.permission === mode,
       (c) => {
         view.permMenuOpen = false;
+        view.toolsOpen = false;
         if (mode === "full") view.permConfirm = "full";
         else view.setControl("set_permission_mode", { mode }, c);
         view.changed();
@@ -206,7 +210,7 @@ function sendButton(view, cx) {
       .rounded_full()
       .items_center()
       .justify_center()
-      .bg(T.blue)
+      .bg("#191919")
       .cursor_pointer()
       .hover((s) => s.opacity(0.9))
       .tooltip("停止")
@@ -222,9 +226,7 @@ function sendButton(view, cx) {
       .items_center()
       .justify_center()
       .when(offline, (el) => el.opacity(0.4))
-      .bg(T.control)
-      .when(!offline, (el) => el.child(icon("arrow-up", 16, T.caption)))
-      .when(offline, (el) => el.child(icon("arrow-up", 16, T.caption)));
+      .bg("#191919").opacity(0.45).child(icon("arrow-up", 16, "#ffffff"));
   }
   return h_flex()
     .id("cip-send")
@@ -233,7 +235,7 @@ function sendButton(view, cx) {
     .rounded_full()
     .items_center()
     .justify_center()
-    .bg(T.blue)
+    .bg("#191919")
     .cursor_pointer()
     .hover((s) => s.opacity(0.9))
     .tooltip("发送")
@@ -243,81 +245,24 @@ function sendButton(view, cx) {
 
 function toolbar(view, cx) {
   const caps = AGENT_CAPS[view.activeAgent] || AGENT_CAPS.codex;
-  const left = [attachButton(view, cx)];
-  if (caps.permission) {
-    left.push(
-      popover(
-        "cip-perm-menu",
-        "bottom_left",
-        view.permMenuOpen,
-        (open, c) => {
-          view.permMenuOpen = open;
-          view.changed();
-        },
-        chip("cip-perm-btn", permissionLabel(view.permission), {
-          icon: "shield",
-          chevron: true,
-          active: Boolean(view.permission) && view.permission !== "auto" && view.permission !== "full",
-          warn: view.permission === "full",
-        }),
-        permissionMenu(view),
-      ),
-    );
-  }
-  if (caps.plan) {
-    left.push(chip("cip-plan-btn", "计划", { active: view.permission === "plan", onClick: (c) => view.togglePlan(c) }));
-  }
-  if (caps.goal) {
-    left.push(chip("cip-goal-btn", "目标", { active: Boolean(view.goalOpen), onClick: (c) => view.toggleGoal(c) }));
-  }
-  const right = [];
-  if (caps.models) {
-    right.push(
-      popover(
-        "cip-model-menu",
-        "bottom_right",
-        view.modelMenuOpen,
-        (open, c) => {
-          view.modelMenuOpen = open;
-          view.changed();
-        },
-        chip("cip-model-btn", modelLabel(view), { chevron: true, active: false }),
-        modelMenu(view),
-      ),
-    );
-  }
-  if (caps.thinking && thinkingLevels(view).length) {
-    right.push(
-      popover(
-        "cip-think-menu",
-        "bottom_right",
-        view.thinkMenuOpen,
-        (open, c) => {
-          view.thinkMenuOpen = open;
-          view.changed();
-        },
-        chip("cip-think-btn", thinkingLabel(view.thinking), { chevron: true, active: false }),
-        thinkingMenu(view),
-      ),
-    );
-  }
-  if (view.usage && view.usage.limit > 0) {
-    const pct = Math.min(999, Math.round(((Number(view.usage.used) || 0) / Number(view.usage.limit)) * 100));
-    right.push(
-      h_flex()
-        .w(28)
-        .h(28)
-        .rounded_full()
-        .border_1()
-        .border_color(pct > 80 ? T.amber : T.line2)
-        .items_center()
-        .justify_center()
-        .child(div().text_size(9).line_height("12px").text_color(pct > 80 ? T.amber : T.ink3).child(`${pct}%`)),
-    );
-  }
+  const close = () => { view.toolsOpen = false; view.toolsPage = null; view.changed(); };
+  const action = (id, label, fn) => menuItem(`tools-${id}`, label, false, c => { close(); fn(c); });
+  const page = (name, label) => menuItem(`tools-${name}`, label, false, () => { view.toolsPage = name; view.changed(); });
+  const menu = menuShell(220).child(action("attach", "添加照片和文件", c => view.pickAttachments(c)))
+    .when(caps.permission, el => el.child(page("permission", `权限 · ${permissionLabel(view.permission)}`)))
+    .when(caps.thinking && thinkingLevels(view).length > 0, el => el.child(page("thinking", `推理强度 · ${thinkingLabel(view.thinking)}`)))
+    .when(caps.plan, el => el.child(action("plan", view.permission === "plan" ? "退出计划模式" : "计划模式", c => view.togglePlan(c))))
+    .when(caps.goal, el => el.child(action("goal", "目标", c => view.toggleGoal(c))))
+    .when(view.usage?.limit > 0, el => el.child(div().px(9).py(6).text_size(12).text_color(T.ink3).child(`上下文用量 ${Math.round(view.usage.used / view.usage.limit * 100)}%`)));
+  const content = view.toolsPage === "permission" ? permissionMenu(view) : view.toolsPage === "thinking" ? thinkingMenu(view) : menu;
+  const left = [popover("cip-tools", "bottom_left", view.toolsOpen, open => {
+    view.toolsOpen = open; view.toolsPage = null; view.changed();
+  }, attachButton(view, cx), content)];
+  const right = [popover("cip-model-menu", "bottom_right", view.modelMenuOpen, open => {
+    view.modelMenuOpen = open; view.changed();
+  }, chip("cip-model-btn", modelLabel(view), { chevron: true }), modelMenu(view))];
   right.push(sendButton(view, cx));
-  return h_flex()
-    .w_full()
+  return h_flex().w_full()
     .min_h(44)
     .px(10)
     .pb(8)
@@ -425,10 +370,10 @@ export function renderComposer(view, cx) {
   const attachments = (view.attachments || []).length;
   const card = v_flex()
     .w_full()
-    .rounded(R.panel)
+    .rounded(24)
     .bg(T.bg)
     .border_1()
-    .border_color(view.composerFocused ? T.blue : T.line2)
+    .border_color(view.composerFocused ? T.line3 : T.line2)
     .shadow_xs()
     .overflow_hidden()
     .when(attachments > 0, (el) => el.child(attachmentChips(view, cx)))
@@ -444,7 +389,6 @@ export function renderComposer(view, cx) {
         .bg(T.bg),
     )
     .child(toolbar(view, cx));
-  const project = view.selected && view.selected.projectName ? ` · ${view.selected.projectName}` : "";
   let wrap = v_flex()
     .w_full()
     .max_w(COLUMN)
@@ -475,12 +419,6 @@ export function renderComposer(view, cx) {
     .when(Boolean(commandMenu(view, cx)), (el) => el.child(commandMenu(view, cx)))
     .when(Boolean(fileMenu(view, cx)), (el) => el.child(fileMenu(view, cx)))
     .when(Boolean(queueRows(view, cx)), (el) => el.child(queueRows(view, cx)))
-    .child(card)
-    .child(
-          h_flex()
-            .pt(6)
-            .px(6)
-            .child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.caption).child(`${machineLabel(view)}${project}`)),
-        );
+    .child(card);
   return h_flex().w_full().justify_center().child(wrap);
 }

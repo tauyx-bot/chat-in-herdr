@@ -6,7 +6,7 @@ import { T, F, R, COLUMN, monoFont } from "./tokens.js";
 import { hasMath, mathParts, prose } from "./markdown.js";
 import { growBlocks } from "./stream-blocks.js";
 import { diffLines, diffStat } from "./diff.js";
-import { icon, spinner, linkBtn, dot, tabIndex, isActivationKey } from "./ui.js";
+import { icon, iconBtn, menuShell, menuItem, popover, spinner, linkBtn, dot, tabIndex, isActivationKey } from "./ui.js";
 
 const CODE_CAP = 30;
 const CODE_MAX = 600;
@@ -27,30 +27,37 @@ export function buildRows(view) {
   else if (view.items.length && view.pageMore !== false && !view.previewLoading) rows.push({ id: "earlier", kind: "earlier", count: 0 });
   const sourceItems = view.dismissedFailed ? view.items.filter((item) => !view.dismissedFailed.has(item.id)) : view.items;
   const visible = hidden > 0 ? sourceItems.slice(-view.timelineLimit) : sourceItems;
-  let i = 0;
-  while (i < visible.length) {
-    const item = visible[i];
-    if (item.kind === "thinking" || item.kind === "tool") {
-      const group = [];
-      while (i < visible.length && (visible[i].kind === "thinking" || visible[i].kind === "tool")) {
-        group.push(visible[i]);
-        i++;
+  for (let i = 0; i < visible.length;) {
+    const first = visible[i];
+    if (first.kind === "user") rows.push({ id: `i:${first.id}`, kind: "user", item: first });
+    const start = first.kind === "user" ? i + 1 : i;
+    i = start;
+    while (i < visible.length && visible[i].kind !== "user") i++;
+    const turn = visible.slice(start, i);
+    const answers = turn.filter(x => x.kind === "assistant");
+    const last = answers[answers.length - 1];
+    const done = last && (last.turnDone === true || (last.turnDone == null && (i < visible.length || !view.stateByKey?.[view.selectedKey]?.turn)));
+    const finals = answers.filter(x => x.messagePhase !== "commentary");
+    const collapse = done && finals.length > 0;
+    const process = turn.filter(x => x.kind === "thinking" || x.kind === "tool" || (collapse && x.messagePhase === "commentary"));
+    const hiddenItems = new Set(process);
+    const key = `p:${process[0]?.id}`;
+    const summary = { id: key, kind: "process", key, group: process, open: view.expandedGroups.has(key), done, ms: last?.turnMs };
+    if (process.length && collapse) rows.push(summary);
+    for (const item of turn) {
+      if (hiddenItems.has(item)) {
+        if (!collapse && item === process[process.length - 1]) rows.push(summary);
+        continue;
       }
-      const key = `p:${group[0].id}`;
-      rows.push({ id: key, kind: "process", key, group, open: view.expandedGroups.has(key) });
-      continue;
-    }
-    if (item.kind === "assistant") {
-      // One row per block: a streaming answer only rewrites its last block's row.
+      if (item.kind !== "assistant") {
+        rows.push({ id: `i:${item.id}`, kind: item.kind === "notice" ? "notice" : "error", item });
+        continue;
+      }
       const blocks = parseBlocks(item);
-      if (!blocks.length) rows.push({ id: `b:${item.id}:0`, kind: "block", item, block: { type: "prose", text: "" }, bi: 0, first: true });
-      blocks.forEach((block, bi) => rows.push({ id: `b:${item.id}:${bi}`, kind: "block", item, block, bi, first: bi === 0, last: bi === blocks.length - 1 }));
-      i++;
-      continue;
+      const action = collapse && item === finals[finals.length - 1] ? finals : null;
+      blocks.forEach((block, bi) => rows.push({ id: `b:${item.id}:${bi}`, kind: "block", item, block, bi,
+        first: bi === 0, action: bi === blocks.length - 1 ? action : null }));
     }
-    const kind = item.kind === "user" ? "user" : item.kind === "notice" ? "notice" : "error";
-    rows.push({ id: `i:${item.id}`, kind, item });
-    i++;
   }
   return rows;
 }
@@ -189,7 +196,7 @@ function userRow(view, row) {
   return h_flex()
     .w_full()
     .justify_center()
-    .pt(16)
+    .pt(40)
     .child(
       h_flex()
         .w_full()
@@ -204,7 +211,7 @@ function userRow(view, row) {
               div()
                 .max_w(520)
                 .min_w(0)
-                .rounded(18)
+                .rounded(20)
                 .bg(T.bubble)
                 .px(16)
                 .py(10)
@@ -250,28 +257,28 @@ function previousUserText(view, item) {
   return "";
 }
 
-function assistantActions(view, item, latest) {
+function assistantActions(view, item, latest, answers) {
   const key = `copy-a-${item.id}`;
-  const clock = formatClock(item.time);
+  const open = view.answerMenu === key;
+  const toggle = value => { view.answerMenu = value ? key : null; view.changed(); };
+  const copy = c => view.copyText(key, answers.map(a => a.text).join("\n\n"), c);
   const retry = previousUserText(view, item);
-  const visible = latest || view.hoverItem === item.id;
-  return h_flex()
-    .h(28)
-    .gap(4)
-    .items_center()
-    .opacity(visible ? 1 : 0)
-    .child(linkBtn(key, view.copied === key ? "已复制" : "复制", (c) => view.copyText(key, String(item.text ?? ""), c), T.ink3))
-    .when(Boolean(retry), (el) => el.child(linkBtn(`retry-${item.id}`, "重试", (c) => view.retryText(retry, c), T.ink3)))
-    .when(Boolean(clock), (el) => el.child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.caption).child(clock)));
+  const menu = menuShell(175)
+    .when(Boolean(retry), el => el.child(menuItem(`retry-${item.id}`, "重新生成", false, c => { toggle(false); view.retryText(retry, c); })))
+    .child(menuItem(`md-${item.id}`, "复制 Markdown", false, c => { toggle(false); copy(c); }))
+    .when(Boolean(item.time), el => el.child(div().px(10).py(5).text_size(12).text_color(T.ink3).child(formatClock(item.time))));
+  return h_flex().h(28).items_center().opacity(latest || open || view.hoverItem === item.id ? 1 : 0)
+    .child(iconBtn(key, view.copied === key ? "check" : "copy", copy, { tip: "复制回答" }))
+    .child(popover(`actions-${item.id}`, "bottom_left", open, toggle, iconBtn(`more-${item.id}`, "more", null, { tip: "更多" }), menu));
 }
 
 function assistantBlockRow(view, row, lastAssistantId) {
-  const { item, block, bi, first, last } = row;
-  const tail = last ? assistantActions(view, item, item.id === lastAssistantId) : null;
+  const { item, block, bi, first } = row;
+  const tail = row.action ? assistantActions(view, item, item.id === lastAssistantId, row.action) : null;
   return h_flex()
     .w_full()
     .justify_center()
-    .pt(first ? 18 : block.tight ? 0 : 6)
+    .pt(first ? 18 : block.tight ? 0 : 16)
     .on_hover((over, c) => view.setHoverItem(over ? item.id : null, c))
     .child(
       v_flex()
@@ -307,42 +314,14 @@ function noticeRow(view, row) {
   );
 }
 
-function processSummary(group, view) {
-  const tools = group.filter((x) => x.kind === "tool");
-  const thinking = group.length - tools.length;
-  const mode = view && view.processDetail ? view.processDetail : "standard";
-  if (!tools.length) return "思考过程";
-  const running = tools.find((t) => t.status === "running");
-  if (running) return `正在运行${running.detail ? " " + running.detail : ""}`;
-  const counts = { command: 0, edit: 0, read: 0, search: 0, web: 0, unknown: 0 };
-  for (const tool of tools) {
-    const category = tool.category in counts ? tool.category : "unknown";
-    counts[category] += 1;
+function processSummary(row) {
+  if (row.done && Number.isFinite(row.ms)) {
+    const seconds = Math.round(row.ms / 1000);
+    return `用时 ${seconds >= 60 ? Math.floor(seconds / 60) + " 分钟 " : ""}${seconds % 60} 秒`;
   }
-  const parts = [];
-  if (counts.read) parts.push(`读取 ${counts.read} 个文件`);
-  if (counts.edit) parts.push(`修改 ${counts.edit} 处`);
-  if (counts.command) parts.push(`运行 ${counts.command} 条命令`);
-  if (counts.search) parts.push(`搜索 ${counts.search} 次`);
-  if (counts.web) parts.push(`联网 ${counts.web} 次`);
-  if (counts.unknown) parts.push(`调用 ${counts.unknown} 个工具`);
-  let text = parts.join("，") || "已运行工具";
-  if (mode === "minimal") text = `${tools.length} 个步骤`;
-  else if (mode === "complete") {
-    const names = tools.map((t) => String(t.name || t.category || "tool")).filter(Boolean).join("、");
-    if (names) text += ` · ${names.slice(0, 80)}`;
-  }
-  const dur = tools.reduce((sum, t) => sum + (Number(t.durationMs) || 0), 0);
-  if (dur > 0) text += ` · ${fmtDur(dur)}`;
-  const failed = tools.filter((t) => t.status === "error" || (typeof t.exitCode === "number" && t.exitCode !== 0)).length;
-  if (failed) text += ` · ${failed} 步失败`;
-  if (thinking && mode !== "minimal") text += " · 含思考";
-  return text;
+  const running = row.group.find(x => x.status === "running");
+  return !row.done && running ? `正在${toolTitle(running)}…` : "查看过程";
 }
-
-const TOOL_ICON = { command: "terminal", edit: "file-text", read: "file-text", search: "search", web: "info", unknown: "wrench" };
-const TOOL_LABEL = { command: "运行", edit: "修改", read: "读取", search: "搜索", web: "联网", unknown: "" };
-
 function toolLabel(item) {
   const category = item.category in TOOL_LABEL ? item.category : "unknown";
   return TOOL_LABEL[category] || String(item.name || "工具");
@@ -527,7 +506,6 @@ function detailBlock(id, label, text) {
 function processRow(view, row) {
   const tools = row.group.filter((x) => x.kind === "tool");
   const running = tools.some((t) => t.status === "running");
-  const failed = tools.some((t) => t.status === "error" || (typeof t.exitCode === "number" && t.exitCode !== 0));
   const head = h_flex()
     .id(`ph-${row.key}`)
     .tab_index(tabIndex(`ph-${row.key}`))
@@ -540,15 +518,14 @@ function processRow(view, row) {
     .hover((s) => s.bg(T.hover))
     .on_click((_e, cx) => view.toggleProcess(row.key, cx))
     .on_key_down((e, cx) => { if (isActivationKey(e)) { view.toggleProcess(row.key, cx); cx.stop_propagation(); } })
-    .child(icon(row.open ? "chevron-down" : "chevron-right", 12, T.caption))
-    .when(running, (el) => el.child(spinner(12, T.blue)))
-    .child(div().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink2).child(processSummary(row.group, view)))
-    .when(failed, (el) => el.child(dot(T.red, 6)));
+    .when(!row.done && running, (el) => el.child(spinner(12, T.ink3)))
+    .child(div().min_w(0).truncate().text_size(14).text_color("#929292").child(processSummary(row)))
+    .child(icon(row.open ? "chevron-down" : "chevron-right", 12, T.caption));
   const nodes = [head];
   if (row.open) {
     nodes.push(
       v_flex().w_full().min_w(0).pl(22).gap(2).max_h(400).overflow_y_scrollbar().children(
-        row.group.map((item) => (item.kind === "thinking" ? thinkingRow(item) : toolRow(view, item))),
+        row.group.map(item => item.kind === "assistant" ? prose(`comment-${item.id}`, item.text, T.ink2) : item.kind === "thinking" ? thinkingRow(item) : toolRow(view, item)),
       ),
     );
   }

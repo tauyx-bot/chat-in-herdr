@@ -1,6 +1,7 @@
 // Chat in Herdr native page: DSH-style sidebar, timeline, composer and cards
 // over one local Runtime (transport.js) that drives official agents via Herdr.
 import { View, div, image } from "gpui-kit";
+import { ensureProjectSpace, inPanelLayout, navigatePanel, publishAgents } from "./panel-hooks.js";
 import { h_flex, v_flex, Input, InputState, TextareaState } from "gpui-base";
 import { appHome, checking, hc, notify, pickFiles, pickFolder, readTextFile, terminals, window as herdrWindow } from "herdr";
 import { T, F, R, COLUMN, uiScale, applyTheme, applyFontSize } from "./render/tokens.js";
@@ -114,7 +115,7 @@ export default class ChatInHerdr extends View {
     this.sidebarDragging = false;
     this.hoverSession = null;
     this.processDetail = "standard";
-    this.fontSize = 14;
+    this.fontSize = 15;
     this.codeWrap = false;
     this.fullToolOutputs = {};
     this.prefetchTimers = {};
@@ -146,7 +147,7 @@ export default class ChatInHerdr extends View {
       this.applyTimelineSearch(this.timelineSearchInput.value());
       this.changed();
     });
-    this.composer = TextareaState.new({ placeholder: "询问 Agent，或描述你想完成的任务…" });
+    this.composer = TextareaState.new({ placeholder: "和 Codex 一起工作" });
     this.composer.set_auto_grow(1, 10);
     this.sentHistory = {};
     this.recall = null;
@@ -219,7 +220,38 @@ export default class ChatInHerdr extends View {
   }
 
   /** Redraws what changed: always the panel, the sidebar only when something it shows did. */
+  syncThumbnails() {
+    if (!this.ws) return;
+    const cache = this.thumbnails ??= new Map();
+    const paths = new Set(this.attachments || []);
+    for (const [source, entry] of cache) {
+      if (paths.has(source)) continue;
+      cache.delete(source);
+      if (entry.path) this.request("attach.release", { path: entry.path }).catch(() => {});
+    }
+    for (const path of paths) {
+      if (cache.has(path) || !/\.(png|jpe?g|gif|webp)$/i.test(path)) continue;
+      const entry = {};
+      cache.set(path, entry);
+      this.request("attach.preview", { path }).then(out => {
+        if (cache.get(path) !== entry) return this.request("attach.release", { path: out.path });
+        entry.path = out.path;
+        this.changed();
+      }).catch(() => {});
+    }
+  }
+
+  panelDelay(ms) {
+    return new Promise(resolve => this.viewCx.timer.after(ms, resolve));
+  }
+
   changed() {
+    if (this.summaryRows !== this.summaries || this.summarySessions !== this.sessions) {
+      this.summaryRows = this.summaries;
+      this.summarySessions = this.sessions;
+      publishAgents(this);
+    }
+    this.syncThumbnails();
     // Everything the sidebar reads. These are replaced, never mutated, so comparing references is enough.
     const seen = [
       this.machines, this.activeMachine, this.machineMenuOpen, this.activeAgent, this.query, this.projects, this.sessions,
@@ -690,7 +722,7 @@ export default class ChatInHerdr extends View {
       this.changed();
     }
     try {
-      const out = await this.request("history.list", { machine, cached });
+      const out = await this.request("history.list", { machine, cached, workspace: inPanelLayout() });
       if (machine !== this.activeMachine) return;
       this.projects = out?.projects ?? [];
       const sessions = out?.sessions ?? [];
@@ -1005,10 +1037,11 @@ export default class ChatInHerdr extends View {
           (item) => item.id === out.id && item.provider === provider && (item.machine || "local") === machine,
         );
         if (!session) {
-          session = { id: out.id, provider, machine, title: "新对话", projectKey: project || "", projectName: "", fresh: true };
+          session = { id: out.id, provider, machine, cwd: out.cwd, title: "新对话", projectKey: project || "", projectName: "", fresh: true };
           this.sessions = [session, ...this.sessions];
         }
         this.selectSession(session, cx);
+        await ensureProjectSpace(this, { ...session, cwd: out.cwd ?? session.cwd });
         this.error = null;
       } catch (error) {
         this.error = messageOf(error);
@@ -1086,6 +1119,7 @@ export default class ChatInHerdr extends View {
     const session = this.selected;
     cx.spawn(async (cx) => {
       try {
+        await ensureProjectSpace(this, session);
         await this.request("session.connect", { machine: session.machine || this.activeMachine, provider: session.provider, sessionId: session.id });
         this.error = null;
       } catch (error) {
@@ -1116,6 +1150,7 @@ export default class ChatInHerdr extends View {
     this.changed();
     this.viewCx.spawn(async () => {
       try {
+        await ensureProjectSpace(this, session);
         await this.request("session.send", {
           machine: session.machine || this.activeMachine,
           provider: session.provider,
@@ -2308,6 +2343,7 @@ export default class ChatInHerdr extends View {
   }
 
   render(cx) {
+    navigatePanel(this, cx);
     applyTheme(this.appearance);
     return h_flex()
       .id("chat-in-herdr")

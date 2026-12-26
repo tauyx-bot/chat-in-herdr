@@ -31,6 +31,8 @@ if (!(await exists(join(dist, "packages", "runtime", "src", "main.js")))) {
 const stamp = new Date().toISOString().replace(/[:.]/g, "-");
 const backupDir = join(stateDir, "backups", stamp);
 const hadMod = await exists(installedMod);
+const legacyBridge = join(installedMod, "workspace.js");
+const keepPanel = await exists(legacyBridge) && await exists(join(appHome, "mods", "cih-side"));
 const hadRuntime = await exists(runtimeRoot);
 await mkdir(backupDir, { recursive: true });
 if (hadMod) await cp(installedMod, join(backupDir, "mod"), { recursive: true });
@@ -53,6 +55,8 @@ await cp(join(root, "node_modules"), join(runtimeRoot, "node_modules"), { recurs
 
 await rm(installedMod, { recursive: true, force: true });
 await mkdir(installedMod, { recursive: true });
+if (keepPanel) await cp(join(backupDir, "mod", "workspace.js"), legacyBridge);
+await cp(keepPanel ? legacyBridge : join(root, "mods", "chat-in-herdr", "panel-hooks.js"), join(installedMod, "panel-hooks.js"));
 for (const name of ["transport.js", "store.js", "connection.js", "drafts.js", "actions.js", "mod.json"]) {
   await cp(join(root, "mods", "chat-in-herdr", name), join(installedMod, name));
 }
@@ -69,6 +73,8 @@ const config = {
 await writeFile(join(installedMod, "config.json"), JSON.stringify(config, null, 2) + "\n", "utf8");
 await cp(join(root, "mods", "chat-in-herdr", "main.js"), join(installedMod, "main.js"));
 
-const activatePanel = await preparePanel(appHome, root, backupDir);
-activatePanel();
+if (!keepPanel) {
+  const activatePanel = await preparePanel(appHome, root, backupDir);
+  activatePanel();
+}
 console.log(JSON.stringify({ ok: true, installedMod, runtimeRoot, backupDir, runtimeEntry, layout: "cih-panel" }, null, 2));

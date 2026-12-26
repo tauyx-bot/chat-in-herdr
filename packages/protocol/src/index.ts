@@ -58,6 +58,10 @@ export function isClientRequest(value: unknown): value is ClientRequest {
 export type SessionPhase = "idle" | "starting" | "working" | "waiting" | "error";
 
 export interface ChatItem {
+  messagePhase?: "commentary" | "final_answer";
+  turnId?: string;
+  turnDone?: boolean;
+  turnMs?: number;
   id: string;
   kind: string;
   text: string;
