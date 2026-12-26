@@ -1,7 +1,7 @@
 // DSH-style timeline: user bubble, assistant markdown with code cards,
 // collapsed process groups (thinking / tools) and notice/error rows.
 import { div, image } from "gpui-kit";
-import { h_flex, v_flex } from "gpui-base";
+import { h_flex, v_flex, TextView } from "gpui-base";
 import { T, F, R, COLUMN, monoFont } from "./tokens.js";
 import { hasMath, mathParts, prose } from "./markdown.js";
 import { growBlocks } from "./stream-blocks.js";
@@ -19,13 +19,25 @@ function fmtDur(ms) {
   return `${Math.floor(s / 60)} 分 ${Math.round(s % 60)} 秒`;
 }
 
+function isCodexContext(view, item) {
+  if (view.selected?.provider !== "codex" || item.kind !== "user" || item.pending || item.failed) return false;
+  const text = String(item.text ?? "").trim();
+  return /^<environment_context>[\s\S]*<\/environment_context>$/.test(text);
+}
+
+function userText(id, text) {
+  const escaped = text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+  return TextView.html(id, `<div>${escaped.replaceAll("\n", "<br>")}</div>`)
+    .selectable(true).min_w(0).text_color(T.ink);
+}
+
 /** Rows fed to the Timeline scroller: stable ids, plus an "earlier" header. */
 export function buildRows(view) {
   const rows = [];
-  const hidden = Math.max(0, view.items.length - view.timelineLimit);
+  const sourceItems = view.items.filter(item => !view.dismissedFailed?.has(item.id) && !isCodexContext(view, item));
+  const hidden = Math.max(0, sourceItems.length - view.timelineLimit);
   if (hidden > 0) rows.push({ id: "earlier", kind: "earlier", count: hidden });
   else if (view.items.length && view.pageMore !== false && !view.previewLoading) rows.push({ id: "earlier", kind: "earlier", count: 0 });
-  const sourceItems = view.dismissedFailed ? view.items.filter((item) => !view.dismissedFailed.has(item.id)) : view.items;
   const visible = hidden > 0 ? sourceItems.slice(-view.timelineLimit) : sourceItems;
   for (let i = 0; i < visible.length;) {
     const first = visible[i];
@@ -177,11 +189,11 @@ function codeCard(view, item, idPrefix, block) {
 
 function userRow(view, row) {
   const item = row.item;
-  const lines = String(item.text ?? "").split("\n");
+  const lines = String(item.text ?? "").replace(/\r\n?/g, "\n").split("\n");
   const long = lines.length > 12;
   const open = view.expandedMsgs && view.expandedMsgs.has(item.id);
-  const shownItem = long && !open ? { ...item, text: lines.slice(0, 12).join("\n") + "\n…" } : item;
-  const collapseAction = long ? h_flex().pt(2).child(linkBtn(`umore-${item.id}`, open ? "收起" : `展开全部 ${lines.length} 行`, (c) => view.toggleMsg(item.id, c), T.ink3)) : null;
+  const shownText = long && !open ? lines.slice(0, 12).join("\n") + "…" : lines.join("\n");
+  const collapseAction = long ? h_flex().pt(6).child(linkBtn(`umore-${item.id}`, open ? "收起" : "显示更多", (c) => view.toggleMsg(item.id, c), T.ink3)) : null;
   const meta = item.failed
     ? h_flex()
         .gap(4)
@@ -215,9 +227,9 @@ function userRow(view, row) {
                 .bg(T.bubble)
                 .px(16)
                 .py(10)
-                .children(richBlocks(view, shownItem, `u-${item.id}`)),
+                .child(userText(`u-${item.id}`, shownText))
+                .when(Boolean(collapseAction), el => el.child(collapseAction)),
             )
-            .when(Boolean(collapseAction), (el) => el.child(collapseAction))
             .when(Boolean(meta), (el) => el.child(meta)),
         ),
     );
@@ -252,7 +264,7 @@ function previousUserText(view, item) {
   const index = view.items.findIndex((entry) => entry.id === item.id);
   for (let i = index - 1; i >= 0; i--) {
     const entry = view.items[i];
-    if (entry && entry.kind === "user" && entry.text) return String(entry.text);
+    if (entry && entry.kind === "user" && entry.text && !isCodexContext(view, entry)) return String(entry.text);
   }
   return "";
 }

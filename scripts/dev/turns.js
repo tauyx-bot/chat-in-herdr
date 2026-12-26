@@ -9,7 +9,8 @@ export default async function turns(view, { shot, log, wait }) {
   view.previewLoading = false;
   view.sidebarCollapsed = true;
   view.items = [
-    { id: "u", kind: "user", text: "agents 有了，但 spaces 不对啊" },
+    { id: "context", kind: "user", text: "<environment_context><cwd>fixture</cwd></environment_context>" },
+    { id: "u", kind: "user", text: "气泡换行测试\n\n错误信息\n    at render (test.js:25)\n    at main (test.js:30)" },
     { id: "a", kind: "assistant", messagePhase: "commentary", text: "我会核对当前 Spaces 的机器、目录和名称。" },
     { id: "t", kind: "tool", name: "shell", category: "command", text: "npm test", status: "error", exitCode: 1 },
     { id: "b", kind: "assistant", messagePhase: "commentary", text: "查到新建对话和手动连接绕过了 Space 同步。" },
@@ -18,6 +19,7 @@ export default async function turns(view, { shot, log, wait }) {
   view.attachments = [appHome() + "/frame/welcome/herdr.png"];
   view.changed();
   const running = buildRows(view);
+  if (running.some(row => row.item?.id === "context")) throw Error("Codex context leaked into the timeline");
   if (running.some(row => row.action) || running.filter(row => row.item?.messagePhase === "commentary").length !== 2) throw Error("running");
   await shot("turn-live");
   view.items = view.items.map(x => ({ ...x, turnDone: true, turnMs: 135000 }));
