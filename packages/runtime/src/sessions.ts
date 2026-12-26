@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { basename, extname } from "node:path";
 import { CoreConnection } from "../../core-client/src/index.js";
 import {
@@ -167,7 +168,7 @@ export class SessionManager {
     this.broadcast({ t: "event", event: "session.status", key, machine, provider, id, status: "connecting" });
     const conn = await this.core();
     const targetMachine = machine === "local" ? null : machine;
-    const requestedCwd = stored.cwd ?? (targetMachine ? "/" : process.cwd());
+    const requestedCwd = stored.cwd || await this.workspaceHome(machine);
     let launchCwd = requestedCwd;
     if (!targetMachine) {
       try {
@@ -229,6 +230,10 @@ export class SessionManager {
     adapter.onEvent((event) => this.onEvent(live, event));
     this.setStatus(live, "connected");
     return { key, status: "connected" };
+  }
+
+  async workspaceHome(machine: string): Promise<string> {
+    return machine === "local" ? homedir() : this.remoteHome(await this.core(), machine);
   }
 
   private async remoteHome(conn: CoreConnection, machine: string): Promise<string> {

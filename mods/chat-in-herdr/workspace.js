@@ -16,14 +16,17 @@ export async function ensureProjectSpace(view, session) {
   if (machine && !machines().some(entry => entry.name === machine && entry.layout === "ready")) {
     throw new Error(`无法连接 ${machine} 的工作区，请重试`);
   }
-  const folder = session.cwd || "";
+  const folder = session.cwd || (await view.request("workspace.home", { machine: name })).folder;
+  const folderName = folder.split(/[\\/]+/).filter(Boolean).at(-1);
+  const projectName = !session.cwd || session.projectKey === "personal" ? "个人对话"
+    : (session.projectName && !["最近", "未归属项目"].includes(session.projectName) ? session.projectName : folderName) || "个人对话";
   const canonical = normalized(folder);
   const key = JSON.stringify([machine, canonical]);
   const match = () => spaces().find(space => space.machine === machine && normalized(space.folder) === canonical);
   if (match()) return;
   if (!pending.has(key)) {
     const request = (async () => {
-      run("space.new", { machine, ...(folder ? { folder } : {}), focus: false });
+      run("space.new", { machine, folder, name: projectName, focus: false });
       for (let i = 0; i < 50; i++) {
         await view.panelDelay(100);
         if (match()) return;

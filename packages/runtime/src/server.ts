@@ -598,6 +598,11 @@ export class RuntimeServer {
         reply(await this.sessions.queueOp(key, action, queueId, text));
         return;
       }
+      case "workspace.home": {
+        const machine = typeof request.machine === "string" && request.machine ? request.machine : "local";
+        reply({ folder: await this.sessions.workspaceHome(machine) });
+        return;
+      }
       case "session.connect": {
         const machine = typeof request.machine === "string" && request.machine ? request.machine : "local";
         const provider = typeof request.provider === "string" ? (request.provider as ProviderId) : null;

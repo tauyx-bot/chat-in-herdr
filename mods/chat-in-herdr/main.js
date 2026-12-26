@@ -961,6 +961,7 @@ export default class ChatInHerdr extends View {
           this.sessions = [session, ...this.sessions];
         }
         this.selectSession(session, cx);
+        await ensureProjectSpace(this, { ...session, cwd: out.cwd ?? session.cwd });
         this.error = null;
       } catch (error) {
         this.error = messageOf(error);
@@ -1038,6 +1039,7 @@ export default class ChatInHerdr extends View {
     const session = this.selected;
     cx.spawn(async (cx) => {
       try {
+        await ensureProjectSpace(this, session);
         await this.request("session.connect", { machine: session.machine || this.activeMachine, provider: session.provider, sessionId: session.id });
         this.error = null;
       } catch (error) {
@@ -1047,12 +1049,17 @@ export default class ChatInHerdr extends View {
     });
   }
 
+  async sendInWorkspace(session, payload) {
+    await ensureProjectSpace(this, session);
+    return this.request("session.send", payload);
+  }
+
   retryText(text, cx) {
     if (!this.selected || !this.ws) return;
     const session = this.selected;
     const clientId = `r-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
     this.timeline.toBottom();
-    this.request("session.send", {
+    this.sendInWorkspace(session, {
       machine: session.machine || this.activeMachine,
       provider: session.provider,
       sessionId: session.id,
@@ -1419,8 +1426,7 @@ export default class ChatInHerdr extends View {
     this.request("draft.set", { key, text: "" }).catch(() => {});
     cx.spawn(async (cx) => {
       try {
-        await ensureProjectSpace(this, session);
-        await this.request("session.send", {
+        await this.sendInWorkspace(session, {
           machine: session.machine || this.activeMachine,
           provider: session.provider,
           sessionId: session.id,
@@ -1463,8 +1469,7 @@ export default class ChatInHerdr extends View {
     this.changed();
     cx.spawn(async (cx) => {
       try {
-        await ensureProjectSpace(this, session);
-        await this.request("session.send", {
+        await this.sendInWorkspace(session, {
           machine: session.machine || this.activeMachine,
           provider: session.provider,
           sessionId: session.id,
