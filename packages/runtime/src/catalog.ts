@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { AgentModel, ProviderId } from "../../providers/src/index.js";
 
@@ -27,9 +27,20 @@ export async function localCatalog(provider: ProviderId, home = homedir()): Prom
     return parseCatalog(provider, result.stdout);
   }
   const files = provider === "pi" ? [".pi/agent/models.json"] : [".codex/model-catalog.json", ".codex/models_cache.json"];
+  if (provider === "codex") {
+    try {
+      const config = await readFile(join(home, ".codex/config.toml"), "utf8");
+      const root = config.split(/^\s*\[/m, 1)[0] ?? "";
+      const setting = /^\s*model_catalog_json\s*=\s*("(?:\\.|[^"\\])*"|'[^']*')/m.exec(root)?.[1];
+      if (setting) {
+        const path = setting.startsWith("'") ? setting.slice(1, -1) : JSON.parse(setting);
+        files.unshift(resolve(home, ".codex", path));
+      }
+    } catch { /* Fall back to the standard catalog paths. */ }
+  }
   for (const file of files) {
     try {
-      const models = parseCatalog(provider, JSON.parse(await readFile(join(home, file), "utf8")));
+      const models = parseCatalog(provider, JSON.parse(await readFile(resolve(home, file), "utf8")));
       if (models.length) return models;
     } catch { /* Another catalog or the last known list may still be available. */ }
   }
