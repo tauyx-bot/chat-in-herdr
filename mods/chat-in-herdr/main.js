@@ -8,7 +8,7 @@ import { T, F, R, COLUMN, uiScale, applyTheme, applyFontSize } from "./render/to
 import { hasMath, mathParts, prose } from "./render/markdown.js";
 import { renderSidebar, AGENTS } from "./render/sidebar.js";
 import { timelineView } from "./render/timeline.js";
-import { syncEffortSlider, renderComposer, commandsFor } from "./render/composer.js";
+import { renderComposer, commandsFor } from "./render/composer.js";
 import { renderCards } from "./render/cards.js";
 import { icon, iconBtn, linkBtn, menuShell, menuItem, popover, dot, primaryBtn, tabIndex, isActivationKey } from "./render/ui.js";
 import { renderGallery } from "./render/components.js";
@@ -246,7 +246,6 @@ export default class ChatInHerdr extends View {
   }
 
   changed() {
-    syncEffortSlider(this);
     if (this.summaryRows !== this.summaries || this.summarySessions !== this.sessions) {
       this.summaryRows = this.summaries;
       this.summarySessions = this.sessions;
@@ -1473,6 +1472,12 @@ export default class ChatInHerdr extends View {
   }
 
   handleEscape(cx) {
+    if (this.modelMenuOpen) {
+      this.modelMenuOpen = false;
+      this.modelListOpen = false;
+      this.changed();
+      return;
+    }
     if (this.searchOpen) {
       this.closeTimelineSearch(cx);
       return;
@@ -1798,6 +1803,7 @@ export default class ChatInHerdr extends View {
         if (this.selectedKey !== key) return;
         if (op2 === "set_model") {
           this.modelId = payload.modelId;
+          this.modelListOpen = false;
           const model = this.models.find(entry => entry.id === this.modelId);
           if (!model?.reasoning?.includes(this.thinking)) this.thinking = model?.defaultReasoning ?? null;
         }
