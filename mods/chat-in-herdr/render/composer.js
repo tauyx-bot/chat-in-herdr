@@ -8,7 +8,7 @@ import { icon, iconBtn, spinner, menuShell, menuItem, popover, linkBtn, tabIndex
 export const AGENT_CAPS = {
   codex: { models: true, thinking: true, permission: true, plan: true, goal: true },
   pi: { models: true, thinking: true, permission: false, plan: false, goal: false },
-  cursor: { models: false, thinking: false, permission: false, plan: false, goal: false },
+  cursor: { models: true, thinking: false, permission: false, plan: false, goal: false },
 };
 
 const PERMISSIONS = [
@@ -142,7 +142,7 @@ function attachmentChips(view, cx) {
 
 function modelMenu(view) {
   const items = view.models.length
-    ? view.models.slice(0, 60).map((model) =>
+    ? view.models.map((model) =>
         menuItem(
           `cip-model-${model.id}`,
           String(model.name || model.id),
@@ -154,9 +154,9 @@ function modelMenu(view) {
         ),
       )
     : [
-        div().px(8).py(6).text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.caption).child("还没有读取过这台机器的模型"),
-        menuItem("cip-model-load", view.modelsLoading ? "正在读取…" : "启动 Agent 并读取", false, (c) => view.fetchModels(c)),
+        div().px(8).py(6).text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.caption).child(view.modelsLoading ? "正在读取…" : view.modelsError || "没有可用模型"),
       ];
+  if (!view.modelsLoading) items.push(menuItem("cip-model-load", "刷新模型", false, () => { view.loadModels(true); view.changed(); }));
   return menuShell(260).max_h(320).overflow_y_scrollbar().children(items);
 }
 
@@ -260,7 +260,7 @@ function toolbar(view, cx) {
   }, attachButton(view, cx), content)];
   const right = [popover("cip-model-menu", "bottom_right", view.modelMenuOpen, open => {
     view.modelMenuOpen = open; view.changed();
-  }, chip("cip-model-btn", modelLabel(view), { chevron: true }), modelMenu(view))];
+  }, chip("cip-model-btn", modelLabel(view), { chevron: true }), view.modelMenuOpen ? modelMenu(view) : div())];
   right.push(sendButton(view, cx));
   return h_flex().w_full()
     .min_h(44)

@@ -22,7 +22,7 @@ function stamp(path: string): string {
 function localRevision(session: HistorySession, home: string): string {
   if (session.provider !== "cursor") return session.path ? stamp(session.path) : "-";
   // Cursor's store is SQLite: recent writes may only be in the WAL.
-  const db = join(home, ".cursor", "acp-sessions", session.id, "store.db");
+  const db = session.path || join(home, ".cursor", "acp-sessions", session.id, "store.db");
   return `${stamp(db)}/${stamp(`${db}-wal`)}`;
 }
 

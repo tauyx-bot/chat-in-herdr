@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { CursorCli } from "../../providers/src/cursor-cli.js";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, extname } from "node:path";
@@ -250,6 +251,9 @@ export class SessionManager {
   /** The default OpenAgent: through herdr-core, with the provider's official protocol. */
   private async startAgent({ machine, provider, cwd, session }: OpenAgentRequest): Promise<{ adapter: AgentAdapter; id: string }> {
     const conn = await this.core();
+    if (provider === "cursor" && machine === "local" && session?.path && /[\\/]\.cursor[\\/]chats[\\/]/i.test(session.path)) {
+      return { adapter: new CursorCli(conn, cwd, session.id), id: session.id };
+    }
     const launched = await launchAgent(conn, {
       provider,
       machine: machine === "local" ? null : machine,
@@ -955,7 +959,7 @@ export class SessionManager {
     const setting = this.settingOf(op, payload);
     const current = this.sessions.get(key);
     if (setting && (!current || current.status === "error")) {
-      if (provider === "cursor" || (provider === "pi" && setting.permission)) throw new Error(`${provider} does not support this setting`);
+      if ((provider === "cursor" && !setting.model) || (provider === "pi" && setting.permission)) throw new Error(`${provider} does not support this setting`);
       // Picking a setting doesn't start an agent; it takes effect with the next message.
       this.chosen.set(key, { ...this.chosen.get(key), ...setting });
       this.setSettings(key, setting);

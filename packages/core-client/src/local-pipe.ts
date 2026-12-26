@@ -77,6 +77,7 @@ export class LocalPipeProcess {
   private buffer: Buffer<ArrayBufferLike> = Buffer.alloc(0);
   private stderrBuffer = "";
   private closed = false;
+  private inputFinished = false;
 
   private constructor(
     conn: CoreConnection,
@@ -110,7 +111,7 @@ export class LocalPipeProcess {
       for (const listener of this.exitListeners) listener();
     };
     outputSocket.on("close", exited);
-    inputSocket.on("close", exited);
+    inputSocket.on("close", () => { if (!this.inputFinished) exited(); });
     inputSocket.on("error", exited);
     outputSocket.on("error", exited);
     errorSocket.on("error", () => {});
@@ -204,6 +205,12 @@ export class LocalPipeProcess {
 
   writeRaw(bytes: string | Uint8Array): void {
     this.inputSocket.write(bytes);
+  }
+
+  /** One-shot CLI prompts end at EOF, before the response arrives on stdout. */
+  finishInput(text: string): void {
+    this.inputFinished = true;
+    this.inputSocket.end(text);
   }
 
   get stderrTail(): string {

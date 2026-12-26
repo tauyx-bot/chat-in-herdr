@@ -101,7 +101,7 @@ export class CursorAdapter implements AgentAdapter {
   }
 
   capabilities(): Capabilities {
-    return { models: false, thinking: false, plans: false, goals: false, asks: false, approvals: true, images: true, interrupt: true };
+    return { models: true, thinking: false, plans: false, goals: false, asks: false, approvals: true, images: true, interrupt: true };
   }
 
   onEvent(listener: (event: AgentEvent) => void): () => void {
@@ -164,6 +164,13 @@ export class CursorAdapter implements AgentAdapter {
     });
   }
 
+  private models: Array<{id: string; name: string}> = [];
+  async listModels() { return this.models; }
+  async setModel(modelId: string) {
+    if (!this.sessionId) throw new Error("no Cursor session is open");
+    await this.rpc.request("session/set_model", { sessionId: this.sessionId, modelId }, 30_000);
+  }
+
   async openSession(sessionId?: string, cwd?: string): Promise<{ sessionId: string }> {
     const result: any = sessionId
       ? await this.rpc.request("session/load", { sessionId, cwd: cwd ?? this.cwd, mcpServers: [] }, 60_000)
@@ -171,6 +178,7 @@ export class CursorAdapter implements AgentAdapter {
     const id = typeof result?.sessionId === "string" ? result.sessionId : sessionId ?? null;
     if (!id) throw new Error("Cursor did not return a sessionId");
     this.sessionId = id;
+    this.models = (result?.models?.availableModels ?? []).map((m: any) => ({ id: m.modelId, name: m.name || m.modelId }));
     return { sessionId: id };
   }
 

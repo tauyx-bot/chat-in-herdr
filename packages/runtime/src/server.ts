@@ -2,6 +2,7 @@ import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readdirSync } from "node:fs";
 import { copyFile, mkdir, stat, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
+import { localCatalog, remoteCatalogScript } from "./catalog.js";
 import { join } from "node:path";
 import type { Server } from "node:net";
 import {
@@ -27,7 +28,7 @@ import { syncLocalHistory } from "../../storage/src/sync.js";
 import { HistoryStore, type StoredSession } from "../../storage/src/history-store.js";
 import type { AgentModel, ProviderId } from "../../providers/src/types.js";
 import { PreviewCache, type Preview } from "../../history/src/preview-cache.js";
-import { previewCodexWindow, previewPiWindow, type PreviewItem, type PreviewWindow } from "../../history/src/preview.js";
+import { previewCodexWindow, previewPiWindow, previewCursor, type PreviewItem, type PreviewWindow } from "../../history/src/preview.js";
 import {
   listMachines,
   readRemoteCodexHistory,
@@ -90,6 +91,7 @@ export class RuntimeServer {
   private readonly remoteHistory = new Map<string, Promise<boolean>>();
   /** By preference key `models:<machine>:<provider>`: machines can have different accounts and versions. */
   private readonly modelCache = new Map<string, AgentModel[]>();
+  private readonly modelReads = new Map<string, Promise<AgentModel[]>>();
   private readonly remoteSeen = new Map<string, string>();
   private readonly epoch = randomUUID();
   private readonly runtimeId = randomUUID();
@@ -546,6 +548,11 @@ export class RuntimeServer {
           reply({ items: win.items.slice(start, end), more: start > 0 });
           return;
         }
+        if (session.provider === "cursor") {
+          const items = previewCursor(session, limit + 1, this.home, before);
+          reply({ items: items.slice(-limit), more: items.length > limit });
+          return;
+        }
         if (session.provider !== "codex" && session.provider !== "pi") {
           reply({ items: [], more: false });
           return;
@@ -592,7 +599,24 @@ export class RuntimeServer {
           return;
         }
         const cacheKey = `models:${machine}:${provider}`;
-        reply({ models: this.modelCache.get(cacheKey) ?? this.history.getPreference(cacheKey) ?? [] });
+        const cached = this.modelCache.get(cacheKey) ?? this.history.getPreference(cacheKey);
+        if (request.discover !== true || (this.modelCache.has(cacheKey) && !request.refresh)) {
+          reply({ models: cached ?? [] });
+          return;
+        }
+        let read = this.modelReads.get(cacheKey);
+        if (!read) {
+          read = this.readCatalog(machine, provider).finally(() => this.modelReads.delete(cacheKey));
+          this.modelReads.set(cacheKey, read);
+        }
+        try {
+          const models = await read;
+          if (models.length) this.rememberModels(machine, provider, models);
+          reply({ models: models.length ? models : cached ?? [] });
+        } catch {
+          if (Array.isArray(cached) && cached.length) reply({ models: cached });
+          else fail("unavailable", "未能读取模型目录，请检查机器连接或 Agent 登录状态");
+        }
         return;
       }
       case "state.list": {
@@ -846,6 +870,17 @@ export class RuntimeServer {
   }
 
   /** Kept across restarts, so the menu is filled before any agent has started. */
+  private async readCatalog(machine: string, provider: ProviderId): Promise<AgentModel[]> {
+    if (machine === "local") return localCatalog(provider, this.home);
+    if (provider === "cursor") return [];
+    const conn = await this.sessions.coreConnection();
+    const result = await conn.request<any>("machine.exec", {
+      on: machine, argv: ["python3", "-c", remoteCatalogScript, provider], timeout: 10,
+    }, 15_000);
+    if (result.code !== 0) throw new Error("远端模型目录读取失败");
+    return JSON.parse(Buffer.from(result.stdout, "base64").toString("utf8"));
+  }
+
   private rememberModels(machine: string, provider: ProviderId, models: AgentModel[]): void {
     if (this.closed || !models.length) return;
     this.modelCache.set(`models:${machine}:${provider}`, models);

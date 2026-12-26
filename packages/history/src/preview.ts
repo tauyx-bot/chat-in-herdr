@@ -379,8 +379,9 @@ export function previewPiWindow(session: HistorySession, maxBytes = 2 * 1024 * 1
  * blobs with a role and content are previewable; binary/opaque records are
  * intentionally skipped rather than guessed at.
  */
-export function previewCursor(session: HistorySession, limit = 120, home = homedir()): PreviewItem[] {
-  const path = join(home, ".cursor", "acp-sessions", session.id, "store.db");
+export function previewCursor(session: HistorySession, limit = 120, home = homedir(), before = ""): PreviewItem[] {
+  if (before && !/^c\d+$/.test(before)) return [];
+  const path = session.path || join(home, ".cursor", "acp-sessions", session.id, "store.db");
   if (!existsSync(path)) return [];
   let db: DatabaseSync;
   try {
@@ -391,9 +392,11 @@ export function previewCursor(session: HistorySession, limit = 120, home = homed
   const items: PreviewItem[] = [];
   try {
     const rows = db
-      .prepare("SELECT rowid, data FROM (SELECT rowid, data FROM blobs ORDER BY rowid DESC LIMIT 400) ORDER BY rowid")
-      .all() as any[];
+      .prepare(`SELECT rowid, data FROM blobs WHERE rowid < ? AND hex(substr(data,1,1)) = '7B'
+                AND length(data) <= 4194304 ORDER BY rowid DESC`)
+      .iterate(before ? Number(before.slice(1)) : Number.MAX_SAFE_INTEGER);
     for (const row of rows) {
+      if (!(row.data instanceof Uint8Array) && typeof row.data !== "string") continue;
       const raw = Buffer.from(row.data);
       if (raw.length === 0 || raw[0] !== 0x7b) continue;
       let value: any;
@@ -403,15 +406,22 @@ export function previewCursor(session: HistorySession, limit = 120, home = homed
         continue;
       }
       if (value.role !== "user" && value.role !== "assistant") continue;
-      const text = clip(blocksText(value.content));
+      let text = blocksText(value.content);
+      if (value.role === "user") {
+        const query = text.match(/<user_query>([\s\S]*?)<\/user_query>/);
+        if (query) text = query[1]!.trim();
+        else if (text.startsWith("<user_info>") || text.includes("<transcript_location>")) continue;
+      }
+      text = clip(text);
       if (text) items.push({ id: `c${row.rowid}`, kind: value.role, text });
+      if (items.length >= limit) break;
     }
   } catch {
     // An unavailable/opaque store is a metadata-only preview.
   } finally {
     db.close();
   }
-  return items.slice(-limit);
+  return items.reverse();
 }
 
 export function readSessionPreview(session: HistorySession, limit = 120, home = homedir()): PreviewItem[] {

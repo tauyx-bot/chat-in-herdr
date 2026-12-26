@@ -12,7 +12,7 @@ export function makePanelLayout(tree) {
   const top = sidebar?.children.findIndex(node => node.id === "sidebar-top") ?? -1;
   const tabs = work?.children.find(node => node.id === "tabs");
   if (top < 0 || !tabs) throw new Error("Unsupported Herdr layout structure");
-  if (["chat-in-herdr-tabs", "yc-history-tabs"].includes(tabs.content.mod)) tabs.content.mod = "sheet-tabs";
+  if (tabs.content.mod === "chat-in-herdr-tabs") tabs.content.mod = "sheet-tabs";
   sidebar.children.splice(top + 1, 0, launcher("cih-launcher", "launcher", 34));
   tree.children[tree.children.indexOf(work)] = {
     id: "cih-workspace", type: "stack", active: "work", ...(work.size ? { size: work.size } : {}),

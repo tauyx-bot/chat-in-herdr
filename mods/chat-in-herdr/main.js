@@ -147,7 +147,7 @@ export default class ChatInHerdr extends View {
       this.applyTimelineSearch(this.timelineSearchInput.value());
       this.changed();
     });
-    this.composer = TextareaState.new({ placeholder: "和 Codex 一起工作" });
+    this.composer = TextareaState.new({ placeholder: "发消息或创建任务…" });
     this.composer.set_auto_grow(1, 10);
     this.sentHistory = {};
     this.recall = null;
@@ -1758,40 +1758,22 @@ export default class ChatInHerdr extends View {
   }
 
   /** What the Runtime knows about models. It doesn't start an agent; later news come as models.changed. */
-  loadModels() {
+  loadModels(refresh = false) {
     if (!this.selected || !this.ws) return;
     const session = this.selected;
     const key = this.selectedKey;
-    this.request("models.list", { machine: session.machine || this.activeMachine, provider: session.provider })
-      .then((out) => {
-        if (this.selectedKey !== key || !out?.models?.length) return;
-        this.models = out.models;
-        this.changed();
-      })
-      .catch(() => {});
-  }
-
-  /** The menu's "load models": starts the agent, so only on request. */
-  fetchModels(cx) {
-    if (!this.selected || !this.ws || this.modelsLoading) return;
-    const session = this.selected;
-    const key = this.selectedKey;
+    const request = this.modelRequest = (this.modelRequest || 0) + 1;
     this.modelsLoading = true;
-    this.changed();
-    this.request("session.control", {
-      machine: session.machine || this.activeMachine,
-      provider: session.provider,
-      sessionId: session.id,
-      op2: "models",
-      payload: {},
-    })
+    this.modelsError = null;
+    this.request("models.list", { machine: session.machine || this.activeMachine, provider: session.provider, discover: true, refresh })
       .then((out) => {
-        if (this.selectedKey === key) this.models = Array.isArray(out?.models) ? out.models : [];
+        if (this.selectedKey === key && request === this.modelRequest) this.models = out?.models || [];
       })
       .catch((error) => {
-        if (this.selectedKey === key) this.error = messageOf(error);
+        if (this.selectedKey === key && request === this.modelRequest) this.modelsError = messageOf(error);
       })
       .finally(() => {
+        if (request !== this.modelRequest) return;
         this.modelsLoading = false;
         this.changed();
       });

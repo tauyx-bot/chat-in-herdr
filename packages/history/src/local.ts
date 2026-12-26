@@ -297,7 +297,8 @@ export function readPiHistory(home = homedir()): HistorySession[] {
 export function readCursorHistory(home = homedir()): HistorySession[] {
   const seen = new Set<string>();
   const out: HistorySession[] = [];
-  const add = (id: string, meta: any, fallback: number) => {
+  const add = (path: string, meta: any, fallback: number) => {
+    const id = basename(resolve(path, ".."));
     if (!id || seen.has(id) || meta?.hasConversation === false) return;
     seen.add(id);
     const cwd = str(meta?.cwd) || null;
@@ -305,6 +306,7 @@ export function readCursorHistory(home = homedir()): HistorySession[] {
     out.push({
       id,
       provider: "cursor",
+      path: resolve(path, "..", "store.db"),
       title: clean(str(meta?.title) || `Cursor · ${id.slice(0, 8)}`),
       cwd,
       updatedAt: Number(meta?.updatedAtMs ?? meta?.createdAtMs ?? fallback),
@@ -317,12 +319,12 @@ export function readCursorHistory(home = homedir()): HistorySession[] {
   };
   for (const path of walkFiles(join(home, ".cursor", "acp-sessions"), (file) => basename(file) === "meta.json", 2)) {
     try {
-      add(basename(resolve(path, "..")), readJson(path), statSync(path).mtimeMs);
+      add(path, readJson(path), statSync(path).mtimeMs);
     } catch {}
   }
   for (const path of walkFiles(join(home, ".cursor", "chats"), (file) => basename(file) === "meta.json", 4)) {
     try {
-      add(basename(resolve(path, "..")), readJson(path), statSync(path).mtimeMs);
+      add(path, readJson(path), statSync(path).mtimeMs);
     } catch {}
   }
   return out.sort((a, b) => b.updatedAt - a.updatedAt);

@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { previewCursor } from "../../packages/history/src/preview.js";
+import { parseCatalog } from "../../packages/runtime/src/catalog.js";
 import {
   readCodexHistory,
   readCursorHistory,
@@ -64,6 +66,32 @@ test("Pi JSONL preview maps text, thinking and tool blocks", async () => {
   } finally {
     await removeDir(home);
   }
+});
+
+test("Cursor CLI pages the right database and only shows user queries", async () => {
+  const home = await mkdtemp(join(tmpdir(), "cursor-chat-"));
+  try {
+    const dir = join(home, ".cursor", "chats", "workspace", "session");
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "meta.json"), JSON.stringify({ cwd: home, title: "CLI" }));
+    const db = new DatabaseSync(join(dir, "store.db"));
+    db.exec("CREATE TABLE blobs (data BLOB)");
+    const insert = db.prepare("INSERT INTO blobs VALUES (?)");
+    for (const [role, content] of [["user", "<user_info>context"], ["user", "<timestamp>now</timestamp><user_query>hello</user_query>"], ["assistant", "world"]]) {
+      insert.run(Buffer.from(JSON.stringify({ role, content })));
+    }
+    db.close();
+    const session = readCursorHistory(home)[0]!;
+    const last = previewCursor(session, 1, home);
+    assert.equal(last[0]?.text, "world");
+    assert.deepEqual(previewCursor(session, 10, home, last[0]!.id).map(x => x.text), ["hello"]);
+  } finally { await removeDir(home); }
+});
+
+test("offline catalogs expose model metadata only", () => {
+  assert.deepEqual(parseCatalog("cursor", "Available models\nauto - Auto (default)\n"), [{id: "auto", name: "Auto (default)"}]);
+  assert.deepEqual(parseCatalog("pi", {providers: {local: {apiKey: "secret", models: [{id: "ds"}]}}}), [{id: "ds", name: "ds", provider: "local"}]);
+  assert.deepEqual(parseCatalog("codex", {models: [{slug: "c", supported_reasoning_levels: [{effort: "high"}]}]})[0]?.reasoning, ["high"]);
 });
 
 test("Cursor store.db preview reads JSON message blobs and skips opaque records", async () => {
