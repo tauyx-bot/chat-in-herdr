@@ -293,6 +293,7 @@ export class RuntimeServer {
             pinned: session.pinned,
             projectKey: session.projectKey,
             projectName: session.projectName,
+            ...(request.workspace === true ? { cwd: session.cwd } : {}),
             machine,
           })),
         });

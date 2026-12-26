@@ -18,6 +18,8 @@ import { openLink } from "./transport.js";
 import { applyOps, phaseStatus, sessionLiveKey, friendlyError, messageOf, parseJson, wait, stateDirFromHome } from "./store.js";
 import { readConfig, readRecord as readRecordFile, connectRuntime, stopOwnRuntime as stopRuntimeProcess } from "./connection.js";
 
+import { ensureProjectSpace, inPanelLayout, navigatePanel, publishAgents } from "./workspace.js";
+
 const MOD = "chat-in-herdr";
 const PROTOCOL = 2;
 const PREVIEWS_KEPT = 40;
@@ -210,6 +212,11 @@ export default class ChatInHerdr extends View {
 
   /** Redraws what changed: always the panel, the sidebar only when something it shows did. */
   changed() {
+    if (this.summaryRows !== this.summaries || this.summarySessions !== this.sessions) {
+      this.summaryRows = this.summaries;
+      this.summarySessions = this.sessions;
+      publishAgents(this);
+    }
     // Everything the sidebar reads. These are replaced, never mutated, so comparing references is enough.
     const seen = [
       this.machines, this.activeMachine, this.machineMenuOpen, this.activeAgent, this.query, this.projects, this.sessions,
@@ -315,6 +322,10 @@ export default class ChatInHerdr extends View {
     const waiting = [...this.pending.values()];
     this.pending = new Map();
     for (const { reject } of waiting) reject(new Error(reason));
+  }
+
+  panelDelay(ms) {
+    return new Promise(resolve => this.viewCx.timer.after(ms, resolve));
   }
 
   async request(op, extra = {}) {
@@ -642,7 +653,7 @@ export default class ChatInHerdr extends View {
       this.changed();
     }
     try {
-      const [out, live] = await Promise.all([this.request("history.list", { machine, cached }), this.request("session.list")]);
+      const [out, live] = await Promise.all([this.request("history.list", { machine, cached, workspace: inPanelLayout() }), this.request("session.list")]);
       if (machine !== this.activeMachine) return;
       this.projects = out?.projects ?? [];
       this.sessions = out?.sessions ?? [];
@@ -946,7 +957,7 @@ export default class ChatInHerdr extends View {
           (item) => item.id === out.id && item.provider === provider && (item.machine || "local") === machine,
         );
         if (!session) {
-          session = { id: out.id, provider, machine, title: "新对话", projectKey: project || "", projectName: "", fresh: true };
+          session = { id: out.id, provider, machine, cwd: out.cwd ?? extra.cwd, title: "新对话", projectKey: project || "", projectName: "", fresh: true };
           this.sessions = [session, ...this.sessions];
         }
         this.selectSession(session, cx);
@@ -1408,6 +1419,7 @@ export default class ChatInHerdr extends View {
     this.request("draft.set", { key, text: "" }).catch(() => {});
     cx.spawn(async (cx) => {
       try {
+        await ensureProjectSpace(this, session);
         await this.request("session.send", {
           machine: session.machine || this.activeMachine,
           provider: session.provider,
@@ -1451,6 +1463,7 @@ export default class ChatInHerdr extends View {
     this.changed();
     cx.spawn(async (cx) => {
       try {
+        await ensureProjectSpace(this, session);
         await this.request("session.send", {
           machine: session.machine || this.activeMachine,
           provider: session.provider,
@@ -2198,6 +2211,7 @@ export default class ChatInHerdr extends View {
   }
 
   render(cx) {
+    navigatePanel(this, cx);
     applyTheme(this.appearance);
     return h_flex()
       .id("chat-in-herdr")
@@ -2224,7 +2238,7 @@ export default class ChatInHerdr extends View {
           } else {
             this.sidebarCollapsed = this.sidebarWideCollapsed;
           }
-          this.changed();
+          cx.timer.after(0, () => this.changed());
         }
       })
       .when(!this.sidebarCollapsed && !this.narrow, (el) => el.child(this.sidebar))

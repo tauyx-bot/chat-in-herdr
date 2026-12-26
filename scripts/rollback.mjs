@@ -1,3 +1,4 @@
+import { restorePanel } from "./panel.mjs";
 // Restore the most recent backup made by scripts/install.mjs.
 import { cp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -40,4 +41,5 @@ try {
   else if (strip && strip.hadClone && (await exists(join(backupDir, "tabstrip")))) await cp(join(backupDir, "tabstrip"), clone, { recursive: true });
 } catch {}
 
+await restorePanel(appHome, backupDir);
 console.log(JSON.stringify({ ok: true, restoredFrom: backupDir, hadMod: manifest.hadMod, hadRuntime: manifest.hadRuntime }, null, 2));

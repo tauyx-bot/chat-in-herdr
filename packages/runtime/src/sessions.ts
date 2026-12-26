@@ -250,7 +250,7 @@ export class SessionManager {
     provider: ProviderId,
     projectKey?: string,
     cwd?: string,
-  ): Promise<{ key: string; id: string; status: SessionStatus }> {
+  ): Promise<{ key: string; id: string; status: SessionStatus; cwd: string }> {
     const conn = await this.core();
     const targetMachine = machine === "local" ? null : machine;
     let requestedCwd = typeof cwd === "string" && cwd ? cwd : undefined;
@@ -313,7 +313,7 @@ export class SessionManager {
     adapter.onEvent((event) => this.onEvent(live, event));
     this.setStatus(live, "connected");
     this.broadcast({ t: "event", event: "session.created", key, machine, provider, id });
-    return { key, id, status: "connected" };
+    return { key, id, status: "connected", cwd: launchCwd };
   }
 
   private onEvent(live: LiveSession, event: AgentEvent): void {

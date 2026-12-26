@@ -7,6 +7,8 @@
 //
 // drive.js (default: bench.js next to this file) exports
 //   default async (view, { wait, log, until, panel }) => {}
+import { makePanelLayout } from "../panel.mjs";
+import { homedir } from "node:os";
 import { spawn, spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -49,9 +51,23 @@ writeFileSync(join(assets, "config.json"), JSON.stringify({
 }));
 writeFileSync(join(home, "settings.json"), JSON.stringify({ sounds: { enabled: false } }));
 writeFileSync(join(home, "shared.json"), JSON.stringify({ "frame.welcomed": "skipped" })); // no first-run dialog over the page
-writeFileSync(join(home, "layouts", "live.json"), JSON.stringify({
-  id: "root", type: "row", children: [{ id: "chat", type: "block", content: { mod: "cih-live" } }],
-}));
+const panel = args.includes("--panel");
+const liveLayout = { id: "root", type: "row", children: [{ id: "chat", type: "block", content: { mod: "cih-live" } }] };
+if (panel) {
+  const shipped = join(homedir(), ".config", "herdr-app");
+  const launcher = join(home, "mods", "cih-launcher");
+  mkdirSync(launcher);
+  cpSync(join(source, "launcher.js"), join(launcher, "main.js"));
+  writeFileSync(join(launcher, "mod.json"), '{"place":"none"}');
+  const tree = makePanelLayout(JSON.parse(readFileSync(join(shipped, "layouts", "main.json"), "utf8")));
+  const stack = tree.children.find(node => node.id === "cih-workspace");
+  stack.children[1].children[1].content.mod = "cih-live";
+  for (const node of tree.children.find(node => node.id === "sidebar").children.find(node => node.id === "sidebar-lists").children) {
+    if (node.content?.mod === "cih-side") node.content.mod = "sheet-side";
+  }
+  Object.assign(liveLayout, tree);
+}
+writeFileSync(join(home, "layouts", "live.json"), JSON.stringify(liveLayout));
 writeFileSync(join(mod, "main.js"), `
 import App from "./app.js";
 import drive from "./drive.js";
@@ -97,6 +113,15 @@ try {
   await until("the Runtime", () => existsSync(join(state, "runtime.json")), 10000);
   windowProcess = spawn("herdr-app", [], { env, stdio: "ignore" });
   await until("the window", () => app("do", "layout.switch", "--name", "live").status === 0, 20000);
+  if (panel) {
+    for (const child of ["cih-chat", "work", "cih-chat"]) {
+      const switchResult = app("do", "layout.select", JSON.stringify({ stack: "cih-workspace", child }));
+      if (switchResult.status !== 0) throw new Error(switchResult.stderr);
+      await sleep(150);
+    }
+    const errors = JSON.parse(app("status").stdout).errors.filter(error => !error.startsWith("layout ubuntu26:") && !error.startsWith("mod chat-in-herdr: no mod folder"));
+    if (errors.length) throw new Error(errors.join("\n"));
+  }
   const result = join(home, "result.txt");
   await until("the drive script (see `herdr-app status`): " + app("status").stdout, () => existsSync(result), 120000);
   await sleep(300); // let the last state paint
@@ -115,5 +140,10 @@ try {
   windowProcess?.kill();
   runtime.kill();
   await sleep(800);
-  rmSync(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  try {
+    rmSync(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  } catch (error) {
+    if (error.code !== "EPERM" && error.code !== "EBUSY") throw error;
+    console.warn(`Windows still holds an isolated fixture handle: ${temp}`);
+  }
 }

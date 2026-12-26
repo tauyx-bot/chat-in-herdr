@@ -1,3 +1,4 @@
+import { uninstallPanel } from "./panel.mjs";
 // Remove Chat in Herdr's installed Mod and runtime. User data is kept unless --purge.
 import { rm } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -12,6 +13,7 @@ const stateRoot = resolve(stateDir) + sep;
 if (!installedMod.startsWith(appRoot) || !runtimeRoot.startsWith(stateRoot)) {
   throw new Error("Refusing to remove paths outside the configured Herdr app/state directories");
 }
+await uninstallPanel(appHome);
 await rm(installedMod, { recursive: true, force: true });
 await rm(runtimeRoot, { recursive: true, force: true });
 if (process.argv.includes("--purge")) {

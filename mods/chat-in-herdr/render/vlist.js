@@ -171,13 +171,13 @@ export class Timeline {
         if (!this.sticky && (entirelyAbove || keepsBottom)) this.top += h - was;
       }
       // Sticky, a known row growing needs no redraw: it's pinned to the bottom.
-      if (!this.sticky || old === undefined) cx.notify();
+      if (!this.sticky || old === undefined) cx.timer.after(0, c => c.notify());
     });
     return div().id(this.id).relative().flex_1().min_h(0).w_full().overflow_hidden()
       .on_size_change((s, cx) => {
         if (s.height === this.viewPt) return;
         this.viewPt = s.height;
-        cx.notify();
+        cx.timer.after(0, c => c.notify());
       })
       .on_scroll_wheel((e, cx) => {
         const before = [this.top, this.sticky];
