@@ -322,9 +322,18 @@ function processSummary(row) {
   const running = row.group.find(x => x.status === "running");
   return !row.done && running ? `正在${toolTitle(running)}…` : "查看过程";
 }
+const TOOL_ICON = { command: "terminal", edit: "file-text", read: "file-text", search: "search", web: "info" };
+const TOOL_LABEL = {
+  command: "运行了命令",
+  edit: "修改了文件",
+  read: "读取了文件",
+  search: "搜索了内容",
+  web: "联网查询",
+};
+
 function toolLabel(item) {
-  const category = item.category in TOOL_LABEL ? item.category : "unknown";
-  return TOOL_LABEL[category] || String(item.name || "工具");
+  if (Object.hasOwn(TOOL_LABEL, item.category)) return TOOL_LABEL[item.category];
+  return String(item.name || "工具");
 }
 
 const DIFF_LINES = 200;
@@ -390,7 +399,7 @@ function toolRow(view, item) {
     .hover((s) => s.bg(T.hover))
     .on_click((_e, cx) => view.toggleTool(key, cx))
     .on_key_down((e, cx) => { if (isActivationKey(e)) { view.toggleTool(key, cx); cx.stop_propagation(); } })
-    .child(icon(TOOL_ICON[item.category in TOOL_ICON ? item.category : "unknown"] || "wrench", 13, T.ink3))
+    .child(icon(Object.hasOwn(TOOL_ICON, item.category) ? TOOL_ICON[item.category] : "wrench", 13, T.ink3))
     .child(div().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink2).child(name))
     .when(Boolean(arg), (el) =>
       el.child(div().flex_1().min_w(0).whitespace_nowrap().truncate().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.caption).child(arg)),
