@@ -3,10 +3,12 @@
 // Runtime and its drafts are not touched. History is read from the real files.
 //
 //   npm run build
-//   node scripts/dev/live.mjs [drive.js] [--out name] [--keep]
+//   node scripts/dev/live.mjs [drive.js] [--out name] [--keep] [--dark]
 //
 // drive.js (default: bench.js next to this file) exports
-//   default async (view, { wait, log, until, panel }) => {}
+//   default async (view, { wait, log, until, panel, patch, shot, killRuntime }) => {}
+// patch(ops): as if the Runtime had sent these for the open session; no agent is involved.
+// shot(name): a screenshot now, next to the one taken at the end. killRuntime(): ends it.
 import { makePanelLayout } from "../panel.mjs";
 import { homedir } from "node:os";
 import { spawn, spawnSync } from "node:child_process";
@@ -49,7 +51,7 @@ cpSync(drive, join(mod, "drive.js"));
 writeFileSync(join(assets, "config.json"), JSON.stringify({
   node: process.execPath, runtime: runtimeMain, stateDir: state, runtimeName: `cih-live-${process.pid}`,
 }));
-writeFileSync(join(home, "settings.json"), JSON.stringify({ sounds: { enabled: false } }));
+writeFileSync(join(home, "settings.json"), JSON.stringify({ sounds: { enabled: false }, ...(args.includes("--dark") ? { theme: "graphite" } : {}) }));
 writeFileSync(join(home, "shared.json"), JSON.stringify({ "frame.welcomed": "skipped" })); // no first-run dialog over the page
 const panel = args.includes("--panel");
 const liveLayout = { id: "root", type: "row", children: [{ id: "chat", type: "block", content: { mod: "cih-live" } }] };
@@ -62,16 +64,13 @@ if (panel) {
   const tree = makePanelLayout(JSON.parse(readFileSync(join(shipped, "layouts", "main.json"), "utf8")));
   const stack = tree.children.find(node => node.id === "cih-workspace");
   stack.children[1].children[1].content.mod = "cih-live";
-  for (const node of tree.children.find(node => node.id === "sidebar").children.find(node => node.id === "sidebar-lists").children) {
-    if (node.content?.mod === "cih-side") node.content.mod = "sheet-side";
-  }
   Object.assign(liveLayout, tree);
 }
 writeFileSync(join(home, "layouts", "live.json"), JSON.stringify(liveLayout));
 writeFileSync(join(mod, "main.js"), `
 import App from "./app.js";
 import drive from "./drive.js";
-import { appHome, checking, writeTextFile } from "herdr";
+import { appHome, checking, readTextFile, writeTextFile } from "herdr";
 export default class Live extends App {
   init(props, cx) {
     this.panelStats = { renders: 0, ms: 0 };
@@ -84,11 +83,26 @@ export default class Live extends App {
       for (const end = Date.now() + ms; Date.now() < end; await wait(1)) if (test()) return true;
       return false;
     };
+    const patch = (ops) => {
+      const key = this.selectedKey;
+      const state = this.stateByKey[key];
+      if (!state) throw new Error("the open session has no state yet");
+      this.onRuntimeEvent({ t: "event", event: "session.patch", key, epoch: state.epoch, from: state.rev, rev: state.rev + 1, ops }, this.viewCx);
+    };
+    let asked = 0;
+    const ask = async (what, name) => { // live.mjs does it and answers with a file
+      const file = appHome() + "/ask-" + ++asked;
+      await writeTextFile(file + ".json", JSON.stringify({ what, name }), null);
+      for (const end = Date.now() + 10000; Date.now() < end; await wait(30)) if ((await readTextFile(file + ".done")) !== null) return;
+      throw new Error("no answer to " + what);
+    };
+    const shot = async (name) => { await wait(250); await ask("shot", name); };
+    const killRuntime = () => ask("kill");
     cx.spawn(async () => {
       try {
         if (!(await until(() => this.state === "ready" || this.state === "error", 20000)) || this.state === "error")
           throw new Error("not ready: " + this.state + " " + this.error);
-        await drive(this, { wait, log, until, panel: this.panelStats });
+        await drive(this, { wait, log, until, panel: this.panelStats, patch, shot, killRuntime });
       } catch (error) {
         log("ERROR " + (error?.message ?? error) + " " + (error?.stack ?? ""));
       }
@@ -123,9 +137,19 @@ try {
     if (errors.length) throw new Error(errors.join("\n"));
   }
   const result = join(home, "result.txt");
-  await until("the drive script (see `herdr-app status`): " + app("status").stdout, () => existsSync(result), 120000);
-  await sleep(300); // let the last state paint
   mkdirSync(outDir, { recursive: true });
+  let answered = 0;
+  const answer = () => {
+    const file = join(home, `ask-${answered + 1}`);
+    if (!existsSync(file + ".json")) return;
+    answered++;
+    const { what, name: label } = JSON.parse(readFileSync(file + ".json", "utf8"));
+    if (what === "shot") app("shot", join(outDir, `${name}-${label}.png`));
+    else if (what === "kill") runtime.kill();
+    writeFileSync(file + ".done", "");
+  };
+  await until("the drive script (see `herdr-app status`): " + app("status").stdout, () => (answer(), existsSync(result)), 120000);
+  await sleep(300); // let the last state paint
   const shot = app("shot", join(outDir, name + ".png"));
   const text = readFileSync(result, "utf8");
   writeFileSync(join(outDir, name + ".txt"), text);
@@ -139,6 +163,8 @@ try {
 } finally {
   windowProcess?.kill();
   runtime.kill();
+  // The mod starts another one, in a terminal of herdr-core, when the first ended.
+  spawnSync("hc", ["kill", `cih-live-${process.pid}`], { stdio: "ignore" });
   await sleep(800);
   try {
     rmSync(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });

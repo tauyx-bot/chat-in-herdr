@@ -3,6 +3,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { JsonRpcClient } from "./jsonrpc.js";
+import { normalizeFileChanges } from "./changes.js";
 import type {
   AgentAdapter,
   AgentAnswer,
@@ -10,6 +11,7 @@ import type {
   AgentEvent,
   AgentFileChange,
   AgentModel,
+  AgentSettings,
   Capabilities,
   LineTransport,
   SessionSummary,
@@ -22,6 +24,39 @@ export interface CodexOptions {
   clientVersion?: string;
 }
 
+/** A TurnError (or an older bare string) as one readable line. */
+function errorText(error: any): string {
+  if (typeof error === "string") return error;
+  const message = typeof error?.message === "string" ? error.message : "";
+  const details = typeof error?.additionalDetails === "string" ? error.additionalDetails : "";
+  return [message, details].filter(Boolean).join("\n") || "Codex 报告了一个错误";
+}
+
+/** The requested sandbox additions, one line each. An entry we can't read is shown raw, never dropped. */
+function permissionLines(profile: any): string[] {
+  const lines: string[] = [];
+  if (profile?.network?.enabled) lines.push("访问网络");
+  const files = profile?.fileSystem;
+  const show = (path: unknown): string => (typeof path === "string" ? path : typeof (path as any)?.path === "string" ? (path as any).path : JSON.stringify(path));
+  if (Array.isArray(files?.entries) && files.entries.length) {
+    const names: Record<string, string> = { read: "读取", write: "写入", none: "禁止访问", deny: "禁止访问" };
+    for (const entry of files.entries) lines.push(`${names[String(entry?.access)] ?? String(entry?.access)} ${show(entry?.path)}`);
+  } else {
+    for (const path of Array.isArray(files?.read) ? files.read : []) lines.push(`读取 ${show(path)}`);
+    for (const path of Array.isArray(files?.write) ? files.write : []) lines.push(`写入 ${show(path)}`);
+  }
+  return lines;
+}
+
+/** The permission mode a thread's policies amount to; undefined when they match none of ours. */
+function permissionOf(thread: any): string | undefined {
+  const sandbox = thread?.sandbox?.type;
+  if (sandbox === "dangerFullAccess") return thread.approvalPolicy === "never" ? "full" : undefined;
+  if (thread?.approvalPolicy !== "on-request") return undefined;
+  if (sandbox === "readOnly") return thread.collaborationMode?.mode === "plan" ? "plan" : "read-only";
+  return sandbox === "workspaceWrite" ? "auto" : undefined;
+}
+
 export class CodexAdapter implements AgentAdapter {
   readonly provider = "codex" as const;
   readonly rpc: JsonRpcClient;
@@ -29,6 +64,7 @@ export class CodexAdapter implements AgentAdapter {
   private readonly listeners = new Set<(event: AgentEvent) => void>();
   private threadId: string | null = null;
   private activeTurnId: string | null = null;
+  private current: AgentSettings = {};
   private readonly pendingAsks = new Map<string, { rpcId: number | string; method: string; params: any }>();
   version: string | null = null;
   private closed = false;
@@ -67,6 +103,10 @@ export class CodexAdapter implements AgentAdapter {
     this.rpc.notify("initialized");
   }
 
+  settings(): AgentSettings {
+    return { ...this.current };
+  }
+
   capabilities(): Capabilities {
     return { models: true, thinking: true, plans: true, goals: true, asks: true, approvals: true, images: true, interrupt: true };
   }
@@ -90,7 +130,12 @@ export class CodexAdapter implements AgentAdapter {
       }
       case "turn/completed":
         if (params?.turn?.id && String(params.turn.id) === this.activeTurnId) this.activeTurnId = null;
-        this.emit({ type: "turn-completed", turn: params?.turn ?? null });
+        this.emit({
+          type: "turn-completed",
+          turn: params?.turn ?? null,
+          outcome: params?.turn?.status === "failed" || params?.turn?.status === "interrupted" ? params.turn.status : "completed",
+          ...(params?.turn?.error ? { error: errorText(params.turn.error) } : {}),
+        });
         return;
       case "item/agentMessage/delta":
         this.emit({ type: "text-delta", itemId: params?.itemId ?? null, delta: String(params?.delta ?? "") });
@@ -101,6 +146,15 @@ export class CodexAdapter implements AgentAdapter {
       case "item/reasoning/summaryTextDelta":
         this.emit({ type: "thinking-delta", itemId: params?.itemId ?? null, delta: String(params?.delta ?? "") });
         return;
+      case "item/reasoning/summaryPartAdded":
+        if (Number(params?.summaryIndex) > 0) this.emit({ type: "thinking-delta", itemId: params?.itemId ?? null, delta: "\n\n" });
+        return;
+      case "serverRequest/resolved": {
+        // Answered elsewhere, or dropped with its turn: the card must not stay.
+        const id = String(params?.requestId ?? "");
+        if (this.pendingAsks.delete(id)) this.emit({ type: "ask-resolved", id });
+        return;
+      }
       case "item/started":
         this.rememberItem(params?.item);
         this.emit({ type: "item-started", item: params?.item ?? null });
@@ -123,13 +177,19 @@ export class CodexAdapter implements AgentAdapter {
         return;
       case "thread/tokenUsage/updated": {
         const usage = params?.tokenUsage ?? params?.usage ?? params ?? {};
-        const used = Number(usage?.total?.totalTokens ?? usage?.last?.totalTokens ?? usage?.totalTokens);
-        const limit = Number(usage?.modelContextWindow ?? params?.modelContextWindow ?? usage?.total?.modelContextWindow);
+        // `total` adds up every request of the thread; what fills the context is the last one.
+        const used = Number(usage?.last?.totalTokens ?? usage?.totalTokens);
+        const limit = Number(usage?.modelContextWindow ?? params?.modelContextWindow);
         if (Number.isFinite(used) && Number.isFinite(limit) && limit > 0) this.emit({ type: "usage", used, limit });
         return;
       }
       case "error":
-        this.emit({ type: "error", message: String(params?.message ?? params?.error ?? "agent error"), raw: params });
+        this.emit({
+          type: params?.willRetry === true ? "retrying" : "error",
+          message: errorText(params?.error ?? params?.message),
+          turnId: params?.turnId ?? null,
+          raw: params,
+        });
         return;
       default:
         this.emit({ type: "notification", method, params });
@@ -167,6 +227,12 @@ export class CodexAdapter implements AgentAdapter {
     const id = result?.thread?.id;
     if (typeof id !== "string") throw new Error("Codex did not return a thread id");
     this.threadId = id;
+    const permission = permissionOf(result);
+    this.current = {
+      ...(typeof result.model === "string" && result.model ? { model: result.model } : {}),
+      ...(typeof result.reasoningEffort === "string" && result.reasoningEffort ? { thinking: result.reasoningEffort } : {}),
+      ...(permission ? { permission } : {}),
+    };
     return { sessionId: id };
   }
 
@@ -210,44 +276,29 @@ export class CodexAdapter implements AgentAdapter {
 
   private fileChanges = new Map<string, AgentFileChange[]>();
 
-  private normalizeChanges(list: unknown): AgentFileChange[] {
-    if (!Array.isArray(list)) return [];
-    return list
-      .filter((c) => c && typeof c === "object")
-      .map((c: any) => ({
-        path: String(c.path ?? c.file ?? ""),
-        ...(typeof c.kind === "string" ? { kind: c.kind } : {}),
-        ...(typeof c.diff === "string" ? { diff: c.diff } : {}),
-      }))
-      .filter((c) => c.path);
-  }
-
   private rememberItem(item: any): void {
     if (!item || item.type !== "fileChange") return;
     if (typeof item.id !== "string" || !item.id) return;
-    const changes = this.normalizeChanges(item.changes);
+    const changes = normalizeFileChanges(item.changes);
     if (!changes.length) return;
     this.fileChanges.set(item.id, changes);
     if (this.fileChanges.size > 20) this.fileChanges.delete(this.fileChanges.keys().next().value as string);
   }
 
+  /** Exactly the changes of the item being approved, or nothing: another item's diff would mislead the user. */
   private changesFor(params: any): AgentFileChange[] | undefined {
-    if (Array.isArray(params?.changes)) {
-      const direct = this.normalizeChanges(params.changes);
-      if (direct.length) return direct;
-    }
-    const id = String(params?.itemId ?? params?.callId ?? "");
-    if (id && this.fileChanges.has(id)) return this.fileChanges.get(id);
-    const values = [...this.fileChanges.values()];
-    return values.length ? values[values.length - 1] : undefined;
+    const direct = normalizeFileChanges(params?.changes);
+    return direct.length ? direct : this.fileChanges.get(String(params?.itemId ?? params?.callId ?? ""));
   }
 
   private onServerRequest(id: number | string, method: string, params: any): void {
     const askId = String(id);
     if (method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval") {
-      const decisions: string[] = Array.isArray(params.availableDecisions) && params.availableDecisions.length
+      // Some decisions are objects (e.g. with a rule to add); those aren't offered here.
+      const offered: string[] = Array.isArray(params.availableDecisions)
         ? params.availableDecisions.filter((item: unknown): item is string => typeof item === "string")
-        : ["accept", "acceptForSession", "decline", "cancel"];
+        : [];
+      const decisions = offered.length ? offered : ["accept", "acceptForSession", "decline", "cancel"];
       const labels: Record<string, string> = {
         accept: "允许一次",
         acceptForSession: "本会话始终允许",
@@ -274,6 +325,7 @@ export class CodexAdapter implements AgentAdapter {
           ...(command ? { command } : {}),
           ...(typeof params.cwd === "string" && params.cwd ? { cwd: params.cwd } : {}),
           ...(changes && changes.length ? { changes } : {}),
+          ...(typeof params.grantRoot === "string" && params.grantRoot ? { permissions: [`本会话内写入 ${params.grantRoot}`] } : {}),
           choices: decisions.map((decision) => ({
             id: decision,
             label: labels[decision] ?? decision,
@@ -292,6 +344,8 @@ export class CodexAdapter implements AgentAdapter {
           kind: "permission",
           title: "授予额外权限？",
           ...(typeof params.reason === "string" && params.reason ? { message: params.reason } : {}),
+          ...(typeof params.cwd === "string" && params.cwd ? { cwd: params.cwd } : {}),
+          permissions: permissionLines(params.permissions),
           choices: [
             { id: "turn", label: "本轮允许", kind: "allow" },
             { id: "session", label: "本会话允许", kind: "allow_always" },
@@ -326,7 +380,7 @@ export class CodexAdapter implements AgentAdapter {
       return;
     }
     this.rpc.respondError(id, -32601, `${method} is not supported by this client`);
-    this.emit({ type: "error", message: `Unsupported server request: ${method}` });
+    this.emit({ type: "notice", message: `Codex 发来了暂不支持的请求：${method}` });
   }
 
   async answer(requestId: string, answer: AgentAnswer): Promise<void> {
@@ -377,10 +431,12 @@ export class CodexAdapter implements AgentAdapter {
 
   async setModel(modelId: string): Promise<void> {
     await this.updateThreadSettings({ model: modelId });
+    this.current.model = modelId;
   }
 
   async setThinking(level: string): Promise<void> {
     await this.updateThreadSettings({ effort: level });
+    this.current.thinking = level;
   }
 
   async setPermissionMode(mode: string): Promise<void> {
@@ -394,9 +450,15 @@ export class CodexAdapter implements AgentAdapter {
       approvalPolicy: mode === "full" ? "never" : mode === "untrusted" ? "untrusted" : "on-request",
       sandboxPolicy: sandbox,
     };
-    if (mode === "plan") patch.collaborationMode = { mode: "plan", settings: { model: "", reasoning_effort: null, developer_instructions: null } };
-    if (mode === "auto" || mode === "full" || mode === "read-only") patch.collaborationMode = { mode: "default", settings: { model: "", reasoning_effort: null, developer_instructions: null } };
+    // A collaboration mode carries its own model and effort: repeat the thread's, or it would lose them.
+    if (this.current.model) {
+      patch.collaborationMode = {
+        mode: mode === "plan" ? "plan" : "default",
+        settings: { model: this.current.model, reasoning_effort: this.current.thinking ?? null, developer_instructions: null },
+      };
+    } else if (mode === "plan") throw new Error("Codex 没有报告当前模型，无法进入计划模式");
     await this.updateThreadSettings(patch);
+    this.current.permission = mode;
   }
 
   async goal(action: string, objective: string): Promise<unknown> {

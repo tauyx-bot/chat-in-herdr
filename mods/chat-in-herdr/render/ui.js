@@ -13,7 +13,9 @@ export function tabIndex(id) {
   return (hash >>> 0) % 1000000;
 }
 
+/** Enter or Space, pressed for this: a key still held from before activates nothing. */
 export function isActivationKey(event) {
+  if (event?.is_held) return false;
   const key = String(event && event.key ? event.key : "").toLowerCase();
   const m = (event && event.modifiers) || {};
   return (key === "enter" || key === " " || key === "space") && !m.control && !m.alt && !m.platform;

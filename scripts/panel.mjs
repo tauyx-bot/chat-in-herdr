@@ -3,21 +3,17 @@ import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 
 const layoutName = "cih-panel";
-const mods = ["cih-launcher", "cih-side"];
+const mods = ["cih-launcher", "cih-side"]; // cih-side: only older installs have it
 const launcher = (id, part, px) => ({ id, type: "block", size: { px }, content: { mod: "cih-launcher", props: { part } } });
 
 export function makePanelLayout(tree) {
   const sidebar = tree.children.find(node => node.id === "sidebar");
   const work = tree.children.find(node => node.id === "work");
   const top = sidebar?.children.findIndex(node => node.id === "sidebar-top") ?? -1;
-  const lists = sidebar?.children.find(node => node.id === "sidebar-lists");
   const tabs = work?.children.find(node => node.id === "tabs");
-  if (top < 0 || !lists || !tabs) throw new Error("Unsupported Herdr layout structure");
+  if (top < 0 || !tabs) throw new Error("Unsupported Herdr layout structure");
   if (["chat-in-herdr-tabs", "yc-history-tabs"].includes(tabs.content.mod)) tabs.content.mod = "sheet-tabs";
   sidebar.children.splice(top + 1, 0, launcher("cih-launcher", "launcher", 34));
-  for (const node of lists.children) {
-    if (node.content?.mod === "sheet-side" && ["spaces", "agents"].includes(node.id)) node.content.mod = "cih-side";
-  }
   tree.children[tree.children.indexOf(work)] = {
     id: "cih-workspace", type: "stack", active: "work", ...(work.size ? { size: work.size } : {}),
     children: [work, { id: "cih-chat", type: "column", children: [
@@ -48,22 +44,8 @@ export async function preparePanel(appHome, root, backupDir) {
   await writeFile(join(launcherDir, "mod.json"), JSON.stringify({ place: "none", title: "Chat in Herdr" }));
   await writeFile(join(launcherDir, "origin.txt"), origin);
   await cp(join(root, "mods", "chat-in-herdr", "launcher.js"), join(launcherDir, "main.js"));
-  const side = join(appHome, "mods", "cih-side");
-  await cp(join(appHome, "mods", "sheet-side"), side, { recursive: true });
-  await cp(join(root, "mods", "chat-in-herdr", "side.js"), join(side, "cih.js"));
-  for (const name of ["main.js", "spaces.js", "agents.js"]) {
-    const path = join(side, name);
-    let source = await readFile(path, "utf8");
-    if (name === "main.js") {
-      const anchor = ".children(this.agents.rows(t, narrow))";
-      if (!source.includes(anchor)) throw new Error("Unsupported Herdr Agents sidebar");
-      source = source.replace(anchor, anchor + ".children(chatAgents(t, narrow))")
-        .replace("agents().length === 0", "agents().length === 0 && chatRows().length === 0");
-    }
-    await writeFile(path, 'import { workspaceRun as run, chatAgents, chatRows } from "./cih.js";\n' + source.replace(/(import \{[^\n]*)\brun, /, "$1"));
-  }
-  tree.children.find(node => node.id === "sidebar").children.find(node => node.id === "cih-launcher").content.props.migrateLegacyTabs = true;
   await writeFile(manifestPath(appHome), JSON.stringify(tree, null, 2));
+  await rm(join(appHome, "mods", "cih-side"), { recursive: true, force: true }); // after the layout stopped naming it
   return () => command("do", "layout.switch", "--name", layoutName);
 }
 

@@ -115,6 +115,108 @@ test("Cursor permission request answers with ACP selected outcome", async () => 
   await adapter.close();
 });
 
+test("Cursor choices can't be mixed up: a rejection is never read as an approval", async () => {
+  const tr = new FakeTransport();
+  tr.onSent = (m) => {
+    if (m.method === "initialize") tr.reply(m.id, { protocolVersion: 1 });
+    else if (m.method === "session/new") tr.reply(m.id, { sessionId: "s1" });
+    else if (m.method === "session/prompt") tr.reply(m.id, { stopReason: "cancelled" });
+  };
+  const adapter = await CursorAdapter.start({ transport: tr, cwd: "/work" });
+  await adapter.openSession();
+  const events: AgentEvent[] = [];
+  adapter.onEvent((event) => events.push(event));
+  tr.receive({
+    jsonrpc: "2.0",
+    id: 8,
+    method: "session/request_permission",
+    params: {
+      toolCall: {
+        title: "Edit a.ts",
+        rawInput: { command: "rm -rf build", cwd: "/work" },
+        content: [{ type: "diff", path: "/work/a.ts", oldText: "a\n", newText: "b\n" }],
+      },
+      options: ["allow_once", "allow_always", "reject_once", "reject_always"].map((kind) => ({ optionId: kind, name: kind, kind })),
+    },
+  });
+  await adapter.send("go");
+  await tick();
+  const ask = (events.find((event) => event.type === "ask") as any).ask;
+  assert.deepEqual(ask.choices.map((choice: any) => choice.kind), ["allow", "allow_always", "deny", "deny"]);
+  assert.equal(ask.command, "rm -rf build");
+  assert.equal(ask.cwd, "/work");
+  assert.deepEqual(ask.changes, [{ path: "/work/a.ts", kind: "update", diff: "-a\n+b" }]);
+  assert.equal(events.find((event) => event.type === "turn-completed")?.outcome, "interrupted");
+  await adapter.close();
+});
+
+test("Codex approvals show exactly what is asked for", async () => {
+  const tr = new FakeTransport();
+  tr.onSent = (m) => {
+    if (m.method === "initialize") tr.reply(m.id, { userAgent: "codex/0.180.0" });
+    else if (m.method === "thread/start")
+      tr.reply(m.id, { thread: { id: "th1" }, model: "gpt-6.3", reasoningEffort: "high", approvalPolicy: "on-request", sandbox: { type: "workspaceWrite" } });
+    else tr.reply(m.id, {});
+  };
+  const adapter = await CodexAdapter.start({ transport: tr, cwd: "/work" });
+  await adapter.openSession();
+  assert.deepEqual(adapter.settings(), { model: "gpt-6.3", thinking: "high", permission: "auto" });
+  await adapter.setPermissionMode("plan");
+  assert.deepEqual(tr.sent.at(-1).params.collaborationMode, {
+    mode: "plan",
+    settings: { model: "gpt-6.3", reasoning_effort: "high", developer_instructions: null },
+  });
+
+  const events: AgentEvent[] = [];
+  adapter.onEvent((event) => events.push(event));
+  const change = { path: "new.ts", kind: { type: "add" }, diff: "one\ntwo\n" };
+  tr.receive({ method: "item/started", params: { item: { type: "fileChange", id: "f1", changes: [change], status: "inProgress" } } });
+  tr.receive({ id: 50, method: "item/fileChange/requestApproval", params: { itemId: "f1", grantRoot: "/data" } });
+  tr.receive({ id: 51, method: "item/fileChange/requestApproval", params: { itemId: "unknown" } });
+  tr.receive({
+    id: 52,
+    method: "item/permissions/requestApproval",
+    params: { itemId: "x", cwd: "/work", reason: "deploy", permissions: { network: { enabled: true }, fileSystem: { read: null, write: ["/etc"] } } },
+  });
+  await tick();
+  const asks = events.filter((event) => event.type === "ask").map((event) => (event as any).ask);
+  assert.deepEqual(asks[0].changes, [{ path: "new.ts", kind: "add", diff: "+one\n+two" }]);
+  assert.deepEqual(asks[0].permissions, ["本会话内写入 /data"]);
+  assert.equal(asks[1].changes, undefined, "another item's diff is never shown instead");
+  assert.deepEqual(asks[2].permissions, ["访问网络", "写入 /etc"]);
+  assert.equal(asks[2].cwd, "/work");
+
+  tr.receive({ method: "serverRequest/resolved", params: { threadId: "th1", requestId: 50 } });
+  assert.equal(events.at(-1)?.type, "ask-resolved");
+  await assert.rejects(() => adapter.answer("50", { choice: "accept" }), /no longer pending/);
+  await adapter.close();
+});
+
+test("Codex reports context use of the last request, retries and failures as such", async () => {
+  const tr = new FakeTransport();
+  tr.onSent = (m) => {
+    if (m.method === "initialize") tr.reply(m.id, { userAgent: "codex/0.180.0" });
+    else tr.reply(m.id, { thread: { id: "th1" } });
+  };
+  const adapter = await CodexAdapter.start({ transport: tr, cwd: "/work" });
+  await adapter.openSession();
+  const events: AgentEvent[] = [];
+  adapter.onEvent((event) => events.push(event));
+  tr.receive({ method: "thread/tokenUsage/updated", params: { tokenUsage: { total: { totalTokens: 900_000 }, last: { totalTokens: 20_000 }, modelContextWindow: 200_000 } } });
+  tr.receive({ method: "error", params: { error: { message: "stream lost" }, willRetry: true, turnId: "t1" } });
+  tr.receive({ method: "error", params: { error: { message: "usage limit", additionalDetails: "resets at 5" }, willRetry: false } });
+  tr.receive({ method: "turn/completed", params: { turn: { id: "t1", status: "failed", error: { message: "usage limit" } } } });
+  tr.receive({ method: "turn/completed", params: { turn: { id: "t2", status: "interrupted" } } });
+  assert.deepEqual(events.map(({ type, used, limit, message, outcome, error }: any) => JSON.parse(JSON.stringify({ type, used, limit, message, outcome, error }))), [
+    { type: "usage", used: 20_000, limit: 200_000 },
+    { type: "retrying", message: "stream lost" },
+    { type: "error", message: "usage limit\nresets at 5" },
+    { type: "turn-completed", outcome: "failed", error: "usage limit" },
+    { type: "turn-completed", outcome: "interrupted" },
+  ]);
+  await adapter.close();
+});
+
 test("Pi extension_ui_request emits ask and answers with extension_ui_response", async () => {
   const tr = new FakeTransport();
   tr.onSent = (m) => {

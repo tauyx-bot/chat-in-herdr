@@ -36,29 +36,34 @@ export class SessionStateStore {
   private ensure(key: string): SessionState {
     let state = this.states.get(key);
     if (!state) {
-      state = {
-        key,
-        epoch: this.epoch,
-        rev: 0,
-        phase: "idle",
-        turn: null,
-        items: [],
-        asks: [],
-        plan: null,
-        progress: null,
-        queue: [],
-        settings: {},
-        usage: null,
-        error: null,
-        unread: false,
-      };
+      state = this.fresh(key);
       this.states.set(key, state);
     }
     return state;
   }
 
+  private fresh(key: string): SessionState {
+    return {
+      key,
+      epoch: this.epoch,
+      rev: 0,
+      phase: "idle",
+      turn: null,
+      items: [],
+      asks: [],
+      plan: null,
+      progress: null,
+      queue: [],
+      settings: {},
+      usage: null,
+      error: null,
+      unread: false,
+    };
+  }
+
+  /** Reading a session nobody has used doesn't create one: it would only show up in every summary list. */
   snapshot(key: string): SessionState {
-    return this.ensure(key);
+    return this.states.get(key) ?? this.fresh(key);
   }
 
   has(key: string): boolean {
@@ -83,7 +88,12 @@ export class SessionStateStore {
   private flush(state: SessionState, ops: PatchOp[]): void {
     if (!ops.length) return;
     const list = this.pending.get(state.key) ?? [];
-    list.push(...ops);
+    for (const op of ops) {
+      const last = list[list.length - 1];
+      // One append per item and batch, not one per token.
+      if (op.op === "append" && last?.op === "append" && last.id === op.id) list[list.length - 1] = { ...op, text: last.text + op.text };
+      else list.push(op);
+    }
     this.pending.set(state.key, list);
   }
 
@@ -120,6 +130,10 @@ export class SessionStateStore {
           state.turn = { id: randomUUID(), startedAt: Date.now() };
           ops.push({ op: "set", field: "turn", value: state.turn });
         }
+        if (phase === "working" && state.plan) {
+          state.plan = null; // work on: the proposal was taken up or talked past
+          ops.push({ op: "set", field: "plan", value: null });
+        }
         if (phase !== "working" && state.turn) {
           state.turn = null;
           ops.push({ op: "set", field: "turn", value: null });
@@ -146,10 +160,24 @@ export class SessionStateStore {
           next = { ...state.items[index], ...item } as ChatItem;
           state.items[index] = next;
         } else {
+          if (!item.kind) return; // an update for a row that isn't there
           next = item;
           state.items.push(next);
         }
         ops.push({ op: "upsert", item: next });
+        break;
+      }
+      case "session.item-removed": {
+        const id = String(message.itemId ?? "");
+        const next = state.items.filter((entry) => entry.id !== id);
+        if (next.length === state.items.length) break;
+        state.items = next;
+        ops.push({ op: "remove", id });
+        break;
+      }
+      case "session.proposal": {
+        state.plan = message.plan ?? null;
+        ops.push({ op: "set", field: "plan", value: state.plan });
         break;
       }
       case "session.delta": {
@@ -198,7 +226,11 @@ export class SessionStateStore {
       }
       case "session.queue": {
         const list = Array.isArray(message.list) ? (message.list as QueuedMessage[]) : [];
-        state.queue = list.map((entry) => ({ id: String(entry.id ?? ""), text: String(entry.text ?? "") }));
+        state.queue = list.map((entry) => ({
+          id: String(entry.id ?? ""),
+          text: String(entry.text ?? ""),
+          ...(entry.attachments ? { attachments: entry.attachments } : {}),
+        }));
         ops.push({ op: "queue", list: [...state.queue] });
         break;
       }

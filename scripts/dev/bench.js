@@ -1,7 +1,7 @@
 // The default drive script of live.mjs: what a person feels, timed inside the mod.
 const pad = (value, n) => String(value).padStart(n);
 
-export default async function bench(view, { wait, log, until, panel }) {
+export default async function bench(view, { wait, log, until, panel, patch }) {
   const measure = async (label, action, done) => {
     const renders = panel.renders;
     const js = panel.ms;
@@ -30,14 +30,16 @@ export default async function bench(view, { wait, log, until, panel }) {
   }
 
   // A long streamed answer, through the same path as a real one.
-  const event = (n) => ({ t: "event", event: "session.delta", key: view.selectedKey, itemId: "bench", delta: `流式 \`code\` **${n}** ` });
+  await until(() => view.stateByKey[view.selectedKey]);
+  patch([{ op: "upsert", item: { id: "bench", kind: "assistant", text: "", time: Date.now() } }]);
   let sent = 0;
   const stream = async () => {
     for (; sent < 100; sent++) {
-      view.onRuntimeEvent(event(sent), view.viewCx);
+      patch([{ op: "append", id: "bench", text: `流式 \`code\` **${sent}** ` }]);
       await wait(4);
     }
   };
   await measure("stream 100 deltas", stream, () => sent === 100);
+  patch([{ op: "remove", id: "bench" }]);
   if (sessions[0]) await measure("back to the first", open(sessions[0]), () => !view.previewLoading);
 }

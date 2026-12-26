@@ -1,34 +1,16 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { checking, layout, panes, props, run, spaces, theme, window } from "herdr";
+import { layout, props, run, theme, window } from "herdr";
 
-export function workspaceMode() {
+function workspaceMode() {
   return layout()?.children?.find(node => node.id === "cih-workspace")?.active;
 }
 
-export function selectWorkspace(child) {
+function selectWorkspace(child) {
   if (workspaceMode() && workspaceMode() !== child) run("layout.select", { stack: "cih-workspace", child });
 }
 
 export default class ChatLauncher extends View {
-  init(_props, cx) {
-    if (checking() || props()?.migrateLegacyTabs !== true) return;
-    cx.timer.after(600, () => {
-      const allPanes = panes();
-      for (const space of spaces()) {
-        if (space.machine !== null) continue;
-        let remaining = space.tabs.length;
-        for (const tab of space.tabs) {
-          if (remaining <= 1) break;
-          const children = allPanes.filter(pane => pane.tab === tab.id);
-          if (children.length !== 1 || children[0].mod !== "chat-in-herdr" || children[0].terminal) continue;
-          run("tab.close", { id: tab.id });
-          remaining--;
-        }
-      }
-    });
-  }
-
   render() {
     const colors = theme();
     if (props()?.part === "titlebar") {

@@ -3,7 +3,9 @@
 import { div, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { T, F, R, COLUMN, monoFont } from "./tokens.js";
-import { hasMath, mathParts, prose, splitBlocks } from "./markdown.js";
+import { hasMath, mathParts, prose } from "./markdown.js";
+import { growBlocks } from "./stream-blocks.js";
+import { diffLines, diffStat } from "./diff.js";
 import { icon, spinner, linkBtn, dot, tabIndex, isActivationKey } from "./ui.js";
 
 const CODE_CAP = 30;
@@ -64,16 +66,16 @@ function mathNode(view, part) {
 }
 
 // Parsed messages by item id: a streaming message gets a new object per delta,
-// but an unchanged text skips the split.
+// but only its last block is split again.
 const parsed = new Map();
 
 function parseBlocks(item) {
   const text = String(item.text ?? "");
   const known = parsed.get(item.id);
   if (known && known.text === text) return known.blocks;
-  const blocks = splitBlocks(text);
+  const blocks = growBlocks(known, text);
   for (const block of blocks) {
-    if (block.type === "code") block.lines = block.code.split("\n");
+    if (block.type === "code") block.lines ??= block.code.split("\n");
   }
   parsed.set(item.id, { text, blocks });
   if (parsed.size > 80) parsed.delete(parsed.keys().next().value);
@@ -90,7 +92,7 @@ function blockNodes(view, item, block, idPrefix, bi) {
   if (block.parts === undefined) block.parts = hasMath(block.text) ? mathParts(block.text) : null;
   if (!block.parts) {
     const el = prose(`${idPrefix}-p${bi}`, block.text);
-    nodes.push(div().w_full().min_w(0).text_size(F.body).line_height(`${F.bodyLh}px`).text_color(T.ink).overflow_x_scrollbar().child(el ?? block.text));
+    nodes.push(div().w_full().min_w(0).text_size(F.body).line_height(`${F.bodyLh}px`).text_color(T.ink).child(el ?? block.text));
     return nodes;
   }
   // Display math keeps its own centered line; inline math stays inside the sentence
@@ -269,7 +271,7 @@ function assistantBlockRow(view, row, lastAssistantId) {
   return h_flex()
     .w_full()
     .justify_center()
-    .pt(first ? 18 : 6)
+    .pt(first ? 18 : block.tight ? 0 : 6)
     .on_hover((over, c) => view.setHoverItem(over ? item.id : null, c))
     .child(
       v_flex()
@@ -346,8 +348,12 @@ function toolLabel(item) {
   return TOOL_LABEL[category] || String(item.name || "工具");
 }
 
-function diffBlock(id, diff) {
-  const lines = String(diff).split("\n").slice(0, 200);
+const DIFF_LINES = 200;
+
+function diffBlock(view, id, change) {
+  const all = diffLines(change.diff, change.kind);
+  const lines = all.slice(0, DIFF_LINES + (view.moreShown[id] ?? 0));
+  const rest = all.length - lines.length;
   return v_flex()
     .w_full()
     .min_w(0)
@@ -359,7 +365,7 @@ function diffBlock(id, diff) {
     .border_color(T.line1)
     .overflow_hidden()
     .children(
-      lines.map((line) =>
+      lines.map(({ sign, text: line }) =>
         div()
           .h(F.codeLh)
           .px(10)
@@ -367,10 +373,11 @@ function diffBlock(id, diff) {
           .font_family(monoFont())
           .text_size(F.code)
           .line_height(`${F.codeLh}px`)
-          .text_color(line.startsWith("+") ? T.green : line.startsWith("-") ? T.red : T.ink2)
+          .text_color(sign === "+" ? T.green : sign === "-" ? T.red : sign === "@" ? T.caption : T.ink2)
           .child(line.length ? line : " "),
       ),
-    );
+    )
+    .when(rest > 0, (el) => el.child(h_flex().px(4).child(linkBtn(`more-${id}`, `还有 ${rest} 行，继续显示`, () => view.showMore(id, 400), T.ink3))));
 }
 
 function thinkingRow(item) {
@@ -410,8 +417,9 @@ function toolRow(view, item) {
       el.child(div().flex_1().min_w(0).whitespace_nowrap().truncate().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.caption).child(arg)),
     )
     .when(item.category === "edit" && Array.isArray(item.changes) && item.changes.length, (el) => {
-      const added = item.changes.reduce((sum, change) => sum + String(change.diff || "").split("\n").filter((l) => l.startsWith("+")).length, 0);
-      const removed = item.changes.reduce((sum, change) => sum + String(change.diff || "").split("\n").filter((l) => l.startsWith("-")).length, 0);
+      const stats = item.changes.map((change) => (change.diff ? diffStat(change.diff, change.kind) : { added: 0, removed: 0 }));
+      const added = stats.reduce((sum, stat) => sum + stat.added, 0);
+      const removed = stats.reduce((sum, stat) => sum + stat.removed, 0);
       return el.child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.green).child(`+${added}`)).child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.red).child(`−${removed}`));
     })
     .when(!arg, (el) => el.child(div().flex_1()))
@@ -436,7 +444,7 @@ function toolRow(view, item) {
             .child(div().flex_1().min_w(0).truncate().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink).child(String(change.path || "")))
             .when(Boolean(change.kind), (el) => el.child(div().text_size(F.cap).text_color(T.caption).child(String(change.kind)))),
         );
-        if (change.diff) nodes.push(diffBlock(`td-${item.id}-diff-${i}`, change.diff));
+        if (change.diff) nodes.push(diffBlock(view, `td-${item.id}-diff-${i}`, change));
       }
     }
     const fullOutput = view.fullToolOutputs && view.fullToolOutputs[item.id];
@@ -600,7 +608,7 @@ export function timelineView(view) {
   return view.timeline.view(rows, (row) => renderRow(view, row, lastAssistantId), {
     thumb: T.line3,
     onNearTop: () => {
-      if (!view.pageBusy && view.pageMore !== false && !view.previewLoading && view.items.length) view.loadEarlier(view.viewCx);
+      if (!view.pageBusy && !view.pageFailed && view.pageMore !== false && !view.previewLoading && view.items.length) view.loadEarlier(view.viewCx);
     },
   });
 }

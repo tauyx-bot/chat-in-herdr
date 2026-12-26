@@ -2,9 +2,13 @@
 // the agent's plan steps and the goal panel.
 import { div } from "gpui-kit";
 import { h_flex, v_flex, Input } from "gpui-base";
-import { T, F, R, COLUMN } from "./tokens.js";
+import { T, F, R, COLUMN, monoFont } from "./tokens.js";
 import { icon, primaryBtn, softBtn, linkBtn, spinner, menuShell, menuItem, popover, tabIndex, isActivationKey } from "./ui.js";
 import { prose } from "./markdown.js";
+import { diffLines, diffStat } from "./diff.js";
+
+const FILES_SHOWN = 12;
+const LINES_SHOWN = 160;
 
 function detailBox(id, text) {
   return div()
@@ -23,12 +27,19 @@ function detailBox(id, text) {
     .child(prose(id, "```\n" + String(text) + "\n```"));
 }
 
-function diffBox(id, diff) {
-  const lines = String(diff || "").split("\n").slice(0, 160);
-  return v_flex().w_full().min_w(0).rounded(R.sm).bg(T.block).border_1().border_color(T.line1).overflow_y_scrollbar()
-    .children(lines.map((line, i) => div().h(F.codeLh).px(10).whitespace_nowrap().text_size(F.code).line_height(`${F.codeLh}px`)
-      .text_color(line.startsWith("+") ? T.green : line.startsWith("-") ? T.red : T.ink2)
-      .child(`${String(i + 1).padStart(3, " ")}  ${line || " "}`)));
+function diffBox(view, id, change) {
+  const all = diffLines(change.diff, change.kind);
+  const lines = all.slice(0, LINES_SHOWN + (view.moreShown[id] ?? 0));
+  const width = Math.max(3, ...lines.map((line) => String(line.no ?? "").length));
+  return v_flex().w_full().min_w(0).rounded(R.sm).bg(T.block).border_1().border_color(T.line1).max_h(320).overflow_y_scrollbar()
+    .children(lines.map(({ no, sign, text }) => div().h(F.codeLh).flex_none().px(10).whitespace_nowrap().font_family(monoFont()).text_size(F.code).line_height(`${F.codeLh}px`)
+      .text_color(sign === "+" ? T.green : sign === "-" ? T.red : sign === "@" ? T.caption : T.ink2)
+      .child(`${String(no ?? "").padStart(width, " ")}  ${text || " "}`)))
+    .when(all.length > lines.length, (el) => el.child(more(`more-${id}`, `还有 ${all.length - lines.length} 行，继续显示`, () => view.showMore(id, 400))));
+}
+
+function more(id, label, onClick) {
+  return h_flex().flex_none().px(4).child(linkBtn(id, label, onClick, T.blue));
 }
 
 function card(children) {
@@ -42,6 +53,18 @@ function card(children) {
     .border_color(T.line2)
     .shadow_xs()
     .children(children);
+}
+
+/** The middle of a card. It scrolls when it is long, so the buttons and the composer stay in the window. */
+function cardBody(view, id, nodes) {
+  if (!nodes.length) return null;
+  return div()
+    .id(id)
+    .w_full()
+    .min_w(0)
+    .max_h(Math.max(120, view.height - 400))
+    .overflow_y_scrollbar()
+    .child(v_flex().w_full().min_w(0).gap(12).children(nodes));
 }
 
 function radio(selected) {
@@ -96,7 +119,8 @@ function questionsCard(view, ask, cx) {
   const selected = question && Array.isArray(view.askAnswers[question.id]) ? view.askAnswers[question.id] : [];
   const listMeta = view.askListMeta ? view.askListMeta(ask) : "";
   const pageMeta = `${view.askIndex + 1} / ${questions.length}`;
-  const nodes = [askHeader(view, ask, listMeta ? `${listMeta} · ${pageMeta}` : pageMeta, cx)];
+  const footer = [];
+  const nodes = [];
   if (ask.message) nodes.push(div().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink2).child(String(ask.message)));
   if (question) {
     nodes.push(
@@ -165,7 +189,7 @@ function questionsCard(view, ask, cx) {
       );
     }
     const last = view.askIndex === questions.length - 1;
-    nodes.push(
+    footer.push(
       h_flex()
         .gap(8)
         .items_center()
@@ -175,15 +199,27 @@ function questionsCard(view, ask, cx) {
         .when(last, (el) => el.child(primaryBtn("cip-ask-submit", "提交", (c) => view.askSubmit(c)))),
     );
   }
-  return card(nodes);
+  const header = askHeader(view, ask, listMeta ? `${listMeta} · ${pageMeta}` : pageMeta, cx);
+  return card([header, cardBody(view, `cip-ask-body-${view.askIndex}`, nodes), ...footer].filter(Boolean));
 }
 
 function choicesCard(view, ask, cx) {
-  const nodes = [askHeader(view, ask, view.askListMeta ? view.askListMeta(ask) : "", cx)];
+  const nodes = [];
   if (ask.message) nodes.push(div().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink2).child(String(ask.message)));
-  const hasDetails = Boolean(ask.command) || Boolean(ask.cwd) || (Array.isArray(ask.changes) && ask.changes.length > 0);
-  if (ask.kind === "permission" && !hasDetails) {
-    nodes.push(div().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.caption).child("Agent 未提供详情"));
+  const blind = ask.kind === "permission" && !view.hasAskDetails(ask);
+  if (blind) {
+    nodes.push(div().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.amber).child("Agent 没有说明具体要做什么，请确认后再点按钮"));
+  }
+  if (ask.permissions?.length) {
+    nodes.push(
+      v_flex().gap(4).children([
+        div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink3).child("要求的权限"),
+        ...ask.permissions.map((line) =>
+          h_flex().gap(6).items_start()
+            .child(div().pt(3).child(icon("shield", 13, T.amber)))
+            .child(div().flex_1().min_w(0).text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink).child(String(line)))),
+      ]),
+    );
   }
   if (ask.command) {
     nodes.push(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink3).child("命令"));
@@ -197,12 +233,13 @@ function choicesCard(view, ask, cx) {
     );
   }
   if (Array.isArray(ask.changes) && ask.changes.length) {
-    nodes.push(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink3).child("文件修改"));
-    for (const [i, change] of ask.changes.slice(0, 12).entries()) {
+    const filesKey = `${ask.id}:files`;
+    const files = ask.changes.slice(0, FILES_SHOWN + (view.moreShown[filesKey] ?? 0));
+    nodes.push(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink3).child(ask.changes.length > 1 ? `文件修改 · ${ask.changes.length} 个文件` : "文件修改"));
+    for (const [i, change] of files.entries()) {
       const key = `${ask.id}:${i}`;
       const open = view.expandedAskDiff && view.expandedAskDiff.has(key);
-      const added = String(change.diff || "").split("\n").filter((l) => l.startsWith("+")).length;
-      const removed = String(change.diff || "").split("\n").filter((l) => l.startsWith("-")).length;
+      const { added, removed } = change.diff ? diffStat(change.diff, change.kind) : { added: 0, removed: 0 };
       nodes.push(
         h_flex().id(`cip-ask-file-${ask.id}-${i}`).gap(6).items_center().rounded(R.sm).cursor_pointer()
           .when(Boolean(change.diff), (el) => el.hover((s) => s.bg(T.hover)).on_click((_e, c) => view.toggleAskDiff(key, c)))
@@ -211,8 +248,9 @@ function choicesCard(view, ask, cx) {
           .when(Boolean(change.diff), (el) => el.child(div().text_size(F.cap).text_color(T.green).child(`+${added}`)).child(div().text_size(F.cap).text_color(T.red).child(`−${removed}`)))
           .when(Boolean(change.diff), (el) => el.child(icon(open ? "chevron-down" : "chevron-right", 12, T.caption))),
       );
-      if (open && change.diff) nodes.push(diffBox(`ask-diff-${ask.id}-${i}`, change.diff));
+      if (open && change.diff) nodes.push(diffBox(view, `ask-diff-${ask.id}-${i}`, change));
     }
+    if (files.length < ask.changes.length) nodes.push(more("cip-ask-more-files", `还有 ${ask.changes.length - files.length} 个文件，继续显示`, () => view.showMore(filesKey, 50)));
   }
   const choices = Array.isArray(ask.choices) ? ask.choices : [];
   const allows = choices.filter((choice) => choice.kind === "allow" || choice.kind === "allow_always");
@@ -259,8 +297,15 @@ function choicesCard(view, ask, cx) {
       view.changed();
     }, trigger, menu));
   }
-  nodes.push(h_flex().gap(8).flex_wrap().items_center().when(Boolean(view.askBusy), (el) => el.opacity(0.5)).children(buttons));
-  return card(nodes);
+  const footer = [h_flex().gap(8).flex_wrap().items_center().when(Boolean(view.askBusy), (el) => el.opacity(0.5)).children(buttons)];
+  if (!blind && allows.some((choice) => choice.kind === "allow")) footer.push(keyHint(allows.find((choice) => choice.kind === "allow").label, denies[0]?.label));
+  return card([askHeader(view, ask, view.askListMeta(ask), cx), cardBody(view, "cip-ask-body", nodes), ...footer].filter(Boolean));
+}
+
+/** The keys only work on the card itself, so typing a message can't answer it. */
+function keyHint(yes, no) {
+  return div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.caption)
+    .child(`输入框为空时按 Enter 选中这张卡片；选中后 Enter = ${yes || "允许"}，Esc = ${no || "取消"}`);
 }
 
 function simpleCard(view, ask, cx) {
@@ -279,6 +324,7 @@ function simpleCard(view, ask, cx) {
       h_flex().gap(8).child(primaryBtn("cip-ask-yes", "确认", (c) => view.answerAsk({ confirmed: true }, c))).child(
         softBtn("cip-ask-no", "取消", (c) => view.answerAsk({ confirmed: false }, c)),
       ),
+      keyHint("确认"),
     );
   } else if (ask.kind === "input" || ask.kind === "editor") {
     nodes.push(
@@ -302,9 +348,14 @@ function simpleCard(view, ask, cx) {
 
 function askCard(view, cx) {
   const ask = view.ask;
-  if (Array.isArray(ask.questions) && ask.questions.length) return questionsCard(view, ask, cx);
-  if (Array.isArray(ask.choices) && ask.choices.length) return choicesCard(view, ask, cx);
-  return simpleCard(view, ask, cx);
+  const el = ask.questions?.length ? questionsCard(view, ask, cx) : ask.choices?.length ? choicesCard(view, ask, cx) : simpleCard(view, ask, cx);
+  return el
+    .id("cip-ask-card")
+    .key_context("cih-ask")
+    .track_focus(view.askFocus)
+    .focus((style) => style.border_color(T.blue))
+    .on_action("cih_ask_deny", (_e, c) => view.askDeny(c))
+    .on_key_down((e, c) => view.askKey(e, c));
 }
 
 function stepGlyph(status) {
@@ -313,50 +364,17 @@ function stepGlyph(status) {
   return icon("circle", 14, T.caption);
 }
 
+/** A plan the agent finished; its text is the last message above. */
 function planCard(view, cx) {
-  const plan = view.plan;
-  const steps = Array.isArray(plan.steps) ? plan.steps : [];
-  const expanded = view.planExpanded || steps.length <= 6;
-  const shown = expanded ? steps : steps.slice(0, 5);
-  const nodes = [
-    h_flex()
-      .gap(6)
-      .items_center()
+  return card([
+    h_flex().gap(6).items_center()
       .child(icon("list-checks", 15, T.ink2))
-      .child(div().flex_1().text_size(F.body).line_height("22px").font_semibold().text_color(T.ink).child("计划"))
-      .when(steps.length > 0, (el) => el.child(div().text_size(F.cap).text_color(T.caption).child(`${steps.filter((s) => s.status === "completed").length} / ${steps.length}`))),
-  ];
-  if (plan.explanation) nodes.push(div().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink3).child(String(plan.explanation)));
-  if (steps.length) {
-    nodes.push(
-      v_flex().gap(8).children(
-        shown.map((step) =>
-          h_flex()
-            .gap(8)
-            .items_start()
-            .child(div().pt(3).child(stepGlyph(step.status)))
-            .child(
-              div()
-                .flex_1()
-                .min_w(0)
-                .text_size(F.body)
-                .line_height("22px")
-                .text_color(step.status === "completed" ? T.ink3 : T.ink)
-                .child(String(step.text ?? "")),
-            ),
-        ),
-      ),
-    );
-    if (!expanded) nodes.push(h_flex().child(linkBtn("cip-plan-more", `展开全部 ${steps.length} 步`, (c) => view.togglePlanExpanded(c), T.ink3)));
-  }
-  nodes.push(
-    h_flex()
-      .gap(8)
-      .items_center()
-      .child(div().flex_1())
-      .child(primaryBtn("cip-plan-run", "实施计划", (c) => view.implementPlan(c))),
-  );
-  return card(nodes);
+      .child(div().flex_1().text_size(F.body).line_height("22px").font_semibold().text_color(T.ink).child("计划已就绪")),
+    div().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink2).child("实施会退出计划模式，按“自动”权限开始修改文件。"),
+    h_flex().gap(8)
+      .child(primaryBtn("cip-plan-run", "实施计划", (c) => view.implementPlan(c)))
+      .child(softBtn("cip-plan-revise", "继续修改", (c) => view.revisePlan(c))),
+  ]);
 }
 
 function goalCard(view, cx) {

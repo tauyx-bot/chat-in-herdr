@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { mkdirSync, readFileSync, readdirSync } from "node:fs";
+import { mkdirSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { extname, join } from "node:path";
+import { join } from "node:path";
 import type { Server } from "node:net";
 import {
   PROTOCOL_VERSION,
@@ -24,7 +24,7 @@ import {
 } from "./instance.js";
 import { syncLocalHistory } from "../../storage/src/sync.js";
 import { HistoryStore, type StoredSession } from "../../storage/src/history-store.js";
-import type { ProviderId } from "../../providers/src/types.js";
+import type { AgentModel, ProviderId } from "../../providers/src/types.js";
 import { PreviewCache, type Preview } from "../../history/src/preview-cache.js";
 import { previewCodexWindow, previewPiWindow, type PreviewItem, type PreviewWindow } from "../../history/src/preview.js";
 import {
@@ -34,7 +34,8 @@ import {
   readRemotePiHistory,
   readRemotePiPreview,
 } from "../../history/src/remote.js";
-import { SessionManager } from "./sessions.js";
+import { SessionManager, type OpenAgent } from "./sessions.js";
+import { stageRemoteAttachment } from "./attachments.js";
 import { SessionStateStore } from "./session-state.js";
 import { EventBatcher } from "./event-batcher.js";
 import { listenTcp, type Peer, type PeerHandler } from "./peers.js";
@@ -51,6 +52,8 @@ export interface RuntimeOptions {
   idleMs?: number;
   port?: number;
   log?: (message: string) => void;
+  /** Replaces how agents are started (tests use a scripted one). */
+  openAgent?: OpenAgent;
 }
 
 export interface RuntimeHandle {
@@ -76,11 +79,16 @@ export class RuntimeServer {
   private readonly sessionState: SessionStateStore;
   /** Session keys each client has open (gets patches for) — everything else gets summaries only. */
   private readonly opened = new WeakMap<Peer, Set<string>>();
+  /** Clients whose window can't be seen: what finishes there stays unread. */
+  private readonly hidden = new WeakSet<Peer>();
+  /** The last summary sent per session, to send only what changed. */
+  private readonly sentSummaries = new Map<string, string>();
   private readonly previews = new PreviewCache();
   private readonly fullPreviews = new Map<string, PreviewWindow>();
   private readonly remotePreviews = new Map<string, Promise<Preview>>();
   private readonly remoteHistory = new Map<string, Promise<boolean>>();
-  private readonly modelCache = new Map<ProviderId, Array<{ id: string; name?: string; reasoning?: string[] }>>();
+  /** By preference key `models:<machine>:<provider>`: machines can have different accounts and versions. */
+  private readonly modelCache = new Map<string, AgentModel[]>();
   private readonly remoteSeen = new Map<string, string>();
   private readonly epoch = randomUUID();
   private readonly runtimeId = randomUUID();
@@ -103,6 +111,7 @@ export class RuntimeServer {
     log: (message: string) => void,
     home?: string,
     appHome?: string,
+    openAgent?: OpenAgent,
   ) {
     this.stateDir = stateDir;
     this.idleMs = idleMs;
@@ -118,6 +127,11 @@ export class RuntimeServer {
       home,
       (message) => this.events.push(message as Record<string, unknown>),
       this.sessionState,
+      {
+        ...(openAgent ? { openAgent } : {}),
+        hasModels: (machine, provider) => this.modelCache.has(`models:${machine}:${provider}`),
+        onModels: (machine, provider, models) => this.rememberModels(machine, provider, models),
+      },
     );
     this.record = newInstanceRecord(
       port,
@@ -152,6 +166,7 @@ export class RuntimeServer {
         options.log ?? (() => {}),
         options.home,
         options.appHome,
+        options.openAgent,
       );
       await writeInstanceRecord(stateDir, server.record);
       server.scheduleIdle();
@@ -247,6 +262,11 @@ export class RuntimeServer {
     switch (op) {
       case "client.presence": {
         this.events.setIntervalMs(request.visible === false ? 250 : 32);
+        if (request.visible === false) this.hidden.add(socket);
+        else {
+          this.hidden.delete(socket);
+          for (const key of this.opened.get(socket) ?? []) if (this.sessionState.has(key)) this.pushState(key);
+        }
         reply({ ok: true });
         return;
       }
@@ -293,7 +313,6 @@ export class RuntimeServer {
             pinned: session.pinned,
             projectKey: session.projectKey,
             projectName: session.projectName,
-            ...(request.workspace === true ? { cwd: session.cwd } : {}),
             machine,
           })),
         });
@@ -546,12 +565,14 @@ export class RuntimeServer {
         return;
       }
       case "models.list": {
+        const machine = typeof request.machine === "string" && request.machine ? request.machine : "local";
         const provider = typeof request.provider === "string" ? (request.provider as ProviderId) : null;
         if (!provider) {
           fail("invalid_params", "models.list needs provider");
           return;
         }
-        reply({ models: this.modelCache.get(provider) || [] });
+        const cacheKey = `models:${machine}:${provider}`;
+        reply({ models: this.modelCache.get(cacheKey) ?? this.history.getPreference(cacheKey) ?? [] });
         return;
       }
       case "state.list": {
@@ -564,6 +585,9 @@ export class RuntimeServer {
           fail("invalid_params", "session.open needs a key");
           return;
         }
+        // The snapshot already holds what the batcher still has: send that first, or the client gets it twice.
+        this.events.flush();
+        this.pushState(key);
         let set = this.opened.get(socket);
         if (!set) {
           set = new Set<string>();
@@ -571,13 +595,7 @@ export class RuntimeServer {
         }
         set.add(key);
         reply({ state: this.sessionState.snapshot(key) });
-        if (this.sessionState.snapshot(key).unread) {
-          this.sessionState.patch(key, (state, ops) => {
-            state.unread = false;
-            ops.push({ op: "set", field: "unread", value: false });
-          });
-          this.pushState(key);
-        }
+        if (this.sessionState.has(key)) this.pushState(key); // now read, if it was unread
         return;
       }
       case "session.close": {
@@ -589,18 +607,14 @@ export class RuntimeServer {
       case "session.queue": {
         const key = typeof request.key === "string" ? request.key : "";
         const action = typeof request.action === "string" ? request.action : "";
-        const queueId = typeof request.id === "string" ? request.id : "";
+        // Not `id`: that is the request's own.
+        const queueId = typeof request.queueId === "string" ? request.queueId : "";
         const text = typeof request.text === "string" ? request.text : undefined;
         if (!key || !action || (action !== "resume" && !queueId)) {
-          fail("invalid_params", "session.queue needs key, action and id");
+          fail("invalid_params", "session.queue needs key, action and queueId");
           return;
         }
         reply(await this.sessions.queueOp(key, action, queueId, text));
-        return;
-      }
-      case "workspace.home": {
-        const machine = typeof request.machine === "string" && request.machine ? request.machine : "local";
-        reply({ folder: await this.sessions.workspaceHome(machine) });
         return;
       }
       case "session.connect": {
@@ -647,11 +661,13 @@ export class RuntimeServer {
         }
         const clientId = typeof request.clientId === "string" && request.clientId ? request.clientId : undefined;
         let finalAttachments = attachments;
-        if (machine !== "local" && attachments.some((item) => item.path || item.data)) {
+        // Codex opens the file where it runs; the other agents are sent the bytes, read here.
+        if (machine !== "local" && provider === "codex" && attachments.length) {
           try {
+            const conn = await this.sessions.coreConnection();
             finalAttachments = [];
             for (const item of attachments) {
-              finalAttachments.push({ ...item, path: await this.stageRemoteAttachment(machine, item) });
+              finalAttachments.push({ ...item, data: undefined, path: await stageRemoteAttachment(conn, machine, item) });
             }
           } catch (error) {
             fail("unavailable", error instanceof Error ? error.message : "远端附件发送失败");
@@ -714,7 +730,7 @@ export class RuntimeServer {
         }
         const controlResult: any = await this.sessions.control(machine, provider, sessionId, controlOp, payload);
         if (controlOp === "models" && controlResult && Array.isArray(controlResult.models)) {
-          this.modelCache.set(provider, controlResult.models);
+          this.rememberModels(machine, provider, controlResult.models);
         }
         reply(controlResult);
         return;
@@ -790,43 +806,6 @@ export class RuntimeServer {
     );
   }
 
-  /** Copy a local attachment to the remote machine and return its remote path. */
-  private async stageRemoteAttachment(
-    machine: string,
-    item: { path?: string; data?: string; mimeType?: string; name?: string },
-  ): Promise<string | undefined> {
-    let bytes: Buffer;
-    if (item.path) bytes = readFileSync(item.path);
-    else if (item.data) bytes = Buffer.from(item.data, "base64");
-    else return undefined;
-    const rawExt = extname(item.path || item.name || "").toLowerCase();
-    const ext = rawExt || (item.mimeType === "image/jpeg" ? ".jpg" : item.mimeType === "image/webp" ? ".webp" : ".png");
-    const remoteName = `${randomUUID()}${ext}`;
-    const encoded = bytes.toString("base64");
-    const chunk = 200_000; // divisible by 4, decoded independently by Python
-    const script =
-      "import base64,os,sys\n" +
-      "d=os.path.join(os.path.expanduser('~'),'.config','chat-in-herdr','attachments')\n" +
-      "os.makedirs(d,exist_ok=True)\n" +
-      "p=os.path.join(d,sys.argv[1])\n" +
-      "open(p,sys.argv[2]).write(base64.b64decode(sys.argv[3]))\n" +
-      "print(p)";
-    let remotePath = "";
-    const conn = await this.sessions.coreConnection();
-    for (let offset = 0, first = true; offset < encoded.length || first; offset += chunk, first = false) {
-      const part = encoded.slice(offset, offset + chunk);
-      const result = await conn.request<any>(
-        "machine.exec",
-        { on: machine, argv: ["python3", "-c", script, remoteName, first ? "wb" : "ab", part], timeout: 25 },
-        35_000,
-      );
-      if (result?.code !== 0) throw new Error("无法把附件复制到远端机器");
-      if (first) remotePath = Buffer.from(result.stdout ?? "", "base64").toString("utf8").trim();
-      if (!encoded.length) break;
-    }
-    return remotePath || undefined;
-  }
-
   private remotePreview(key: string, machine: string, session: StoredSession): Promise<Preview> {
     if (!session.path || session.provider === "cursor") return Promise.resolve({ rev: "", items: [] });
     let running = this.remotePreviews.get(key);
@@ -840,6 +819,14 @@ export class RuntimeServer {
       this.remotePreviews.set(key, running);
     }
     return running;
+  }
+
+  /** Kept across restarts, so the menu is filled before any agent has started. */
+  private rememberModels(machine: string, provider: ProviderId, models: AgentModel[]): void {
+    if (this.closed || !models.length) return;
+    this.modelCache.set(`models:${machine}:${provider}`, models);
+    this.history.setPreference(`models:${machine}:${provider}`, models);
+    this.broadcast({ t: "event", event: "models.changed", machine, provider, models });
   }
 
   private broadcast(message: Record<string, unknown>): void {
@@ -858,8 +845,17 @@ export class RuntimeServer {
     this.broadcast(message);
   }
 
-  /** One state change: patches to clients that have this session open, a summary to the rest. */
+  /**
+   * One state change: a patch to the clients that have this session open, and its
+   * summary to every client when that changed (the open one is in their sidebar too).
+   */
   private pushState(key: string): void {
+    if (this.sessionState.snapshot(key).unread && this.isWatched(key)) {
+      this.sessionState.patch(key, (state, ops) => {
+        state.unread = false;
+        ops.push({ op: "set", field: "unread", value: false });
+      });
+    }
     const change = this.sessionState.take(key);
     if (!change) return;
     const state = this.sessionState.snapshot(key);
@@ -872,11 +868,21 @@ export class RuntimeServer {
       to: change.to,
       ops: change.ops as PatchOp[],
     });
-    const summary = JSON.stringify({ t: "event", event: "session.summary", summary: this.sessionState.summaryOf(state) });
+    const summary = this.sessionState.summaryOf(state);
+    const content = JSON.stringify({ ...summary, updatedAt: 0 });
+    const changed = this.sentSummaries.get(key) !== content;
+    if (changed) this.sentSummaries.set(key, content);
+    const summaryText = changed ? JSON.stringify({ t: "event", event: "session.summary", summary }) : "";
     for (const socket of this.clients) {
-      const opened = this.opened.get(socket);
-      socket.send(opened && opened.has(key) ? patch : summary);
+      if (this.opened.get(socket)?.has(key)) socket.send(patch);
+      if (summaryText) socket.send(summaryText);
     }
+  }
+
+  /** Someone has this session on screen. */
+  private isWatched(key: string): boolean {
+    for (const socket of this.clients) if (!this.hidden.has(socket) && this.opened.get(socket)?.has(key)) return true;
+    return false;
   }
 
   private status(): Record<string, unknown> {

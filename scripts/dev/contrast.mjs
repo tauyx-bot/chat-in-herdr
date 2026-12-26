@@ -26,12 +26,12 @@ function contrast(a, b) {
 let failed = false;
 for (const name of ["LIGHT", "DARK"]) {
   const t = palette(name);
-  for (const fg of ["ink", "ink2", "blue"]) {
-    for (const bg of ["bg", "sidebar", "surface", "block", "control"]) {
+  for (const fg of ["ink", "ink2", "ink3", "caption", "blue", "green", "red", "amber"]) {
+    for (const bg of ["bg", "sidebar", "surface", "block", "control", "menu", ...(fg === "amber" ? ["warnSoft"] : fg === "blue" ? ["blueSoft"] : [])]) {
       const ratio = contrast(t[fg], t[bg]);
       const ok = ratio >= 4.5;
       if (!ok) failed = true;
-      console.log(`${name.padEnd(5)} ${fg.padEnd(5)} on ${bg.padEnd(7)} ${ratio.toFixed(2)} ${ok ? "OK" : "FAIL"}`);
+      console.log(`${name.padEnd(5)} ${fg.padEnd(7)} on ${bg.padEnd(8)} ${ratio.toFixed(2)} ${ok ? "OK" : "FAIL"}`);
     }
   }
 }

@@ -44,6 +44,95 @@ export function phaseStatus(phase) {
   return "connected";
 }
 
+const squeezed = new WeakMap(); // item → its text without whitespace
+
+function squeeze(item) {
+  let text = squeezed.get(item);
+  if (text === undefined) {
+    text = String(item.text ?? "");
+    const query = item.kind === "user" ? /<user_query>([\s\S]*?)<\/user_query>/.exec(text) : null; // Cursor wraps what was typed
+    text = (query ? query[1] : text).replace(/\s+/g, "");
+    squeezed.set(item, text);
+  }
+  return text;
+}
+
+/** Clocks and write delays: a message is on file at most this much "before" it was shown live. */
+const SLACK_MS = 60_000;
+const CLIPPED = 16_000; // history texts are cut there, with "…" added
+
+/** Whether a history item and a live one are the same message. Agents don't always keep the id. */
+function sameItem(base, live) {
+  if (base.id === live.id) return true;
+  if (base.kind !== live.kind || base.kind === "tool") return false;
+  // An equal text from long before is another message ("continue" is sent many times).
+  if (base.time && live.time && base.time < live.time - SLACK_MS) return false;
+  const a = squeeze(base);
+  const b = squeeze(live);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (String(base.text).length > CLIPPED && a.endsWith("…")) return b.startsWith(a.slice(0, -1));
+  return live.images > 0 && a.includes(b); // the file also describes the pictures
+}
+
+let plan = null; // the last matching: {base, ids, at (live index → base index or -1)}
+
+function matchItems(base, live) {
+  const ids = live.map((item) => item.id).join("\n");
+  if (plan && plan.base === base && plan.ids === ids) return plan.at;
+  let from = 0;
+  const at = live.map((item) => {
+    for (let i = from; i < base.length; i++) {
+      if (!sameItem(base[i], item)) continue;
+      from = i + 1;
+      return i;
+    }
+    return -1;
+  });
+  plan = { base, ids, at };
+  return at;
+}
+
+/**
+ * History read from the agent's file plus the Runtime's live items, each message
+ * once and in order. The live copy of a message wins (it has the running state
+ * and full ids); live items that aren't on file go where their time puts them.
+ */
+export function mergeTimeline(base, live) {
+  if (!live.length) return base;
+  if (!base.length) return live;
+  const at = matchItems(base, live);
+  const out = [];
+  let next = 0; // the next base item to place
+  let loose = []; // live items not on file, waiting for their place
+  const placeBase = (end) => {
+    for (; next < end; next++) {
+      const item = base[next];
+      while (loose.length && item.time && loose[0].time && item.time > loose[0].time + SLACK_MS) out.push(loose.shift());
+      out.push(item);
+    }
+    out.push(...loose);
+    loose = [];
+  };
+  live.forEach((item, i) => {
+    if (at[i] < 0) {
+      loose.push(item);
+      return;
+    }
+    placeBase(at[i]);
+    out.push(item);
+    next = at[i] + 1;
+  });
+  placeBase(base.length);
+  return out;
+}
+
+/** A freshly read tail of the history, keeping the older pages already loaded in front of it. */
+export function joinPages(loaded, latest) {
+  const at = latest.length ? loaded.findIndex((item) => item.id === latest[0].id) : -1;
+  return at > 0 ? [...loaded.slice(0, at), ...latest] : latest;
+}
+
 /** Applies a session.patch's ops on a local copy of the snapshot. */
 export function applyOps(state, ops) {
   const next = { ...state, items: [...(state.items || [])], asks: [...(state.asks || [])], queue: [...(state.queue || [])] };

@@ -66,6 +66,8 @@ export interface AgentAsk {
   command?: string;
   cwd?: string;
   changes?: AgentFileChange[];
+  /** Extra access the agent asks for, one readable line each. */
+  permissions?: string[];
 }
 
 export interface AgentFileChange {
@@ -98,8 +100,22 @@ export interface AgentAttachment {
   name?: string;
 }
 
+/** What the open session runs with, as far as the agent says. */
+export interface AgentSettings {
+  model?: string;
+  thinking?: string;
+  permission?: string;
+}
+
+/**
+ * How a turn ended. `turn-completed` events carry it as `outcome` (absent: completed),
+ * with the reason in `error` when it failed.
+ */
+export type TurnOutcome = "completed" | "interrupted" | "failed";
+
 export interface AgentAdapter {
   readonly provider: ProviderId;
+  settings?(): AgentSettings;
   onEvent(listener: (event: AgentEvent) => void): () => void;
   listSessions(limit?: number): Promise<SessionSummary[]>;
   openSession(sessionId?: string, cwd?: string): Promise<{ sessionId: string }>;

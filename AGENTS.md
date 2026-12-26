@@ -88,7 +88,7 @@ node scripts/dev/live.mjs --out after
 结果在 `dist/live/<名字>.txt` 和 `.png`。它用真实历史，覆盖连续和并发请求、首次打开、再次打开、流式输出。怎么看：
 
 - `shown`：从操作到画出来。再次打开多在 15–30 ms，偶尔到 40 ms。
-- `panelRenders`：右侧重画了几次。一次操作超过 3–4 次，说明有多余的 `changed()`。流式测试绕过了 Runtime 的合并，每条增量画一次是正常的。
+- `panelRenders`：右侧重画了几次。一次操作超过 3–4 次，说明有多余的 `changed()`。流式测试绕过了 Runtime 的合并，每条增量画一次是正常的。长回答用 `long-stream.js`，它看界面线程最长被占住多久。
 - `panelJs`：右侧搭建界面的 JS 总耗时，不含 GPUI 的布局和绘制。
 - 别给它接 `| Select-Object -First`：会提前掐断脚本，临时目录来不及清理。
 - 数字会波动，只看一次不算数；对比时同一台机器各跑几次。
@@ -122,10 +122,12 @@ export default async (view, { wait, until, log }) => {
 ```powershell
 node scripts/dev/live.mjs $env:TEMP\ui.js --out menu         # 截图到 dist/live/menu.png
 node scripts/dev/live.mjs $env:TEMP\ui.js --out menu --keep  # 窗口留着，可以手动点
+node scripts/dev/live.mjs $env:TEMP\ui.js --out menu --dark  # 用 Herdr 的深色主题；只设 view.appearance 时表格、引用仍是浅色
 ```
 
 - **一定要打开图片看**，脚本没报错不等于画对了。检查对齐、截断、溢出、遮挡、空白。
-- 难复现的状态直接造数据：设置 `view.ask`、`view.plan`、`view.error`、`view.items`，或者调用 `view.onRuntimeEvent(...)` 模拟推送。这样不用启动真实 Agent，也不花模型额度。
+- 难复现的状态直接造数据：用 drive 的 `patch([...ops])` 模拟 Runtime 的推送（消息、审批、队列、计划都行，格式见 `packages/protocol` 的 `session.patch`）。这样不用启动真实 Agent，也不花模型额度。不要直接写 `view.items`、`view.ask`、`view.plan`，它们由会话状态推出来，下一次更新就被盖掉。
+- 一个脚本看多个状态：中途调 `await shot("名字")`，图在 `dist/live/<out>-<名字>.png`。`killRuntime()` 结束隔离的 Runtime，用来测重连。
 - 每次改 UI 至少看：空状态、加载中、出错、很长的内容、中文和代码混排、菜单打开、窄窗口。
 - 改 mod 不用重新 build，直接再跑一次；改 `packages/` 才要 build。
 - 看已安装的版本用 `herdr-app shot x.png`，它截的是 Herdr 当前画面，被挡住也能截。

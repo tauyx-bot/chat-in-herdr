@@ -1,4 +1,5 @@
 import { JsonRpcClient } from "./jsonrpc.js";
+import { normalizeFileChanges } from "./changes.js";
 import type { AgentAdapter, AgentAnswer, AgentAttachment, AgentEvent, Capabilities, LineTransport, SessionSummary } from "./types.js";
 
 export interface CursorOptions {
@@ -6,6 +7,27 @@ export interface CursorOptions {
   cwd: string;
   clientName?: string;
   clientVersion?: string;
+}
+
+/** ACP's allow_once / allow_always / reject_once / reject_always in the page's words. */
+function choiceKind(kind: unknown): string {
+  const text = String(kind ?? "");
+  if (text === "allow_always") return "allow_always";
+  return text.startsWith("allow") ? "allow" : "deny";
+}
+
+/** What the tool call would do, as far as ACP tells: its command, directory and edits. */
+function callDetails(call: any): Record<string, unknown> {
+  const input = call?.rawInput && typeof call.rawInput === "object" ? call.rawInput : {};
+  const command = Array.isArray(input.command) ? input.command.map(String).join(" ") : typeof input.command === "string" ? input.command : "";
+  const cwd = [input.cwd, input.workingDirectory].find((value) => typeof value === "string" && value);
+  const side = (text: unknown, mark: string): string[] => (typeof text === "string" && text ? text.replace(/\n$/, "").split("\n").map((line) => mark + line) : []);
+  const changes = normalizeFileChanges(
+    (Array.isArray(call?.content) ? call.content : [])
+      .filter((block: any) => block?.type === "diff")
+      .map((block: any) => ({ path: block.path, kind: block.oldText ? "update" : "add", diff: [...side(block.oldText, "-"), ...side(block.newText, "+")].join("\n") || undefined })),
+  );
+  return { ...(command ? { command } : {}), ...(cwd ? { cwd } : {}), ...(changes.length ? { changes } : {}) };
 }
 
 export class CursorAdapter implements AgentAdapter {
@@ -36,7 +58,7 @@ export class CursorAdapter implements AgentAdapter {
           .map((option) => ({
             id: String(option.optionId),
             label: String(option.name ?? option.optionId),
-            kind: typeof option.kind === "string" ? option.kind : undefined,
+            kind: choiceKind(option.kind),
           }));
         if (!choices.length) choices.push({ id: "allow_once", label: "允许一次", kind: "allow" }, { id: "reject_once", label: "拒绝", kind: "deny" });
         this.pendingPermissions.set(String(id), { rpcId: id, optionIds: new Set(choices.map((choice) => choice.id)) });
@@ -47,6 +69,7 @@ export class CursorAdapter implements AgentAdapter {
             id: String(id),
             kind: "permission",
             title: String(toolCall.title ?? (toolCall.name ? `允许 ${toolCall.name}？` : "允许执行操作？")),
+            ...callDetails(toolCall),
             choices,
           },
         });
@@ -116,7 +139,11 @@ export class CursorAdapter implements AgentAdapter {
       return;
     }
     if (kind === "plan") {
-      this.emit({ type: "plan", entries: update.entries ?? [] });
+      const steps = (Array.isArray(update.entries) ? update.entries : []).map((entry: any) => ({
+        text: String(entry?.content ?? ""),
+        status: entry?.status === "in_progress" ? "inProgress" : String(entry?.status ?? "pending"),
+      }));
+      this.emit({ type: "plan", steps });
       return;
     }
     this.emit({ type: "notification", method: "session/update", params });
@@ -156,9 +183,10 @@ export class CursorAdapter implements AgentAdapter {
       }
     }
     // session/prompt's reply means the turn finished; completion is emitted on resolve.
+    this.emit({ type: "turn-started", turnId: null });
     void this.rpc
       .request("session/prompt", { sessionId: this.sessionId, prompt }, 0)
-      .then((data) => this.emit({ type: "turn-completed", data }))
+      .then((data: any) => this.emit({ type: "turn-completed", data, outcome: data?.stopReason === "cancelled" ? "interrupted" : "completed" }))
       .catch((error) => this.emit({ type: "error", message: error instanceof Error ? error.message : String(error) }));
     return { accepted: true };
   }

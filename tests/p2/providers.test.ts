@@ -105,14 +105,23 @@ test("Pi adapter: state, new session, prompt stream, tool events and abort", asy
   tr.receive({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "hello" } });
   tr.receive({ type: "tool_execution_start", toolCallId: "c1", toolName: "bash", args: { command: "pwd" } });
   tr.receive({ type: "tool_execution_end", toolCallId: "c1", toolName: "bash", isError: false, result: {} });
-  tr.receive({ type: "agent_end" });
+  // A run that will be retried isn't the end of the turn; "settled" is.
+  tr.receive({ type: "agent_end", willRetry: true, messages: [{ role: "assistant", stopReason: "error", errorMessage: "529" }] });
+  tr.receive({ type: "agent_start" });
+  tr.receive({ type: "agent_end", willRetry: false, messages: [{ role: "assistant", stopReason: "stop" }] });
+  assert.equal(events.some((e) => e.type === "turn-completed"), false);
+  assert.equal(events.filter((e) => e.type === "retrying").length, 1);
+  tr.receive({ type: "agent_settled", aborted: false });
   await tick();
   assert.equal(events.find((e) => e.type === "text-delta")?.delta, "hello");
   assert.equal(events.some((e) => e.type === "tool-started" && e.name === "bash"), true);
-  assert.equal(events.some((e) => e.type === "turn-completed"), true);
+  assert.deepEqual(events.filter((e) => e.type === "turn-completed").map((e) => e.outcome), ["completed"]);
 
   await adapter.interrupt();
   assert.equal(tr.sent.some((m) => m.type === "abort"), true);
+  tr.receive({ type: "agent_end", messages: [{ role: "assistant", stopReason: "aborted" }] });
+  tr.receive({ type: "agent_settled", aborted: true });
+  assert.equal(events.filter((e) => e.type === "turn-completed").at(-1)?.outcome, "interrupted");
   await adapter.close();
 });
 

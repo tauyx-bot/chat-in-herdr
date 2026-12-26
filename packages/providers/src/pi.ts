@@ -8,6 +8,7 @@ import type {
   Capabilities,
   LineTransport,
   SessionSummary,
+  TurnOutcome,
 } from "./types.js";
 
 interface Pending {
@@ -32,6 +33,13 @@ export class PiAdapter implements AgentAdapter {
   private sessionFile: string | null = null;
   private readonly modelProviders = new Map<string, string>();
   private closed = false;
+  private aborting = false;
+  private run = 0;
+  /** How the last low-level run ended, until Pi says it won't go on by itself. */
+  private ended: { outcome: TurnOutcome; error?: string } | null = null;
+  /** Whether this Pi sends agent_settled (0.80.4 and later); unknown until the first run is over. */
+  private settles: boolean | null = null;
+  private settleTimer: NodeJS.Timeout | null = null;
 
   private constructor(options: PiOptions) {
     this.transport = options.transport;
@@ -39,6 +47,7 @@ export class PiAdapter implements AgentAdapter {
     options.transport.onLine((line) => this.onLine(line));
     options.transport.onClose((info) => {
       this.closed = true;
+      this.keepGoing();
       this.failAll(new RpcError("Pi closed"));
       this.emit({ type: "closed", info });
     });
@@ -90,10 +99,34 @@ export class PiAdapter implements AgentAdapter {
     if (msg.id !== undefined && msg.type !== "extension_ui_request") return;
     switch (msg.type) {
       case "agent_start":
+        this.keepGoing();
+        this.aborting = false;
         this.emit({ type: "turn-started", turnId: null });
         return;
-      case "agent_end":
-        this.emit({ type: "turn-completed", aborted: msg.aborted === true });
+      case "agent_end": {
+        const ended = this.ending(msg);
+        if (msg.willRetry === true && ended.outcome !== "interrupted") {
+          this.emit({ type: "retrying", turnId: String(this.run), message: ended.error ?? "" });
+          return;
+        }
+        this.ended = ended;
+        if (this.settles === false) this.settled();
+        else if (this.settles === null) {
+          this.settleTimer = setTimeout(() => {
+            this.settles = false;
+            this.settled();
+          }, 2_000);
+        }
+        return;
+      }
+      case "agent_settled":
+        this.settles = true;
+        if (msg.aborted === true && this.ended) this.ended = { outcome: "interrupted" };
+        this.settled();
+        return;
+      case "auto_retry_start":
+      case "compaction_start":
+        this.keepGoing();
         return;
       case "message_update": {
         const update = msg.assistantMessageEvent ?? {};
@@ -120,7 +153,8 @@ export class PiAdapter implements AgentAdapter {
         this.emit({ type: "session-updated", name: msg.name ?? null });
         return;
       case "extension_error":
-        this.emit({ type: "error", message: String(msg.error ?? "Pi extension error") });
+        // The run goes on without the extension.
+        this.emit({ type: "notice", isError: true, message: `Pi 扩展出错：${String(msg.error ?? "")}` });
         return;
       case "extension_ui_request":
         this.emit({
@@ -139,6 +173,29 @@ export class PiAdapter implements AgentAdapter {
       default:
         this.emit({ type: "notification", method: msg.type ?? "unknown", params: msg });
     }
+  }
+
+  private keepGoing(): void {
+    if (this.settleTimer) clearTimeout(this.settleTimer);
+    this.settleTimer = null;
+  }
+
+  private settled(): void {
+    this.keepGoing();
+    const ended = this.ended;
+    this.ended = null;
+    if (ended) this.emit({ type: "turn-completed", ...ended });
+  }
+
+  /** agent_end lists the run's messages; the last assistant one says why it stopped. */
+  private ending(msg: any): { outcome: TurnOutcome; error?: string } {
+    const messages: any[] = Array.isArray(msg.messages) ? msg.messages : [];
+    const last = messages.filter((message) => message?.role === "assistant").pop();
+    const aborted = msg.aborted === true || last?.stopReason === "aborted" || this.aborting;
+    this.aborting = false;
+    if (aborted) return { outcome: "interrupted" };
+    if (last?.stopReason === "error") return { outcome: "failed", error: String(last.errorMessage ?? "Pi 的模型请求失败") };
+    return { outcome: "completed" };
   }
 
   private request(type: string, args: Record<string, unknown>, timeoutMs: number): Promise<unknown> {
@@ -178,11 +235,12 @@ export class PiAdapter implements AgentAdapter {
   }
 
   async send(text: string, attachments: AgentAttachment[] = []): Promise<{ accepted: true }> {
-    // Pi's prompt response may arrive only when the run is complete. Dispatch without
+    // Older versions answer only when the run is complete. Dispatch without
     // blocking; completion/failure is reported through the event stream.
     const images = attachments
       .filter((attachment) => attachment.kind === "image" && attachment.data && attachment.mimeType)
       .map((attachment) => ({ type: "image", data: attachment.data, mimeType: attachment.mimeType }));
+    this.run++;
     void this.request("prompt", { message: text, ...(images.length ? { images } : {}) }, 0)
       .then((data) => this.emit({ type: "prompt-accepted", data }))
       .catch((error) => this.emit({ type: "error", message: error instanceof Error ? error.message : String(error) }));
@@ -190,6 +248,7 @@ export class PiAdapter implements AgentAdapter {
   }
 
   async interrupt(): Promise<void> {
+    this.aborting = true;
     await this.request("abort", {}, 15_000);
   }
 
@@ -220,6 +279,8 @@ export class PiAdapter implements AgentAdapter {
   }
 
   async setModel(modelId: string): Promise<void> {
+    // Pi wants the model's provider too; a new process only knows it once the models are listed.
+    if (!this.modelProviders.has(modelId)) await this.listModels().catch(() => {});
     const provider = this.modelProviders.get(modelId) ?? (modelId.includes("/") ? modelId.split("/")[0]! : "");
     await this.request("set_model", { provider, modelId }, 30_000);
   }
@@ -239,6 +300,7 @@ export class PiAdapter implements AgentAdapter {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.keepGoing();
     this.failAll(new RpcError("Pi closed"));
     await this.transport.close();
   }

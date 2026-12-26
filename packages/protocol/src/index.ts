@@ -99,7 +99,8 @@ export interface SessionSettings {
 export interface QueuedMessage {
   id: string;
   text: string;
-  attachments?: unknown[];
+  /** How many files go with it; the Runtime keeps the files' paths. */
+  attachments?: number;
 }
 
 export interface SessionState {
@@ -110,7 +111,8 @@ export interface SessionState {
   turn: { id: string; startedAt: number } | null;
   items: ChatItem[];
   asks: SessionAsk[];
-  plan: unknown | null;
+  /** A plan the agent proposed and nobody has answered: `id` is the item with its text. */
+  plan: { id: string } | unknown | null;
   progress: Array<{ text?: string; status?: string }> | null;
   queue: QueuedMessage[];
   settings: SessionSettings;

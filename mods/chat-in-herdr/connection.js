@@ -45,6 +45,23 @@ export async function connectRuntime({ record, expectedBuildId, protocol, openLi
   return { ws, welcome };
 }
 
+/**
+ * connectRuntime that gives up after `ms`: Windows takes about two seconds to
+ * refuse a port nobody listens on, far longer than a live Runtime needs to answer.
+ */
+export function connectWithin(options, ms, wait) {
+  let late = false;
+  const connecting = connectRuntime(options);
+  connecting.then((out) => late && out.ws.close(), () => {});
+  return Promise.race([
+    connecting,
+    wait(ms).then(() => {
+      late = true;
+      throw new Error("Runtime 没有响应");
+    }),
+  ]);
+}
+
 export async function stopOwnRuntime(cfg, { terminals, hc }) {
   try {
     for (const terminal of terminals()) {

@@ -151,7 +151,10 @@ function modelMenu(view) {
           },
         ),
       )
-    : [div().px(8).py(6).text_size(F.cap).text_color(T.caption).child("暂无可用模型，连接后可切换")];
+    : [
+        div().px(8).py(6).text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.caption).child("还没有读取过这台机器的模型"),
+        menuItem("cip-model-load", view.modelsLoading ? "正在读取…" : "启动 Agent 并读取", false, (c) => view.fetchModels(c)),
+      ];
   return menuShell(260).max_h(320).overflow_y_scrollbar().children(items);
 }
 
@@ -209,17 +212,6 @@ function sendButton(view, cx) {
       .tooltip("停止")
       .on_click((_e, c) => view.stopSelected(c))
       .child(div().w(10).h(10).rounded(2).bg(T.white));
-  }
-  if (view.sending) {
-    return h_flex()
-      .id("cip-send")
-      .w(32)
-      .h(32)
-      .rounded_full()
-      .items_center()
-      .justify_center()
-      .bg(T.blue)
-      .child(div().w(12).h(12).text_size(11).text_color(T.white).child("…"));
   }
   if (!hasText || offline) {
     return h_flex()
@@ -287,7 +279,6 @@ function toolbar(view, cx) {
         view.modelMenuOpen,
         (open, c) => {
           view.modelMenuOpen = open;
-          if (open && !view.models.length) view.loadModels(c);
           view.changed();
         },
         chip("cip-model-btn", modelLabel(view), { chevron: true, active: false }),
@@ -358,8 +349,9 @@ function queueRows(view, cx) {
           .rounded(R.sm)
           .bg(T.control)
           .child(icon("clock", 12, T.ink3))
-          .child(div().flex_1().min_w(0).truncate().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink2).child(String(entry.text || "")))
-          .child(linkBtn(`q-edit-${entry.id}`, "编辑", (c) => view.editQueued(entry.id, String(entry.text || ""), c), T.ink3))
+          .child(div().flex_1().min_w(0).truncate().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink2).child(String(entry.text || "") || "图片"))
+          .when(entry.attachments > 0, (el) => el.child(icon("image", 12, T.ink3)).child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink3).child(String(entry.attachments))))
+          .child(linkBtn(`q-edit-${entry.id}`, "编辑", (c) => view.editQueued(entry.id, c), T.ink3))
           .child(linkBtn(`q-now-${entry.id}`, state && state.phase === "working" ? "置顶" : "立即发送", (c) => view.queueAction("promote", entry.id, undefined, c), T.ink3))
           .child(linkBtn(`q-del-${entry.id}`, "删除", (c) => view.queueAction("remove", entry.id, undefined, c), T.ink3)),
       ),

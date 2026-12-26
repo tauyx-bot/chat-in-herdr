@@ -15,15 +15,16 @@ import { Timeline } from "./render/vlist.js";
 import { DraftBook } from "./drafts.js";
 import { copyToClipboard } from "./actions.js";
 import { openLink } from "./transport.js";
-import { applyOps, phaseStatus, sessionLiveKey, friendlyError, messageOf, parseJson, wait, stateDirFromHome } from "./store.js";
-import { readConfig, readRecord as readRecordFile, connectRuntime, stopOwnRuntime as stopRuntimeProcess } from "./connection.js";
+import { applyOps, joinPages, mergeTimeline, phaseStatus, sessionLiveKey, friendlyError, messageOf, parseJson, wait } from "./store.js";
+import { readConfig, readRecord as readRecordFile, connectWithin, stopOwnRuntime as stopRuntimeProcess } from "./connection.js";
 
-import { ensureProjectSpace, inPanelLayout, navigatePanel, publishAgents } from "./workspace.js";
 
 const MOD = "chat-in-herdr";
 const PROTOCOL = 2;
 const PREVIEWS_KEPT = 40;
 const PREFETCH = 4; // sessions at the top of the list read ahead of a click
+const STATES_KEPT = 8; // live states of sessions left, shown at once when they are opened again
+const IMAGE = /\.(?:png|jpe?g|gif|webp)$/i;
 
 /**
  * A retained child view: Herdr re-runs its render only when it is notified, so
@@ -53,6 +54,7 @@ export default class ChatInHerdr extends View {
     this.windowWasVisible = true;
     this.pending = new Map();
     this.pendingSends = {};
+    this.outbox = {}; // key → messages shown before the Runtime has them, or that never got there
     this.dismissedFailed = new Set();
     this.status = null;
     this.error = null;
@@ -72,7 +74,6 @@ export default class ChatInHerdr extends View {
     this.draftSeq = this.draftBook.seq;
     this.live = {};
     this.liveErrors = {};
-    this.sending = false;
     this.query = "";
     this.expandedGroups = new Set();
     this.settingDraft = false;
@@ -89,6 +90,8 @@ export default class ChatInHerdr extends View {
     this.askBusy = false;
     this.permConfirm = null;
     this.askInput = InputState.new({ placeholder: "输入回答…" });
+    this.askFocus = cx.focus_handle();
+    this.moreShown = {};
     this.askIndex = 0;
     this.askAnswers = {};
     this.askCustom = {};
@@ -106,6 +109,9 @@ export default class ChatInHerdr extends View {
     this.narrow = false;
     this.sidebarCollapsed = false;
     this.sidebarWideCollapsed = false;
+    this.height = 700;
+    this.sidebarWidth = 272;
+    this.sidebarDragging = false;
     this.hoverSession = null;
     this.processDetail = "standard";
     this.fontSize = 14;
@@ -121,8 +127,8 @@ export default class ChatInHerdr extends View {
     this.modelMenuOpen = false;
     this.thinkMenuOpen = false;
     this.permMenuOpen = false;
-    this.planExpanded = false;
     this.models = [];
+    this.modelsLoading = false;
     this.modelId = null;
     this.thinking = null;
     this.permission = null;
@@ -198,12 +204,14 @@ export default class ChatInHerdr extends View {
       { keystroke: "ctrl-up", action: "cih_turn_prev", context: "cih-root" },
       { keystroke: "ctrl-down", action: "cih_turn_next", context: "cih-root" },
       { keystroke: "escape", action: "cih_escape", context: "cih-root" },
+      { keystroke: "escape", action: "cih_ask_deny", context: "cih-ask" },
       ...Array.from({ length: 9 }, (_, i) => ({ keystroke: String(i + 1), action: `cih_ask_${i + 1}`, context: "cih-empty > Input" })),
     ]);
     this.askInput.on("change", () => {
       const question = this.currentAskQuestion();
       if (question) this.askCustom[question.id] = this.askInput.value();
     });
+    this.askInput.on("submit", () => this.askSubmitInput());
     cx.spawn(async (cx) => {
       // `herdr-app check` runs init() for real; it must not start or stop a Runtime.
       if (!checking()) await this.boot(cx);
@@ -212,15 +220,11 @@ export default class ChatInHerdr extends View {
 
   /** Redraws what changed: always the panel, the sidebar only when something it shows did. */
   changed() {
-    if (this.summaryRows !== this.summaries || this.summarySessions !== this.sessions) {
-      this.summaryRows = this.summaries;
-      this.summarySessions = this.sessions;
-      publishAgents(this);
-    }
     // Everything the sidebar reads. These are replaced, never mutated, so comparing references is enough.
     const seen = [
       this.machines, this.activeMachine, this.machineMenuOpen, this.activeAgent, this.query, this.projects, this.sessions,
       this.collapsed, this.selectedKey, this.live, this.state, this.error, this.detail, this.asksByKey, this.appearance, this.summaries, this.sidebarMode,
+      this.sidebarWidth, this.sidebarDragging,
     ];
     if (seen.some((value, i) => value !== this.sidebarSeen[i]) || !this.sidebarSeen.length) {
       this.sidebarSeen = seen;
@@ -242,6 +246,8 @@ export default class ChatInHerdr extends View {
 
   /** Every 30 s (and when the window comes back) look for sessions created in a terminal. */
   scheduleHistorySync() {
+    if (this.syncing) return; // a second boot goes on with the same timers
+    this.syncing = true;
     const presenceTick = () => {
       const visible = !herdrWindow || herdrWindow()?.visible !== false;
       if (visible && !this.windowWasVisible && this.ws && this.state === "ready") {
@@ -303,8 +309,8 @@ export default class ChatInHerdr extends View {
     return readRecordFile(stateDir, readTextFile);
   }
 
-  async connect(record, expectedBuildId) {
-    return connectRuntime({ record, expectedBuildId, protocol: PROTOCOL, openLink });
+  async connect(record, expectedBuildId, ms = 2000) {
+    return connectWithin({ record, expectedBuildId, protocol: PROTOCOL, openLink }, ms, (time) => wait(this.viewCx, time));
   }
 
   async stopOwnRuntime(cfg) {
@@ -324,17 +330,21 @@ export default class ChatInHerdr extends View {
     for (const { reject } of waiting) reject(new Error(reason));
   }
 
-  panelDelay(ms) {
-    return new Promise(resolve => this.viewCx.timer.after(ms, resolve));
-  }
-
-  async request(op, extra = {}) {
+  /**
+   * `onData` runs as soon as the answer is read, before the next message is:
+   * a promise's then() would only see it after all that arrived together.
+   */
+  async request(op, extra = {}, onData = null) {
     const ws = this.ws;
     if (!ws) throw new Error("Runtime 未连接");
     const id = `m${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      ws.send({ t: "req", id, op, ...extra }).catch((error) => {
+      const done = (data) => {
+        onData?.(data);
+        resolve(data);
+      };
+      this.pending.set(id, { resolve: done, reject });
+      ws.send({ ...extra, t: "req", id, op }).catch((error) => {
         this.pending.delete(id);
         reject(error);
       });
@@ -371,42 +381,99 @@ export default class ChatInHerdr extends View {
     });
   }
 
-  /** Retries 0.3 s, 1 s, 2 s, 5 s, then every 5 s; says so only after a second of trying. */
+  /**
+   * A connection to the Runtime, starting one when there is none (it ended, or is
+   * another build). Resolves to {record, ws}; throws when that takes over 15 s.
+   */
+  async reachRuntime(tx, say = () => {}) {
+    const cfg = await this.config();
+    const known = await this.readRecord(cfg.stateDir);
+    if (known) {
+      try {
+        return { record: known, ...(await this.connect(known, cfg.buildId, 700)) };
+      } catch (error) {
+        if (error?.stale || error?.protocol) {
+          say("Runtime 版本过期，正在重启…");
+          await this.stopOwnRuntime(cfg);
+          await wait(tx, 250);
+        }
+      }
+    }
+    say("正在启动本地 Runtime…");
+    // Harmless when it does run: the name is taken then, and the old record is tried again.
+    const started = await hc([
+      "run", "--bg", "--json", "--no-parent",
+      "--name", cfg.name,
+      "--label", "chat-in-herdr.role=runtime",
+      "--", cfg.node, cfg.runtime, "serve", "--state-dir", cfg.stateDir, "--app-home", appHome(),
+    ]).catch((error) => ({ stderr: messageOf(error) }));
+    const output = String(started?.stderr || started?.stdout || "").trim();
+    const deadline = Date.now() + 15000;
+    let retryKnown = Date.now() + (/name_taken/.test(output) ? 0 : 4000);
+    while (Date.now() < deadline) {
+      const record = await this.readRecord(cfg.stateDir);
+      if (record && (record.runtimeId !== known?.runtimeId || Date.now() >= retryKnown)) {
+        try {
+          return { record, ...(await this.connect(record, cfg.buildId)) };
+        } catch {
+          retryKnown = Date.now() + 1000;
+        }
+      }
+      await wait(tx, 40);
+    }
+    throw new Error(output.slice(-200) || "Runtime 启动超时");
+  }
+
+  /** The link broke: tries at once, then less and less often; says so only after a second. */
   scheduleReconnect() {
     if (this.reconnecting) return;
-    this.reconnecting = true;
+    const attempt = (this.reconnecting = {});
     this.reconnectHint = false;
-    const started = Date.now();
+    this.viewCx.timer.after(1000, () => {
+      if (this.reconnecting !== attempt) return;
+      this.reconnectHint = true;
+      this.changed();
+    });
     this.viewCx.spawn(async (tx) => {
-      const delays = [300, 1000, 2000, 5000];
-      let attempt = 0;
-      while (this.reconnecting) {
-        await wait(tx, delays[Math.min(attempt, delays.length - 1)]);
-        attempt++;
-        if (Date.now() - started > 1000 && !this.reconnectHint) {
-          this.reconnectHint = true;
-          this.changed();
-        }
+      for (let delay = 50; ; delay = Math.min(5000, delay * 4)) {
+        await wait(tx, delay);
+        if (this.reconnecting !== attempt) return;
+        let reached;
         try {
-          const cfg = await this.config();
-          const record = await this.readRecord(cfg.stateDir);
-          if (!record) continue;
-          const connected = await this.connect(record, cfg.buildId);
-          this.ws = connected.ws;
-          this.reconnecting = false;
-          this.reconnectHint = false;
-          this.state = "ready";
-          this.detail = "已连接";
-          this.error = null;
-          this.startReadLoop(connected.ws, tx);
-          tx.notify(this.panel);
-          await this.loadSummaries(tx);
-          if (this.selectedKey) this.openState(this.selectedKey);
-          this.changed();
+          reached = await this.reachRuntime(tx);
+        } catch {
+          continue;
+        }
+        if (this.reconnecting !== attempt) {
+          reached.ws.close(); // connected some other way meanwhile
           return;
-        } catch {}
+        }
+        this.adopt(reached, tx);
+        this.state = "ready";
+        this.detail = "已连接";
+        this.error = null;
+        this.changed();
+        await this.loadSummaries(tx);
+        await this.loadHistory(tx, { cached: true });
+        this.changed();
+        return;
       }
     });
+  }
+
+  /** Goes on with a new link. What was mirrored from the last one may be from a Runtime that is gone. */
+  adopt({ record, ws }, tx) {
+    this.reconnecting = false;
+    this.reconnectHint = false;
+    this.runtime = record;
+    this.ws = ws;
+    this.stateByKey = {};
+    this.startReadLoop(ws, tx);
+    if (this.selected) {
+      this.openState(this.selectedKey);
+      this.loadPreview(this.selected);
+      this.loadModels();
+    }
   }
 
   async loadSummaries(cx) {
@@ -431,9 +498,15 @@ export default class ChatInHerdr extends View {
         this.notifySummary(previous, summary);
         const status = phaseStatus(summary.phase);
         if (this.live[summary.key] !== status) this.live = { ...this.live, [summary.key]: status };
-        if (summary.key === this.selectedKey && summary.phase !== "idle" && !this.stateByKey[summary.key]) this.openState(summary.key);
         this.changed();
       }
+      return;
+    }
+    if (msg.event === "models.changed") {
+      const session = this.selected;
+      if (!session || session.provider !== msg.provider || (session.machine || this.activeMachine) !== msg.machine) return;
+      this.models = Array.isArray(msg.models) ? msg.models : [];
+      this.changed();
       return;
     }
     if (msg.event === "session.patch") {
@@ -456,23 +529,22 @@ export default class ChatInHerdr extends View {
   /** Asks the Runtime for a session's full state and mirrors it into the view. */
   openState(key) {
     if (!key || !this.ws) return;
-    this.request("session.open", { key })
-      .then((out) => {
-        if (!out || !out.state) return;
-        this.stateByKey = { ...this.stateByKey, [key]: out.state };
-        this.bridgeState(key);
-        this.changed();
-      })
-      .catch(() => {});
+    this.request("session.open", { key }, (out) => {
+      // Left meanwhile: the session.close sent then comes after this open.
+      if (!out || !out.state || key !== this.selectedKey) return;
+      const { [key]: _old, ...others } = this.stateByKey;
+      const kept = Object.entries(others).slice(1 - STATES_KEPT);
+      this.stateByKey = { ...Object.fromEntries(kept), [key]: out.state };
+      this.bridgeState(key);
+      this.changed();
+    }).catch(() => {});
   }
 
   applyPatch(msg, cx) {
     const key = msg.key;
+    if (key !== this.selectedKey) return; // sent before the Runtime knew it was left
     const current = this.stateByKey[key];
-    if (!current) {
-      this.openState(key);
-      return;
-    }
+    if (!current) return; // its snapshot is on the way
     if (msg.epoch !== current.epoch || msg.from !== current.rev) {
       // A missed patch or a restarted Runtime: never guess, re-open the snapshot.
       const rest = { ...this.stateByKey };
@@ -481,9 +553,10 @@ export default class ChatInHerdr extends View {
       this.openState(key);
       return;
     }
-    const next = applyOps(current, Array.isArray(msg.ops) ? msg.ops : []);
-    this.stateByKey = { ...this.stateByKey, [key]: next };
-    if (Array.isArray(msg.ops) && msg.ops.some((op) => op.op === "append" && /[$\\]/.test(String(op.text ?? "")))) this.prefetchMathSoon();
+    const ops = Array.isArray(msg.ops) ? msg.ops : [];
+    this.stateByKey = { ...this.stateByKey, [key]: applyOps(current, ops) };
+    if (ops.some((op) => /[$\\]/.test(String((op.op === "append" ? op.text : op.op === "upsert" ? op.item.text : "") ?? "")))) this.prefetchMathSoon();
+    if (!this.timeline.sticky && ops.some((op) => op.op === "append" || op.op === "upsert")) this.newWhileAway = true;
     this.bridgeState(key, cx);
     this.changed();
   }
@@ -495,25 +568,16 @@ export default class ChatInHerdr extends View {
     const status = phaseStatus(state.phase);
     if (this.live[key] !== status) this.live = { ...this.live, [key]: status };
     if (state.error) this.liveErrors = { ...this.liveErrors, [key]: state.error.message };
-    if (key !== this.selectedKey) {
-      this.asksByKey = { ...this.asksByKey, [key]: state.asks || [] };
-      return;
-    }
-    if (state.items.length || state.phase !== "idle") {
-      if (!this.timeline.sticky) this.newWhileAway = true;
-      // History page + live items, deduplicated by native id (live wins on a shared id).
-      const liveIds = new Set(state.items.map((item) => item.id));
-      const base = (this.previewBase[key] || []).filter((item) => !liveIds.has(item.id));
-      this.items = base.length ? [...base, ...state.items] : state.items;
-    }
-    this.asksByKey = { ...this.asksByKey, [key]: state.asks || [] };
+    if (key !== this.selectedKey) return;
+    this.syncItems();
+    if ((this.asksByKey[key] || []).length || (state.asks || []).length) this.asksByKey = { ...this.asksByKey, [key]: state.asks || [] };
     const pending = (state.asks || [])[0] || null;
     if (pending) {
       if (this.askSeenId !== String(pending.id)) {
         this.askSeenId = null;
         this.resetAskUi(pending);
       }
-    }
+    } else if (this.askFocus.is_focused()) this.focusComposer(); // answered somewhere else
     if (state.settings) {
       if (state.settings.model) this.modelId = state.settings.model;
       if (state.settings.thinking) this.thinking = state.settings.thinking;
@@ -521,7 +585,22 @@ export default class ChatInHerdr extends View {
     }
     this.progress = state.progress ?? null;
     this.usage = state.usage ?? null;
-    if ((state.phase === "idle" || state.phase === "working") && !this.models.length && state.items.length) this.loadModels(this.viewCx);
+    // A finished plan waits for an answer; "keep revising" puts it away.
+    this.plan = state.phase === "idle" && state.plan && state.plan.id !== this.planDismissed ? state.plan : null;
+  }
+
+  /** The one place this.items comes from: history pages, the live state, and what is still being sent. */
+  syncItems() {
+    const key = this.selectedKey;
+    const live = this.stateByKey[key]?.items ?? [];
+    const merged = mergeTimeline(this.previewBase[key] ?? [], live);
+    const waiting = (this.outbox[key] ?? []).filter((entry) => !live.some((item) => item.id === entry.id));
+    this.items = waiting.length ? [...merged, ...waiting] : merged;
+  }
+
+  setBase(key, items) {
+    this.previewBase = { [key]: items }; // only the selected session's
+    this.syncItems();
   }
 
   async boot(cx) {
@@ -529,58 +608,16 @@ export default class ChatInHerdr extends View {
     this.state = "starting";
     this.error = null;
     this.detail = "正在连接本地 Runtime…";
+    this.reconnecting = false;
+    this.reconnectHint = false;
     this.changed();
     this.closeLink();
-    const cfg = await this.config();
     try {
-      let record = await this.readRecord(cfg.stateDir);
-      let connected = null;
-      let stale = false;
-      if (record) {
-        try {
-          connected = await this.connect(record, cfg.buildId);
-        } catch (error) {
-          if (error?.stale) stale = true;
-          connected = null;
-        }
-      }
-      if (stale) {
-        this.detail = "Runtime 版本过期，正在重启…";
+      const reached = await this.reachRuntime(tx, (detail) => {
+        this.detail = detail;
         this.changed();
-        await this.stopOwnRuntime(cfg);
-        await wait(tx, 250);
-        record = null;
-      }
-      if (!connected) {
-        this.detail = "正在启动本地 Runtime…";
-        this.changed();
-        const started = await hc([
-          "run", "--bg", "--json", "--no-parent",
-          "--name", cfg.name,
-          "--label", "chat-in-herdr.role=runtime",
-          "--", cfg.node, cfg.runtime, "serve", "--state-dir", cfg.stateDir, "--app-home", appHome(),
-        ]);
-        const deadline = Date.now() + 15000;
-        while (Date.now() < deadline) {
-          record = await this.readRecord(cfg.stateDir);
-          if (record) {
-            try {
-              connected = await this.connect(record, cfg.buildId);
-              if (connected) break;
-            } catch {
-              connected = null;
-            }
-          }
-          await wait(tx, 40);
-        }
-        if (!connected) {
-          const reason = String(started?.stderr || started?.stdout || "").trim().slice(-200);
-          throw new Error(reason || "Runtime 启动超时");
-        }
-      }
-      this.runtime = record;
-      this.ws = connected.ws;
-      this.startReadLoop(connected.ws, tx);
+      });
+      this.adopt(reached, tx);
       const machines = this.loadMachines(tx);
       this.status = await this.request("status");
       // Asking for the machines reaches herdr-core; this computer's list needn't wait for it.
@@ -653,13 +690,16 @@ export default class ChatInHerdr extends View {
       this.changed();
     }
     try {
-      const [out, live] = await Promise.all([this.request("history.list", { machine, cached, workspace: inPanelLayout() }), this.request("session.list")]);
+      const out = await this.request("history.list", { machine, cached });
       if (machine !== this.activeMachine) return;
       this.projects = out?.projects ?? [];
-      this.sessions = out?.sessions ?? [];
-      const statuses = {};
-      for (const row of live?.sessions ?? []) statuses[row.key] = row.status;
-      this.live = statuses;
+      const sessions = out?.sessions ?? [];
+      // A session just made has no file until its first answer.
+      const listed = new Set(sessions.map((session) => this.keyOf(session)));
+      const fresh = this.sessions.filter((session) => session.fresh && (session.machine || "local") === machine && !listed.has(this.keyOf(session)));
+      this.sessions = [...fresh, ...sessions];
+      // The open session's row may have a title or a file now.
+      this.selected = sessions.find((session) => this.keyOf(session) === this.selectedKey) ?? this.selected;
       if (!this.sessions.some((session) => session.provider === this.activeAgent)) {
         const first = AGENTS.find(([id]) => this.sessions.some((session) => session.provider === id));
         if (first) this.activeAgent = first[0];
@@ -685,13 +725,14 @@ export default class ChatInHerdr extends View {
 
   selectMachine(name, cx) {
     if (name === this.activeMachine) return;
+    if (this.selectedKey && this.ws) this.request("session.close", { key: this.selectedKey }).catch(() => {});
     this.activeMachine = name;
     this.previewSeq++;
     this.projects = [];
     this.sessions = [];
     this.selected = null;
     this.selectedKey = null;
-    this.items = [];
+    this.setBase(null, []);
     this.plan = null;
     this.goal = null;
     this.changed();
@@ -815,12 +856,15 @@ export default class ChatInHerdr extends View {
     if (this.selectedKey === key) return;
     if (this.selectedKey) {
       this.scrollMemory = { ...this.scrollMemory, [this.selectedKey]: { sticky: this.timeline.sticky, top: this.timeline.top } };
+      if (this.ws) this.request("session.close", { key: this.selectedKey }).catch(() => {});
+      // From here on the summary says whether something waits there.
+      const { [this.selectedKey]: _asks, ...asks } = this.asksByKey;
+      this.asksByKey = asks;
     }
     const seq = ++this.previewSeq;
     this.selected = session;
     this.selectedKey = key;
     const cached = this.previewCache.get(key);
-    this.items = cached ? cached.items : [];
     this.askBusy = false;
     this.askSeenId = null;
     this.askIndex = 0;
@@ -844,28 +888,18 @@ export default class ChatInHerdr extends View {
     this.timelineLimit = 30;
     this.hoverItem = null;
     this.copied = null;
-    this.planExpanded = false;
     this.previewLoading = !cached;
     this.newWhileAway = false;
     this.usage = null;
-    this.sidebarWidth = 272;
-    this.sidebarDragging = false;
-    this.narrow = false;
+    this.moreShown = {};
     this.errorDetail = false;
     this.fileMenu = null;
     this.commandMenu = null;
     this.fileSeq = 0;
     this.progress = null;
-    this.progressOpen = false;
-    this.askShownAt = 0;
-    this.sidebarCollapsed = false;
-    this.stopArmedAt = 0;
-    this.escHint = "";
     this.pageMore = true;
     this.pageBusy = false;
-    this.fileMenu = null;
-    this.usage = null;
-    this.progress = null;
+    this.pageFailed = false;
     this.gallery = false;
     this.galleryOpen = true;
     this.progressOpen = false;
@@ -888,12 +922,14 @@ export default class ChatInHerdr extends View {
     this.settingDraft = true;
     this.composer.set_value(this.drafts[key] ?? "");
     this.settingDraft = false;
-    if (cached) this.prefetchMath(this.viewCx);
-    if (this.summaries[key] && this.summaries[key].phase !== "idle") this.openState(key);
+    // What was here last time shows at once; the Runtime's answers then correct it.
+    this.setBase(key, cached ? cached.items : []);
+    this.bridgeState(key);
+    this.prefetchMath(this.viewCx);
+    this.openState(key);
+    this.loadModels();
     this.changed();
-    try {
-      this.composer.focus();
-    } catch {}
+    this.focusComposer();
 
     const typed = this.draftSeq[key];
     this.request("draft.get", { key })
@@ -909,32 +945,44 @@ export default class ChatInHerdr extends View {
         this.changed();
       })
       .catch(() => {});
+    this.loadPreview(session, cached?.rev);
+  }
+
+  /** Reads the selected session's history (again); older pages already loaded stay. */
+  loadPreview(session, known) {
+    const key = this.keyOf(session);
+    const seq = this.previewSeq;
     if (session.fresh) {
       this.previewLoading = false;
+      this.pageMore = false;
       this.changed();
-    } else {
-      const show = (preview) => {
-        // null: what's on screen is current, so there is nothing to redraw.
-        if (seq !== this.previewSeq || !preview) return null;
-        this.items = preview.items;
-        this.previewBase = { ...this.previewBase, [key]: preview.items };
-        this.previewLoading = false;
-        this.prefetchMath(this.viewCx);
-        this.changed();
-        return preview;
-      };
-      this.readPreview(session, cached?.rev)
-        .then(show)
-        // Shown from the Runtime's memory: now check it against the remote file.
-        .then((preview) => (preview?.stale ? this.readPreview(session, preview.rev).then(show) : null))
-        .catch((error) => {
-          if (seq !== this.previewSeq) return;
-          if (!cached) this.items = [];
-          this.previewLoading = false;
-          this.error = messageOf(error);
-          this.changed();
-        });
+      return;
     }
+    const show = (preview) => {
+      // null: what's on screen is current, so there is nothing to redraw.
+      if (seq !== this.previewSeq || !preview) return null;
+      this.setBase(key, joinPages(this.previewBase[key] ?? [], preview.items));
+      this.previewLoading = false;
+      this.prefetchMath(this.viewCx);
+      this.changed();
+      return preview;
+    };
+    this.readPreview(session, known)
+      .then(show)
+      // Shown from the Runtime's memory: now check it against the remote file.
+      .then((preview) => (preview?.stale ? this.readPreview(session, preview.rev).then(show) : null))
+      .catch((error) => {
+        if (seq !== this.previewSeq) return;
+        this.previewLoading = false;
+        if (this.ws) this.error = messageOf(error); // a broken link has its own line
+        this.changed();
+      });
+  }
+
+  focusComposer() {
+    try {
+      this.composer.focus();
+    } catch {}
   }
 
   newSession(projectKey, cx) {
@@ -957,11 +1005,10 @@ export default class ChatInHerdr extends View {
           (item) => item.id === out.id && item.provider === provider && (item.machine || "local") === machine,
         );
         if (!session) {
-          session = { id: out.id, provider, machine, cwd: out.cwd ?? extra.cwd, title: "新对话", projectKey: project || "", projectName: "", fresh: true };
+          session = { id: out.id, provider, machine, title: "新对话", projectKey: project || "", projectName: "", fresh: true };
           this.sessions = [session, ...this.sessions];
         }
         this.selectSession(session, cx);
-        await ensureProjectSpace(this, { ...session, cwd: out.cwd ?? session.cwd });
         this.error = null;
       } catch (error) {
         this.error = messageOf(error);
@@ -1039,7 +1086,6 @@ export default class ChatInHerdr extends View {
     const session = this.selected;
     cx.spawn(async (cx) => {
       try {
-        await ensureProjectSpace(this, session);
         await this.request("session.connect", { machine: session.machine || this.activeMachine, provider: session.provider, sessionId: session.id });
         this.error = null;
       } catch (error) {
@@ -1049,46 +1095,84 @@ export default class ChatInHerdr extends View {
     });
   }
 
-  async sendInWorkspace(session, payload) {
-    await ensureProjectSpace(this, session);
-    return this.request("session.send", payload);
+  setOutbox(key, change) {
+    const next = change(this.outbox[key] ?? []);
+    const { [key]: _old, ...others } = this.outbox;
+    this.outbox = next.length ? { ...others, [key]: next } : others;
+    if (this.selectedKey === key) this.syncItems();
+  }
+
+  /**
+   * Shows a message at once and hands it to the Runtime. If that fails its bubble
+   * stays, with "retry" and "put back": the composer may hold something new by then.
+   */
+  dispatch(session, text, attachments) {
+    const key = this.keyOf(session);
+    const id = `c-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
+    this.pendingSends[id] = { text, attachments };
+    this.setOutbox(key, (list) => [...list, { id, clientId: id, kind: "user", text, images: attachments.length, time: Date.now(), pending: true }]);
+    if (this.selectedKey === key) this.timeline.toBottom();
+    this.error = null;
+    this.changed();
+    this.viewCx.spawn(async () => {
+      try {
+        await this.request("session.send", {
+          machine: session.machine || this.activeMachine,
+          provider: session.provider,
+          sessionId: session.id,
+          text,
+          attachments: attachments.map((path) => ({ path })),
+          clientId: id,
+        });
+        delete this.pendingSends[id];
+        // The Runtime's own copy (a message, or a queue entry) came before this answer.
+        this.setOutbox(key, (list) => list.filter((entry) => entry.id !== id));
+      } catch (error) {
+        this.setOutbox(key, (list) => list.map((entry) => (entry.id === id ? { ...entry, pending: false, failed: true } : entry)));
+        if (this.selectedKey === key) this.error = messageOf(error);
+      }
+      this.changed();
+    });
   }
 
   retryText(text, cx) {
-    if (!this.selected || !this.ws) return;
-    const session = this.selected;
-    const clientId = `r-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
-    this.timeline.toBottom();
-    this.sendInWorkspace(session, {
-      machine: session.machine || this.activeMachine,
-      provider: session.provider,
-      sessionId: session.id,
-      text: String(text ?? ""),
-      attachments: [],
-      clientId,
-    })
-      .then(() => this.changed())
-      .catch((error) => {
-        this.error = messageOf(error);
-        this.changed();
-      });
+    if (this.selected && this.ws) this.dispatch(this.selected, String(text ?? ""), []);
   }
 
   queueAction(action, id, text, cx) {
-    if (!this.selectedKey || !this.ws) return;
-    const extra = { key: this.selectedKey, action, id };
+    if (!this.selectedKey || !this.ws) return Promise.resolve(null);
+    const extra = { key: this.selectedKey, action, queueId: id };
     if (text !== undefined) extra.text = text;
-    this.request("session.queue", extra)
-      .then(() => this.changed())
-      .catch((error) => {
-        this.error = messageOf(error);
-        this.changed();
-      });
+    return this.request("session.queue", extra).catch((error) => {
+      this.error = messageOf(error);
+      this.changed();
+      return null;
+    });
   }
 
-  editQueued(id, text, cx) {
-    this.setComposer(text);
-    this.queueAction("remove", id, undefined, cx);
+  /** Takes a message out of the queue and into the composer, unless it has been sent by then. */
+  editQueued(id, cx) {
+    const key = this.selectedKey;
+    this.queueAction("remove", id, undefined, cx).then((out) => {
+      if (!out?.removed) return;
+      this.putBack(key, out.removed.text, (out.removed.attachments ?? []).map((item) => item.path).filter(Boolean));
+      this.focusComposer();
+      this.changed();
+    });
+  }
+
+  /** Puts a message in front of whatever its session's composer holds now. */
+  putBack(key, text, attachments) {
+    const selected = this.selectedKey === key;
+    const draft = String((selected ? this.composer.value() : this.drafts[key]) ?? "");
+    const next = [String(text ?? ""), draft].filter((part) => part.trim()).join("\n\n");
+    this.draftBook.setText(key, next);
+    this.draftBook.nextSeq(key);
+    this.draftBook.setAttachments(key, [...new Set([...attachments, ...this.draftBook.attachmentsFor(key)])]);
+    this.request("draft.set", { key, text: next }).catch(() => {});
+    if (!selected) return;
+    this.setComposer(next);
+    this.attachments = this.draftBook.attachmentsFor(key);
   }
 
   notifySummary(previous, summary) {
@@ -1190,7 +1274,6 @@ export default class ChatInHerdr extends View {
     else if (item.action === "goal") this.toggleGoal(cx);
     else if (item.action === "model") {
       this.modelMenuOpen = true;
-      if (!this.models.length) this.loadModels(cx);
     } else {
       this.setComposer("/" + item.name + " ");
     }
@@ -1250,12 +1333,27 @@ export default class ChatInHerdr extends View {
     this.changed();
   }
 
+  /** Images are attached. Agents take no other files, but one on this computer can be named in the text. */
   addDroppedFiles(paths, cx) {
     const key = this.selectedKey;
     if (!key || !Array.isArray(paths) || !paths.length) return;
-    const next = [...(this.attachments || []), ...paths];
-    this.attachments = next;
-    this.draftBook.setAttachments(key, next);
+    const images = paths.filter((path) => IMAGE.test(path));
+    const others = paths.filter((path) => !IMAGE.test(path));
+    if (images.length) {
+      this.attachments = [...(this.attachments || []), ...images];
+      this.draftBook.setAttachments(key, this.attachments);
+    }
+    if (others.length) {
+      const machine = this.selected.machine || this.activeMachine;
+      if (machine === "local") {
+        const text = String(this.composer.value() ?? "");
+        this.composer.set_value(text + (text && !/\s$/.test(text) ? " " : "") + others.map((path) => `\`${path}\``).join(" ") + " ");
+        this.onComposerChange();
+      } else {
+        this.error = `只有图片能附加到 ${machine} 的对话。其他文件请先放到那台机器上，再写出它的路径`;
+      }
+    }
+    this.focusComposer();
     this.changed();
   }
 
@@ -1272,32 +1370,63 @@ export default class ChatInHerdr extends View {
     if (option) this.toggleAskOption(question, String(option.label), cx);
   }
 
-  /** Enter on the card: next / submit for questions, the allow choice for approvals. Never in the first 500 ms. */
+  /** What an approval is about, so far as the agent said. Without any of it nobody can judge the request. */
+  hasAskDetails(ask) {
+    return Boolean(ask.command || ask.cwd || ask.changes?.length || ask.permissions?.length);
+  }
+
+  /**
+   * Enter in the empty composer. Questions go on to the next one or are submitted;
+   * an approval only gets the keyboard, so the Enter that was meant for a message
+   * can't approve anything.
+   */
   askEnter(cx) {
     const ask = this.ask;
     if (!ask) return;
+    if (!ask.questions?.length) {
+      this.askFocus.focus();
+      this.askFocusedAt = Date.now();
+      this.changed();
+      return;
+    }
     if (Date.now() - (this.askShownAt || 0) < 500) return;
-    if (Array.isArray(ask.questions) && ask.questions.length) {
-      if (this.askIndex === ask.questions.length - 1) this.askSubmit(cx);
-      else this.askNavigate(1, cx);
+    if (this.askIndex === ask.questions.length - 1) this.askSubmit(cx);
+    else this.askNavigate(1, cx);
+  }
+
+  /** Enter on the card itself: the one-time approval. Not while held, not in the card's first 500 ms, not blindly. */
+  askKey(event, cx) {
+    if (!isActivationKey(event) || event.key === " " || event.key === "space") return;
+    const ask = this.ask;
+    if (!ask || !this.askFocus.is_focused()) return;
+    // A double press in the composer is one press too many, not an approval.
+    if (Date.now() - Math.max(this.askShownAt || 0, this.askFocusedAt || 0) < 500) return;
+    cx.stop_propagation();
+    if (ask.questions?.length) this.askEnter(cx);
+    else if (ask.choices?.length) {
+      const allow = ask.choices.find((choice) => choice.kind === "allow");
+      if (allow && (ask.kind !== "permission" || this.hasAskDetails(ask))) this.answerAsk({ choice: allow.id }, cx);
+    } else if (ask.kind === "confirm") this.answerAsk({ confirmed: true }, cx);
+  }
+
+  /** Esc on the card: says no to an approval; half-filled answers are only left, not thrown away. */
+  askDeny(cx) {
+    const ask = this.ask;
+    if (!ask || this.askBusy) return;
+    if (!ask.choices?.length && ask.kind !== "confirm") {
+      this.focusComposer();
       return;
     }
-    if (Array.isArray(ask.choices) && ask.choices.length) {
-      const hasDetails = Boolean(ask.command) || Boolean(ask.cwd) || (Array.isArray(ask.changes) && ask.changes.length > 0);
-      if (ask.kind === "permission" && !hasDetails) {
-        const deny = this.denyChoice(ask);
-        this.answerAsk({ choice: deny ? deny.id : "decline" }, cx);
-        return;
-      }
-      const allow = ask.choices.find((choice) => choice.kind === "allow") || ask.choices[0];
-      this.answerAsk({ choice: allow.id }, cx);
-      return;
-    }
-    if (Array.isArray(ask.options) && ask.options.length) {
-      this.answerAsk({ choice: String(ask.options[0]) }, cx);
-      return;
-    }
-    if (ask.kind === "confirm") this.answerAsk({ confirmed: true }, cx);
+    const deny = this.denyChoice(ask);
+    this.answerAsk(deny ? { choice: deny.id } : { cancelled: true }, cx);
+  }
+
+  /** Enter in the card's text box. */
+  askSubmitInput() {
+    const ask = this.ask;
+    if (!ask) return;
+    if (ask.questions?.length) this.askEnter(this.viewCx);
+    else if (!ask.choices?.length && !ask.options?.length && ask.kind !== "confirm") this.answerAsk({ value: this.askInput.value() }, this.viewCx);
   }
 
   toggleSidebar(cx) {
@@ -1320,11 +1449,6 @@ export default class ChatInHerdr extends View {
     if (this.permConfirm) {
       this.permConfirm = null;
       this.changed();
-      return;
-    }
-    if (this.ask && !this.askBusy && (Array.isArray(this.ask.choices) || this.ask.kind === "confirm")) {
-      const deny = this.denyChoice(this.ask);
-      this.answerAsk(deny ? { choice: deny.id } : { cancelled: true }, cx);
       return;
     }
     const working = this.live[this.selectedKey] === "working";
@@ -1395,110 +1519,53 @@ export default class ChatInHerdr extends View {
   }
 
   send(cx) {
-    if (!this.selected || !this.ws || this.sending) return;
+    if (!this.selected || !this.ws) return;
     const text = this.composer.value().trim();
-    const attachments = (this.attachments || []).map((path) => ({ path }));
+    const attachments = [...(this.attachments || [])];
     if (!text && !attachments.length) return;
-    const session = this.selected;
     const key = this.selectedKey;
-    const clientId = `c-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
-    const keptAttachments = this.attachments || [];
-    this.pendingSends[clientId] = { key, text, attachments: attachments.map((a) => ({ ...a })) };
-    // The message leaves this session's composer at once, whatever happens to the request.
-    this.drafts[key] = "";
-    this.attachmentDrafts[key] = [];
-    this.settingDraft = true;
-    if (this.selectedKey === key) {
-      this.composer.set_value("");
-      this.attachments = [];
-    }
-    this.settingDraft = false;
+    this.draftBook.setText(key, "");
+    this.draftBook.nextSeq(key);
+    this.draftBook.setAttachments(key, []);
+    this.setComposer("");
+    this.attachments = [];
+    this.request("draft.set", { key, text: "" }).catch(() => {});
     if (text) {
       const list = (this.sentHistory[key] || []).filter((entry) => entry !== text);
       list.push(text);
       this.sentHistory = { ...this.sentHistory, [key]: list.slice(-50) };
     }
     this.recall = null;
-    this.timeline.toBottom();
-    this.sending = true;
-    this.error = null;
-    this.changed();
-    this.request("draft.set", { key, text: "" }).catch(() => {});
-    cx.spawn(async (cx) => {
-      try {
-        await this.sendInWorkspace(session, {
-          machine: session.machine || this.activeMachine,
-          provider: session.provider,
-          sessionId: session.id,
-          text,
-          attachments,
-          clientId,
-        });
-        delete this.pendingSends[clientId];
-      } catch (error) {
-        this.error = messageOf(error);
-        // Hand the text back to the session it was typed in; never overwrite what is typed elsewhere.
-        if (!this.drafts[key]) {
-          this.drafts[key] = text;
-          this.attachmentDrafts[key] = keptAttachments;
-          if (this.selectedKey === key) {
-            this.settingDraft = true;
-            this.composer.set_value(text);
-            this.attachments = [...keptAttachments];
-            this.settingDraft = false;
-          }
-        }
-      }
-      this.sending = false;
-      this.changed();
-    });
+    this.dispatch(this.selected, text, attachments);
+  }
+
+  /** What a bubble that wasn't sent held. Its files are only known where it was written. */
+  takeFailed(item) {
+    const payload = this.pendingSends[item.id] ?? { text: String(item.text ?? ""), attachments: [] };
+    delete this.pendingSends[item.id];
+    this.setOutbox(this.selectedKey, (list) => list.filter((entry) => entry.id !== item.id));
+    this.dismissedFailed = new Set(this.dismissedFailed).add(item.id);
+    return payload;
   }
 
   retryItem(item, cx) {
-    if (!this.selected || !this.ws || this.sending) return;
-    const payload = this.pendingSends[item.clientId] || { text: String(item.text ?? ""), attachments: [] };
-    const session = this.selected;
-    const key = this.selectedKey;
-    const clientId = `r-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
-    this.pendingSends[clientId] = { key, text: payload.text, attachments: payload.attachments || [] };
-    const dismissed = new Set(this.dismissedFailed || []);
-    dismissed.add(item.id);
-    this.dismissedFailed = dismissed;
-    this.timeline.toBottom();
-    this.sending = true;
-    this.changed();
-    cx.spawn(async (cx) => {
-      try {
-        await this.sendInWorkspace(session, {
-          machine: session.machine || this.activeMachine,
-          provider: session.provider,
-          sessionId: session.id,
-          text: String(payload.text ?? ""),
-          attachments: Array.isArray(payload.attachments) ? payload.attachments : [],
-          clientId,
-        });
-        delete this.pendingSends[clientId];
-      } catch (error) {
-        this.error = messageOf(error);
-      }
-      this.sending = false;
+    if (!this.selected || !this.ws) return;
+    const { text, attachments } = this.takeFailed(item);
+    if (item.images > attachments.length) {
+      this.putBack(this.selectedKey, text, attachments);
+      this.error = "图片没有保留下来，请重新添加";
       this.changed();
-    });
+      return;
+    }
+    this.dispatch(this.selected, text, attachments);
   }
 
   restoreItem(item, cx) {
-    const key = this.selectedKey;
-    if (!key) return;
-    const payload = this.pendingSends[item.clientId] || { text: String(item.text ?? ""), attachments: [] };
-    const text = String(payload.text ?? item.text ?? "");
-    this.draftBook.setText(key, text);
-    this.draftBook.setAttachments(key, payload.attachments || []);
-    if (this.selectedKey === key) {
-      this.settingDraft = true;
-      this.composer.set_value(text);
-      this.attachments = (payload.attachments || []).map((a) => (typeof a === "string" ? a : a.path)).filter(Boolean);
-      this.settingDraft = false;
-    }
+    if (!this.selectedKey) return;
+    const { text, attachments } = this.takeFailed(item);
+    this.putBack(this.selectedKey, text, attachments);
+    this.error = null;
+    this.focusComposer();
     this.changed();
   }
 
@@ -1545,11 +1612,7 @@ export default class ChatInHerdr extends View {
     cx.spawn(async (cx) => {
       try {
         const paths = await pickFiles({ prompt: "选择图片附件", multiple: true });
-        if (!paths || !paths.length || this.selectedKey !== key) return;
-        const next = [...(this.attachments || []), ...paths];
-        this.attachments = next;
-        this.attachmentDrafts[key] = next;
-        this.changed();
+        if (this.selectedKey === key) this.addDroppedFiles(paths, cx);
       } catch (error) {
         this.error = messageOf(error);
         this.changed();
@@ -1589,6 +1652,7 @@ export default class ChatInHerdr extends View {
         this.error = messageOf(error);
       }
       this.askBusy = false;
+      if (this.selectedKey === key && !this.ask) this.focusComposer();
       this.changed();
     });
   }
@@ -1620,8 +1684,7 @@ export default class ChatInHerdr extends View {
   }
 
   denyChoice(ask) {
-    const choices = ask && Array.isArray(ask.choices) ? ask.choices : [];
-    return choices.find((choice) => choice.kind === "deny") || choices.find((choice) => choice.kind !== "allow" && choice.kind !== "allow_always") || null;
+    return (ask?.choices ?? []).find((choice) => choice.kind === "deny") ?? null;
   }
 
   currentAskQuestion() {
@@ -1659,45 +1722,50 @@ export default class ChatInHerdr extends View {
     this.answerAsk({ answers }, cx);
   }
 
-  loadModels(cx) {
+  /** What the Runtime knows about models. It doesn't start an agent; later news come as models.changed. */
+  loadModels() {
     if (!this.selected || !this.ws) return;
     const session = this.selected;
     const key = this.selectedKey;
-    // Prefer the Runtime's cache: opening a model menu must not launch an agent.
-    this.request("models.list", { provider: session.provider })
+    this.request("models.list", { machine: session.machine || this.activeMachine, provider: session.provider })
       .then((out) => {
-        if (this.selectedKey !== key) return;
-        const cached = Array.isArray(out?.models) ? out.models : [];
-        if (cached.length) {
-          this.models = cached;
-          this.changed();
-          return;
-        }
-        // A live session can report models without an extra launch.
-        if (this.live[key] === "working" || this.live[key] === "connecting" || this.live[key] === "ask") {
-          return this.request("session.control", {
-            machine: session.machine || this.activeMachine,
-            provider: session.provider,
-            sessionId: session.id,
-            op2: "models",
-            payload: {},
-          }).then((res) => {
-            if (this.selectedKey !== key) return;
-            this.models = Array.isArray(res?.models) ? res.models : [];
-            this.changed();
-          });
-        }
-        this.models = [];
+        if (this.selectedKey !== key || !out?.models?.length) return;
+        this.models = out.models;
         this.changed();
       })
-      .catch(() => {
-        if (this.selectedKey === key) this.changed();
+      .catch(() => {});
+  }
+
+  /** The menu's "load models": starts the agent, so only on request. */
+  fetchModels(cx) {
+    if (!this.selected || !this.ws || this.modelsLoading) return;
+    const session = this.selected;
+    const key = this.selectedKey;
+    this.modelsLoading = true;
+    this.changed();
+    this.request("session.control", {
+      machine: session.machine || this.activeMachine,
+      provider: session.provider,
+      sessionId: session.id,
+      op2: "models",
+      payload: {},
+    })
+      .then((out) => {
+        if (this.selectedKey === key) this.models = Array.isArray(out?.models) ? out.models : [];
+      })
+      .catch((error) => {
+        if (this.selectedKey === key) this.error = messageOf(error);
+      })
+      .finally(() => {
+        this.modelsLoading = false;
+        this.changed();
       });
   }
 
   setControl(op2, payload, cx) {
     if (!this.selected || !this.ws) return;
     const session = this.selected;
+    const key = this.selectedKey;
     this.error = null;
     cx.spawn(async (cx) => {
       try {
@@ -1708,15 +1776,16 @@ export default class ChatInHerdr extends View {
           op2,
           payload,
         });
+        if (this.selectedKey !== key) return;
         if (op2 === "set_model") this.modelId = payload.modelId;
         else if (op2 === "set_thinking") this.thinking = payload.level;
         else if (op2 === "set_permission_mode") this.permission = payload.mode;
-        if (op2 === "set_model") this.thinking = null;
         if (op2 === "goal") this.goal = out?.goal ?? null;
         this.modelMenuOpen = false;
         this.thinkMenuOpen = false;
         this.permMenuOpen = false;
       } catch (error) {
+        if (this.selectedKey !== key) return;
         this.error = messageOf(error);
       }
       this.changed();
@@ -1746,6 +1815,7 @@ export default class ChatInHerdr extends View {
     this.goalOpen = !this.goalOpen;
     if (this.goalOpen && this.selected && this.ws) {
       const session = this.selected;
+      const key = this.selectedKey;
       this.request("session.control", {
         machine: session.machine || this.activeMachine,
         provider: session.provider,
@@ -1754,7 +1824,7 @@ export default class ChatInHerdr extends View {
         payload: { action: "get", objective: "" },
       })
         .then((out) => {
-          if (this.selected !== session) return;
+          if (this.selectedKey !== key) return;
           this.goal = out?.goal ?? null;
           this.changed();
         })
@@ -1870,17 +1940,13 @@ export default class ChatInHerdr extends View {
     this.changed();
   }
 
-  togglePlanExpanded(cx) {
-    this.planExpanded = !this.planExpanded;
-    this.changed();
-  }
-
   closeGoal(cx) {
     this.goalOpen = false;
     this.changed();
   }
 
   loadEarlier(cx) {
+    this.pageFailed = false;
     if (this.items.length > this.timelineLimit) {
       this.timeline.prepended();
       this.timelineLimit += 30;
@@ -1890,7 +1956,13 @@ export default class ChatInHerdr extends View {
     if (!this.selected || !this.ws || this.pageBusy || this.pageMore === false) return;
     const session = this.selected;
     const key = this.selectedKey;
-    const before = this.items.length ? String(this.items[0].id) : "";
+    // Pages go on from the file's items; a live item's id means nothing there.
+    const before = this.previewBase[key]?.[0]?.id;
+    if (!before) {
+      this.pageMore = false;
+      this.changed();
+      return;
+    }
     this.pageBusy = true;
     this.request("history.page", {
       machine: session.machine || this.activeMachine,
@@ -1904,15 +1976,18 @@ export default class ChatInHerdr extends View {
         const older = Array.isArray(out?.items) ? out.items : [];
         if (older.length) {
           this.timeline.prepended();
-          this.items = [...older, ...this.items];
+          this.setBase(key, [...older, ...(this.previewBase[key] ?? [])]);
           this.timelineLimit += older.length;
+          this.prefetchMath(this.viewCx);
         }
-        this.pageMore = Boolean(out?.more);
+        this.pageMore = older.length > 0 && Boolean(out?.more);
         this.pageBusy = false;
         this.changed();
       })
       .catch((error) => {
+        if (this.selectedKey !== key) return;
         this.pageBusy = false;
+        this.pageFailed = true; // scrolling doesn't try again by itself; the link does
         this.error = messageOf(error);
         this.changed();
       });
@@ -1921,7 +1996,11 @@ export default class ChatInHerdr extends View {
   implementPlan(cx) {
     if (!this.selected || !this.ws) return;
     const session = this.selected;
-    cx.spawn(async (cx) => {
+    const key = this.selectedKey;
+    const plan = this.plan;
+    this.plan = null;
+    this.changed();
+    cx.spawn(async () => {
       try {
         await this.request("session.control", {
           machine: session.machine || this.activeMachine,
@@ -1930,15 +2009,28 @@ export default class ChatInHerdr extends View {
           op2: "set_permission_mode",
           payload: { mode: "auto" },
         });
-        this.permission = "auto";
-        this.plan = null;
-        this.composer.set_value("按上面的计划开始实施。");
-        this.send(cx);
+        this.dispatch(session, "按上面的计划开始实施。", []);
       } catch (error) {
+        if (this.selectedKey !== key) return;
+        this.plan = plan;
         this.error = messageOf(error);
+        this.changed();
       }
-      this.changed();
     });
+  }
+
+  /** The plan stays in the conversation; what to change is typed as the next message. */
+  revisePlan(cx) {
+    this.planDismissed = this.plan?.id;
+    this.plan = null;
+    this.focusComposer();
+    this.changed();
+  }
+
+  /** Shows `step` more lines or files of something that is cut. */
+  showMore(key, step) {
+    this.moreShown = { ...this.moreShown, [key]: (this.moreShown[key] ?? 0) + step };
+    this.changed();
   }
 
   openTimelineSearch(cx) {
@@ -2216,7 +2308,6 @@ export default class ChatInHerdr extends View {
   }
 
   render(cx) {
-    navigatePanel(this, cx);
     applyTheme(this.appearance);
     return h_flex()
       .id("chat-in-herdr")
@@ -2235,6 +2326,11 @@ export default class ChatInHerdr extends View {
       .text_color(T.ink)
       .on_size_change((size, cx) => {
         const narrow = size.width / uiScale() < 760;
+        const height = Math.round(size.height / uiScale());
+        if (height !== this.height) {
+          this.height = height;
+          if (this.ask) cx.timer.after(0, () => this.changed()); // its card is as high as fits
+        }
         if (narrow !== this.narrow) {
           this.narrow = narrow;
           if (narrow) {
