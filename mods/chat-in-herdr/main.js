@@ -2,13 +2,13 @@
 // over one local Runtime (transport.js) that drives official agents via Herdr.
 import { View, div, image } from "gpui-kit";
 import { ensureProjectSpace, inPanelLayout, navigatePanel, publishAgents } from "./panel-hooks.js";
-import { h_flex, v_flex, Input, InputState, TextareaState } from "gpui-base";
+import { h_flex, v_flex, Input, InputState, TextareaState, TextView } from "gpui-base";
 import { appHome, checking, hc, notify, pickFiles, pickFolder, readTextFile, terminals, window as herdrWindow } from "herdr";
 import { T, F, R, COLUMN, uiScale, applyTheme, applyFontSize } from "./render/tokens.js";
 import { hasMath, mathParts, prose } from "./render/markdown.js";
 import { renderSidebar, AGENTS } from "./render/sidebar.js";
 import { timelineView } from "./render/timeline.js";
-import { renderComposer, commandsFor } from "./render/composer.js";
+import { syncEffortSlider, renderComposer, commandsFor } from "./render/composer.js";
 import { renderCards } from "./render/cards.js";
 import { icon, iconBtn, linkBtn, menuShell, menuItem, popover, dot, primaryBtn, tabIndex, isActivationKey } from "./render/ui.js";
 import { renderGallery } from "./render/components.js";
@@ -246,6 +246,7 @@ export default class ChatInHerdr extends View {
   }
 
   changed() {
+    syncEffortSlider(this);
     if (this.summaryRows !== this.summaries || this.summarySessions !== this.sessions) {
       this.summaryRows = this.summaries;
       this.summarySessions = this.sessions;
@@ -1795,11 +1796,15 @@ export default class ChatInHerdr extends View {
           payload,
         });
         if (this.selectedKey !== key) return;
-        if (op2 === "set_model") this.modelId = payload.modelId;
+        if (op2 === "set_model") {
+          this.modelId = payload.modelId;
+          const model = this.models.find(entry => entry.id === this.modelId);
+          if (!model?.reasoning?.includes(this.thinking)) this.thinking = model?.defaultReasoning ?? null;
+        }
         else if (op2 === "set_thinking") this.thinking = payload.level;
         else if (op2 === "set_permission_mode") this.permission = payload.mode;
         if (op2 === "goal") this.goal = out?.goal ?? null;
-        this.modelMenuOpen = false;
+        if (op2 !== "set_model" && op2 !== "set_thinking") this.modelMenuOpen = false;
         this.thinkMenuOpen = false;
         this.permMenuOpen = false;
       } catch (error) {
@@ -1812,7 +1817,8 @@ export default class ChatInHerdr extends View {
 
   cycleThinking(cx) {
     const model = this.models.find((item) => item.id === this.modelId);
-    const levels = model && Array.isArray(model.reasoning) && model.reasoning.length ? model.reasoning : ["low", "medium", "high"];
+    const levels = model && Array.isArray(model.reasoning) && model.reasoning.length ? model.reasoning : [];
+    if (!levels.length) return;
     const index = levels.indexOf(this.thinking);
     const next = levels[(index + 1 + levels.length) % levels.length];
     this.setControl("set_thinking", { level: next }, cx);
@@ -2147,7 +2153,10 @@ export default class ChatInHerdr extends View {
       .border_color(T.line1)
       .bg(T.bg)
       .child(iconBtn("cip-sidebar-toggle", "panel", (c) => this.toggleSidebar(c), { color: T.ink3, box: 28, size: 15, tip: this.sidebarCollapsed ? "展开侧栏" : "收起侧栏" }))
-      .child(div().flex_1().min_w(0).whitespace_nowrap().truncate().text_size(F.body).line_height("22px").font_semibold().text_color(T.ink).child(title))
+      .child(div().flex_1().min_w(0).overflow_hidden().child(
+        TextView.html("cip-selectable-title", `<span>${String(title).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")}</span>`)
+          .selectable(true).w_full().whitespace_nowrap().text_size(F.body).line_height("22px").font_semibold().text_color(T.ink),
+      ))
       .when(this.searchOpen, (el) =>
         el.child(
           h_flex()

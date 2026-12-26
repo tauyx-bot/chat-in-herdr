@@ -1,7 +1,7 @@
 // DSH-style composer: one rounded card, a quiet toolbar row and popover menus
 // for model / reasoning / permission. Nothing here talks to agents directly.
 import { div, image } from "gpui-kit";
-import { h_flex, v_flex, Input, Textarea } from "gpui-base";
+import { h_flex, v_flex, Input, Textarea, Slider, SliderState, SliderTrack, SliderIndicator, SliderThumb } from "gpui-base";
 import { T, F, R, COLUMN, fileName } from "./tokens.js";
 import { icon, iconBtn, spinner, menuShell, menuItem, popover, linkBtn, tabIndex, isActivationKey } from "./ui.js";
 
@@ -38,9 +38,9 @@ export function commandsFor(agent, query) {
 
 const THINKING_LABEL = {
   minimal: "极简",
-  low: "低",
-  medium: "中",
-  high: "高",
+  low: "轻度",
+  medium: "中度",
+  high: "高度",
   xhigh: "超高",
 };
 
@@ -69,7 +69,7 @@ function modelLabel(view) {
 function thinkingLevels(view) {
   if (!view.modelId) return [];
   const model = view.models.find((m) => m.id === view.modelId);
-  return model && Array.isArray(model.reasoning) && model.reasoning.length ? model.reasoning.slice(0, 8) : [];
+  return model && Array.isArray(model.reasoning) && model.reasoning.length ? [...new Set(model.reasoning.filter(level => typeof level === "string" && level))] : [];
 }
 
 function chip(id, label, opts = {}) {
@@ -148,7 +148,7 @@ function modelMenu(view) {
           String(model.name || model.id),
           model.id === view.modelId,
           (c) => {
-            view.modelMenuOpen = false;
+            view.modelListOpen = false;
             view.setControl("set_model", { modelId: model.id }, c);
           },
         ),
@@ -160,23 +160,50 @@ function modelMenu(view) {
   return menuShell(260).max_h(320).overflow_y_scrollbar().children(items);
 }
 
-function thinkingMenu(view) {
+export function syncEffortSlider(view) {
+  if (!view.modelMenuOpen || view.modelListOpen) return;
   const levels = thinkingLevels(view);
-  const items = levels.length
-    ? levels.map((level) =>
-        menuItem(
-          `cip-think-${level}`,
-          thinkingLabel(level),
-          level === view.thinking,
-          (c) => {
-            view.thinkMenuOpen = false;
-            view.toolsOpen = false;
-            view.setControl("set_thinking", { level }, c);
-          },
-        ),
-      )
-    : [div().px(8).py(6).text_size(F.cap).text_color(T.caption).child("当前模型不支持推理强度")];
-  return menuShell(160).children(items);
+  if (levels.length < 2) return;
+  const model = view.models.find(entry => entry.id === view.modelId);
+  const current = levels.includes(view.thinking) ? view.thinking : model?.defaultReasoning;
+  const index = Math.max(0, levels.indexOf(current));
+  const signature = JSON.stringify([view.selectedKey, view.modelId, levels, index]);
+  if (view.effortSlider?.signature !== signature) {
+    const state = SliderState.new({ min: 0, max: levels.length - 1, step: 1, value: index });
+    state.on("release", (value, cx) => {
+      if (view.effortSlider?.state !== state || !view.modelMenuOpen) return;
+      const level = levels[Math.round(value)];
+      if (level && level !== view.thinking) view.setControl("set_thinking", { level }, cx);
+    });
+    view.effortSlider = { signature, state };
+  }
+}
+
+function modelPicker(view) {
+  if (view.modelListOpen || !view.modelId) return modelMenu(view);
+  const levels = thinkingLevels(view);
+  const model = view.models.find(entry => entry.id === view.modelId);
+  const current = levels.includes(view.thinking) ? view.thinking : model?.defaultReasoning;
+  const choose = (level, cx) => view.setControl("set_thinking", { level }, cx);
+  const panel = menuShell(270).px(14).py(12).gap(6).items_center()
+    .when(levels.length > 0, el => el.child(div().text_size(16).font_semibold().text_color(T.blue)
+      .child(levels.includes(current) ? thinkingLabel(current) : "选择思考档位")))
+    .child(chip("cip-open-model-list", modelLabel(view), { chevron: true, onClick: () => {
+      view.modelListOpen = true;
+      view.changed();
+    } }));
+  if (!levels.length) return panel;
+  if (levels.length === 1) return panel.child(chip("cip-only-effort", thinkingLabel(levels[0]), { onClick: cx => choose(levels[0], cx) }));
+  if (!view.effortSlider) return panel;
+  const { state } = view.effortSlider;
+  return panel.child(Slider.new(state).w_full().child(
+    SliderTrack.new(state).w_full().h(36).flex().items_center().px(13).rounded_full().bg(T.control).child(
+      SliderIndicator.new(state).relative().w_full().h(28)
+        .children(levels.map((level, i) => div().absolute().left(`${i * 100 / (levels.length - 1)}%`).top(12)
+          .size(4).rounded_full().bg(T.caption)))
+        .child(SliderThumb.new(state).size(28).rounded_full().ml(-14).bg(T.bg).border_1().border_color(T.line2).shadow_xs()),
+    ),
+  ));
 }
 
 function permissionMenu(view) {
@@ -250,17 +277,19 @@ function toolbar(view, cx) {
   const page = (name, label) => menuItem(`tools-${name}`, label, false, () => { view.toolsPage = name; view.changed(); });
   const menu = menuShell(220).child(action("attach", "添加照片和文件", c => view.pickAttachments(c)))
     .when(caps.permission, el => el.child(page("permission", `权限 · ${permissionLabel(view.permission)}`)))
-    .when(caps.thinking && thinkingLevels(view).length > 0, el => el.child(page("thinking", `推理强度 · ${thinkingLabel(view.thinking)}`)))
     .when(caps.plan, el => el.child(action("plan", view.permission === "plan" ? "退出计划模式" : "计划模式", c => view.togglePlan(c))))
     .when(caps.goal, el => el.child(action("goal", "目标", c => view.toggleGoal(c))))
     .when(view.usage?.limit > 0, el => el.child(div().px(9).py(6).text_size(12).text_color(T.ink3).child(`上下文用量 ${Math.round(view.usage.used / view.usage.limit * 100)}%`)));
-  const content = view.toolsPage === "permission" ? permissionMenu(view) : view.toolsPage === "thinking" ? thinkingMenu(view) : menu;
+  const content = view.toolsPage === "permission" ? permissionMenu(view) : menu;
   const left = [popover("cip-tools", "bottom_left", view.toolsOpen, open => {
     view.toolsOpen = open; view.toolsPage = null; view.changed();
   }, attachButton(view, cx), content)];
   const right = [popover("cip-model-menu", "bottom_right", view.modelMenuOpen, open => {
-    view.modelMenuOpen = open; view.changed();
-  }, chip("cip-model-btn", modelLabel(view), { chevron: true }), view.modelMenuOpen ? modelMenu(view) : div())];
+    view.modelMenuOpen = open;
+    view.modelListOpen = false;
+    view.effortSlider = null;
+    view.changed();
+  }, chip("cip-model-btn", [modelLabel(view), thinkingLevels(view).includes(view.thinking) ? thinkingLabel(view.thinking) : ""].filter(Boolean).join(" · "), { chevron: true }), view.modelMenuOpen ? modelPicker(view) : div())];
   right.push(sendButton(view, cx));
   return h_flex().w_full()
     .min_h(44)
