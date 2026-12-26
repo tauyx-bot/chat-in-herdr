@@ -3,10 +3,13 @@ import { DatabaseSync } from "node:sqlite";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { HistorySession } from "./types.js";
+import { imageMetadata, splitImagePaths } from './inline-images.js';
 
 export type PreviewKind = "user" | "assistant" | "thinking" | "tool" | "notice";
 
 export interface PreviewItem {
+  images?: number;
+  imageRefs?: (string | null)[];
   id: string;
   kind: PreviewKind;
   text: string;
@@ -55,6 +58,7 @@ function toolDetail(args: unknown): string {
 const MAX_TEXT = 16_000;
 const MAX_PREVIEW_BYTES = 4 * 1024 * 1024;
 const clip = (value: string): string => (value.length > MAX_TEXT ? value.slice(0, MAX_TEXT) + "…" : value);
+const messageText = (value: string) => /^(?:```|~~~)/m.test(value) ? value : clip(value);
 
 /** Read only the tail of a large session file so preview never blocks on a 36 MB rollout. */
 function readTail(path: string, maxBytes = MAX_PREVIEW_BYTES): string {
@@ -197,8 +201,9 @@ function parseCodexText(text: string, idPrefix = ""): PreviewItem[] {
     const at = { ...(time ? { time } : {}), turnId, turnDone: false };
     if (payload.type === "message" && (payload.role === "user" || payload.role === "assistant")) {
       if (payload.role === "user") turnStart = items.length;
-      const value = clip(blocksText(payload.content));
-      if (value) items.push({ id: String(payload.id ?? `${idPrefix}m${items.length}`), kind: payload.role, text: value, messagePhase: payload.phase, ...at });
+      const value = messageText(blocksText(payload.content));
+      const media = imageMetadata(payload.role === 'user' ? payload.content : null);
+      if (value || media.images) items.push({ id: String(payload.id ?? `${idPrefix}m${items.length}`), kind: payload.role, text: value, messagePhase: payload.phase, ...media, ...at });
     } else if (payload.type === "reasoning") {
       const summary = blocksText(payload.summary);
       if (summary) items.push({ id: String(payload.id ?? `${idPrefix}r${items.length}`), kind: "thinking", text: clip(summary), ...at });
@@ -296,10 +301,15 @@ function parsePiText(text: string, idPrefix = ""): PreviewItem[] {
     if (role !== "user" && role !== "assistant") continue;
     const content = entry.message.content;
     if (Array.isArray(content)) {
+      const media = imageMetadata(role === 'user' ? content : null);
+      if (media.images) {
+        items.push({ id: `${idPrefix}user-${items.length}-0`, kind: 'user', text: clip(blocksText(content)), ...media, ...at });
+        continue;
+      }
       for (const [index, block] of content.entries()) {
         if (!block || typeof block !== "object") continue;
         if (block.type === "text" && typeof block.text === "string") {
-          items.push({ id: `${idPrefix}${role}-${items.length}-${index}`, kind: role as PreviewKind, text: clip(block.text), ...at });
+          items.push({ id: `${idPrefix}${role}-${items.length}-${index}`, kind: role as PreviewKind, text: messageText(block.text), ...at });
         } else if (block.type === "thinking" && typeof block.thinking === "string") {
           items.push({ id: `${idPrefix}${role}-${items.length}-${index}`, kind: "thinking", text: clip(block.thinking), ...at });
         } else if (block.type === "toolCall") {
@@ -338,7 +348,7 @@ function parsePiText(text: string, idPrefix = ""): PreviewItem[] {
         }
       }
     } else {
-      const value = clip(blocksText(content));
+      const value = messageText(blocksText(content));
       if (value) items.push({ id: `${idPrefix}${role}-${items.length}`, kind: role as PreviewKind, text: value, ...at });
     }
   }
@@ -374,13 +384,37 @@ export function previewPiWindow(session: HistorySession, maxBytes = 2 * 1024 * 1
   return { items: parsePiText(window.text, idPrefix), start: window.start, size: window.size };
 }
 
+/** One block of a Cursor assistant message: text, a thought, or a tool call with its result. */
+function cursorBlock(block: any, id: string, results: Map<string, any>): PreviewItem | null {
+  if (block?.type === "text" || block?.type === "reasoning") {
+    const text = typeof block.text === "string" ? block.text.trim() : "";
+    return text ? { id, kind: block.type === "text" ? "assistant" : "thinking", text: clip(text) } : null;
+  }
+  if (block?.type !== "tool-call" || !block.toolCallId) return null;
+  const name = String(block.toolName ?? "tool");
+  const args = block.args ?? {};
+  const result = results.get(String(block.toolCallId));
+  const output = clip(typeof result?.result === "string" ? result.result : blocksText(result?.experimental_content));
+  const exitCode = name === "Shell" ? parseExitCode(output.slice(0, 200)) : undefined;
+  return {
+    id: String(block.toolCallId),
+    kind: "tool",
+    name,
+    category: toolCategory(name),
+    detail: toolDetail(args),
+    text: clip(typeof args === "string" ? args : typeof args.command === "string" ? args.command : JSON.stringify(args)),
+    status: exitCode || output.startsWith("Rejected:") ? "error" : "completed",
+    ...(exitCode !== undefined ? { exitCode } : {}),
+    ...(output ? { output } : {}),
+  };
+}
+
 /**
  * Cursor ACP stores message blobs in `store.db` (blobs/meta tables). Only JSON
  * blobs with a role and content are previewable; binary/opaque records are
  * intentionally skipped rather than guessed at.
  */
 export function previewCursor(session: HistorySession, limit = 120, home = homedir(), before = ""): PreviewItem[] {
-  if (before && !/^c\d+$/.test(before)) return [];
   const path = session.path || join(home, ".cursor", "acp-sessions", session.id, "store.db");
   if (!existsSync(path)) return [];
   let db: DatabaseSync;
@@ -389,12 +423,22 @@ export function previewCursor(session: HistorySession, limit = 120, home = homed
   } catch {
     return [];
   }
-  const items: PreviewItem[] = [];
+  const items: PreviewItem[] = []; // newest first
+  const results = new Map<string, any>(); // read before their calls, as rows come newest first
   try {
+    let from = Number.MAX_SAFE_INTEGER;
+    if (before) {
+      const row = /^c(\d+)(?:\.\d+)?$/.exec(before);
+      // A tool has its call's id, the same one the live stream uses.
+      const found = row ? Number(row[1]) : db.prepare(`SELECT rowid FROM blobs WHERE hex(substr(data,1,1)) = '7B'
+        AND instr(data, CAST(? AS BLOB)) > 0 ORDER BY rowid LIMIT 1`).get(JSON.stringify(before))?.rowid;
+      if (found === undefined) return [];
+      from = Number(found);
+    }
     const rows = db
-      .prepare(`SELECT rowid, data FROM blobs WHERE rowid < ? AND hex(substr(data,1,1)) = '7B'
+      .prepare(`SELECT rowid, data FROM blobs WHERE rowid <= ? AND hex(substr(data,1,1)) = '7B'
                 AND length(data) <= 4194304 ORDER BY rowid DESC`)
-      .iterate(before ? Number(before.slice(1)) : Number.MAX_SAFE_INTEGER);
+      .iterate(from);
     for (const row of rows) {
       if (!(row.data instanceof Uint8Array) && typeof row.data !== "string") continue;
       const raw = Buffer.from(row.data);
@@ -405,15 +449,31 @@ export function previewCursor(session: HistorySession, limit = 120, home = homed
       } catch {
         continue;
       }
+      if (value.role === "tool") {
+        for (const block of Array.isArray(value.content) ? value.content : []) if (block?.type === "tool-result") results.set(String(block.toolCallId), block);
+        continue;
+      }
       if (value.role !== "user" && value.role !== "assistant") continue;
-      let text = blocksText(value.content);
+      let made: PreviewItem[] = [];
       if (value.role === "user") {
+        let text = blocksText(value.content);
         const query = text.match(/<user_query>([\s\S]*?)<\/user_query>/);
         if (query) text = query[1]!.trim();
         else if (text.startsWith("<user_info>") || text.includes("<transcript_location>")) continue;
+        const sent = { ...splitImagePaths(text), ...imageMetadata(value.content) };
+        if (sent.text || sent.images) made.push({ ...sent, id: `c${row.rowid}`, kind: "user", text: clip(sent.text) });
+      } else {
+        const blocks = typeof value.content === "string" ? [{ type: "text", text: value.content }] : Array.isArray(value.content) ? value.content : [];
+        blocks.forEach((block: any, index: number) => {
+          const item = cursorBlock(block, index ? `c${row.rowid}.${index}` : `c${row.rowid}`, results);
+          if (item) made.push(item);
+        });
       }
-      text = clip(text);
-      if (text) items.push({ id: `c${row.rowid}`, kind: value.role, text });
+      if (before && Number(row.rowid) === from) {
+        const at = made.findIndex((item) => item.id === before);
+        made = at >= 0 ? made.slice(0, at) : [];
+      }
+      items.push(...made.reverse());
       if (items.length >= limit) break;
     }
   } catch {
@@ -421,7 +481,7 @@ export function previewCursor(session: HistorySession, limit = 120, home = homed
   } finally {
     db.close();
   }
-  return items.reverse();
+  return items.slice(0, limit).reverse();
 }
 
 /** Model recorded by the native session. Reads only metadata and a bounded log tail. */

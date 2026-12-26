@@ -2,4 +2,3 @@
 export const inPanelLayout = () => false;
 export function publishAgents() {}
 export function navigatePanel() {}
-export function ensureProjectSpace() {}

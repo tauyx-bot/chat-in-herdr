@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { publicProjectKey } from './workspace.js';
 import { readSessionModel } from "../../history/src/preview.js";
 import { CursorCli } from "../../providers/src/cursor-cli.js";
 import { existsSync, readFileSync, statSync } from "node:fs";
@@ -23,7 +24,7 @@ import type { HistoryStore, StoredSession } from "../../storage/src/index.js";
 import type { SessionStateStore } from "./session-state.js";
 
 type SessionStatus = "connecting" | "connected" | "working" | "error";
-export type MessageAttachment = { path?: string; data?: string; mimeType?: string; name?: string };
+export type MessageAttachment = { path?: string; data?: string; mimeType?: string; name?: string; imageRef?: string | null };
 
 interface Target {
   key: string;
@@ -41,6 +42,7 @@ interface LiveSession extends Target {
   activeThinkingId: string | null;
   seenItems: Set<string>;
   asks: Set<string>;
+  answering: Set<string>;
   toolsStarted: Map<string, number>;
   fullOutputs: Map<string, string>;
   /** When a message was handed to the agent and its turn hasn't started yet; 0 otherwise. */
@@ -100,6 +102,7 @@ export class SessionManager {
   private closing = false;
   private readonly connecting = new Map<string, Promise<{ key: string; status: SessionStatus }>>();
   private readonly queues = new Map<string, SessionQueue>();
+  private readonly dispatching = new Set<string>();
   /** What the user picked per session; applied again whenever its agent is started anew. */
   private readonly chosen = new Map<string, SessionSettings>();
   private readonly openAgent: OpenAgent;
@@ -223,6 +226,8 @@ export class SessionManager {
     if (live.closed) return;
     live.dispatchedAt = 0;
     this.settle(live);
+    // Where the answer would have been, not only as a word in the header. One per turn, however often it is reported.
+    this.notice(live, `err-${live.turnId ?? randomUUID()}`, message, true);
     this.setStatus(live, "error", message);
     live.status = "connected";
     this.armRelease(live.key, this.releaseMs);
@@ -302,6 +307,7 @@ export class SessionManager {
       activeThinkingId: null,
       seenItems: new Set(),
       asks: new Set(),
+      answering: new Set(),
       toolsStarted: new Map(),
       fullOutputs: new Map(),
       dispatchedAt: 0,
@@ -389,11 +395,14 @@ export class SessionManager {
   ): Promise<{ key: string; id: string; status: SessionStatus; cwd: string }> {
     let requestedCwd = typeof cwd === "string" && cwd ? cwd : undefined;
     if (!requestedCwd && projectKey) {
-      const found = this.store.listSessions(machine, provider).find((session) => session.projectKey === projectKey && session.cwd);
+      const found = this.store.listSessions(machine, provider).find((session) => session.cwd &&
+        (session.projectKey === projectKey || publicProjectKey(machine, session.projectKey) === projectKey));
       requestedCwd = found?.cwd ?? undefined;
+      if (!requestedCwd) throw new Error('项目目录不可用，请重新选择工作目录');
     }
-    if (!requestedCwd) requestedCwd = machine === "local" ? process.cwd() : await this.remoteHome(await this.core(), machine);
-    const launchCwd = this.launchDirectory(machine, requestedCwd);
+    if (!requestedCwd && machine === 'local') throw new Error('请选择工作目录');
+    const launchCwd = requestedCwd || await this.remoteHome(await this.core(), machine);
+    if (machine === 'local' && (!existsSync(launchCwd) || !statSync(launchCwd).isDirectory())) throw new Error('工作目录不存在，请重新选择');
     const { adapter, id } = await this.openAgent({ machine, provider, cwd: launchCwd });
     const key = sessionKey(machine, provider, id);
     const old = this.sessions.get(key);
@@ -431,10 +440,12 @@ export class SessionManager {
   private runNext(key: string): void {
     const queue = this.queues.get(key);
     const live = this.sessions.get(key);
-    if (!queue?.entries.length || (live && this.busy(live))) return;
+    if (!queue?.entries.length || this.dispatching.has(key) || (live && this.busy(live))) return;
+    this.dispatching.add(key);
     const next = queue.entries.shift()!;
     this.publishQueue(key);
     this.send(queue.machine, queue.provider, queue.id, next.text, next.attachments, next.id, true).catch((error) => {
+      this.dispatching.delete(key);
       const now = this.queues.get(key) ?? queue;
       now.entries.unshift(next);
       this.queues.set(key, now);
@@ -855,11 +866,11 @@ export class SessionManager {
       return { accepted: true, queued: true };
     };
     const running = this.sessions.get(key);
-    if (!fromQueue && running && this.busy(running)) return queue();
+    if (!fromQueue && (this.dispatching.has(key) || (running && this.busy(running)))) return queue();
 
     const echo = (item: Record<string, unknown>): void => this.broadcast({ t: "event", event: "session.item", key, item: { id: echoId, ...item } });
     const unecho = (): void => this.broadcast({ t: "event", event: "session.item-removed", key, itemId: echoId });
-    echo({ kind: "user", text, images: attachments.length, time: Date.now(), clientId: echoId, pending: true, failed: false });
+    echo({ kind: "user", text, images: attachments.length, ...(attachments.length ? { imageRefs: attachments.map(a => a.imageRef ?? null) } : {}), time: Date.now(), clientId: echoId, pending: true, failed: false });
     let live: LiveSession | undefined;
     try {
       if (!running || running.status === "error") await this.connect(machine, provider, id);
@@ -872,6 +883,8 @@ export class SessionManager {
         return queue();
       }
       live.dispatchedAt = Date.now();
+      // busy(live) owns the slot now, even if send synchronously emits a completed turn.
+      if (fromQueue) this.dispatching.delete(key);
       live.activeAssistantId = null;
       this.cancelRelease(key);
       await live.adapter.send(text, this.resolveAttachments(provider, attachments));
@@ -905,7 +918,7 @@ export class SessionManager {
   }
 
   /** `removed` hands a deleted entry back, so "edit" can only restore what really left the queue. */
-  async queueOp(key: string, action: string, id: string, text?: string): Promise<{ ok: true; removed?: QueueEntry | null }> {
+  async queueOp(key: string, action: string, id: string, text?: string): Promise<{ ok: true; removed?: QueueEntry | null; updated?: boolean }> {
     const queue = this.queues.get(key);
     if (action === "resume") {
       this.runNext(key);
@@ -914,7 +927,7 @@ export class SessionManager {
     const index = queue ? queue.entries.findIndex((entry) => entry.id === id) : -1;
     if (!queue || index < 0) {
       this.publishQueue(key);
-      return { ok: true, ...(action === "remove" ? { removed: null } : {}) };
+      return { ok: true, ...(action === "remove" ? { removed: null } : {}), ...(action === "update" ? { updated: false } : {}) };
     }
     const entry = queue.entries[index]!;
     if (action === "remove") {
@@ -922,11 +935,21 @@ export class SessionManager {
       this.publishQueue(key);
       return { ok: true, removed: entry };
     }
-    if (action === "update") queue.entries[index] = { ...entry, text: text ?? entry.text };
-    else if (action === "promote") {
+    if (action === "update") {
+      if (!text?.trim() && !entry.attachments.length) throw new Error("排队消息不能为空");
+      queue.entries[index] = { ...entry, text: text ?? entry.text };
+      this.publishQueue(key);
+      return { ok: true, updated: true };
+    }
+    if (action === 'up' || action === 'down') {
+      const target = index + (action === 'up' ? -1 : 1);
+      if (target < 0 || target >= queue.entries.length) return { ok: true };
+      queue.entries.splice(index, 1);
+      queue.entries.splice(target, 0, entry);
+    } else if (action === "promote") {
       queue.entries.splice(index, 1);
       queue.entries.unshift(entry);
-    }
+    } else throw new Error('Unknown queue action');
     this.publishQueue(key);
     if (action === "promote") this.runNext(key);
     return { ok: true };
@@ -937,7 +960,13 @@ export class SessionManager {
     const live = this.sessions.get(key);
     if (!live) throw new Error("Session is not connected");
     if (!live.adapter.answer) throw new Error(`${provider} does not support interactive answers`);
-    await live.adapter.answer(requestId, answer);
+    if (!live.asks.has(requestId) || live.answering.has(requestId)) throw new Error("审批或提问已失效或正在处理");
+    live.answering.add(requestId);
+    try {
+      await live.adapter.answer(requestId, answer);
+    } finally {
+      live.answering.delete(requestId);
+    }
     return { ok: true };
   }
 
@@ -950,9 +979,10 @@ export class SessionManager {
     return { output: String(item?.output ?? ""), truncated: Boolean(item?.outputTruncated) };
   }
 
-  async interrupt(machine: string, provider: ProviderId, id: string): Promise<{ ok: true }> {
+  async interrupt(machine: string, provider: ProviderId, id: string, turnId?: string): Promise<{ ok: true }> {
     const live = this.sessions.get(sessionKey(machine, provider, id));
     if (!live) throw new Error("Session is not connected");
+    if (turnId && this.state.snapshot(live.key).turn?.id !== turnId) return { ok: true };
     await live.adapter.interrupt();
     return { ok: true };
   }

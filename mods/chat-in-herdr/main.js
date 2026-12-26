@@ -1,14 +1,15 @@
 // Chat in Herdr native page: DSH-style sidebar, timeline, composer and cards
 // over one local Runtime (transport.js) that drives official agents via Herdr.
 import { View, div, image } from "gpui-kit";
-import { ensureProjectSpace, inPanelLayout, navigatePanel, publishAgents } from "./panel-hooks.js";
+import { inPanelLayout, navigatePanel, publishAgents } from "./panel-hooks.js";
 import { h_flex, v_flex, Input, InputState, TextareaState, TextView } from "gpui-base";
 import { appHome, checking, hc, notify, pickFiles, pickFolder, readTextFile, terminals, window as herdrWindow } from "herdr";
-import { T, F, R, COLUMN, uiScale, applyTheme, applyFontSize } from "./render/tokens.js";
+import { T, F, R, columns, uiScale, applyTheme, applyFontSize } from "./render/tokens.js";
 import { hasMath, mathParts, prose } from "./render/markdown.js";
 import { renderSidebar, AGENTS } from "./render/sidebar.js";
 import { timelineView } from "./render/timeline.js";
-import { renderComposer, commandsFor } from "./render/composer.js";
+import { releaseEditors } from './render/code-view.js';
+import { renderComposer, commandsFor, activity } from "./render/composer.js";
 import { renderCards } from "./render/cards.js";
 import { icon, iconBtn, linkBtn, menuShell, menuItem, popover, dot, primaryBtn, tabIndex, isActivationKey } from "./render/ui.js";
 import { renderGallery } from "./render/components.js";
@@ -44,10 +45,21 @@ export default class ChatInHerdr extends View {
     this.viewCx = cx;
     this.sidebarSeen = [];
     this.appearance = "auto";
-    this.sidebarMode = "time";
+    this.sidebarMode = "project";
+    this.agentFilter = null;
+    this.agentMenu = false;
+    this.workspaceMenu = false;
+    this.filterMenu = false;
+    this.sidebarSearch = false;
+    this.archivedOnly = false;
+    this.projectMenu = null;
+    this.blankSessions = new Map();
+    this.workspaceAgents = new Map();
     this.newWhileAway = false;
     this.sidebar = cx.new(pane((c) => { applyTheme(this.appearance); return renderSidebar(this, c); }));
     this.panel = cx.new(pane((c) => { applyTheme(this.appearance); return this.rightPanel(c); }));
+    this.previewFocus = cx.focus_handle();
+    this.previewLayer = cx.new(pane(() => this.imageOverlay()));
     this.state = "starting";
     this.detail = "正在连接本地 Runtime…";
     this.runtime = null;
@@ -60,6 +72,8 @@ export default class ChatInHerdr extends View {
     this.status = null;
     this.error = null;
     this.projects = [];
+    this.projectLimits = {};
+    this.projectRevision = 0;
     this.sessions = [];
     this.activeAgent = "codex";
     this.machines = [{ name: "local", label: "本机" }];
@@ -73,6 +87,12 @@ export default class ChatInHerdr extends View {
     this.draftBook = new DraftBook();
     this.drafts = this.draftBook.texts;
     this.draftSeq = this.draftBook.seq;
+    this.dirtyDrafts = new Set();
+    this.lastSelection = {};
+    this.pendingAnswers = new Set();
+    this.answerDrafts = new Map();
+    this.stopping = new Set();
+    this.queueEdits = new Map();
     this.live = {};
     this.liveErrors = {};
     this.query = "";
@@ -97,6 +117,9 @@ export default class ChatInHerdr extends View {
     this.askAnswers = {};
     this.askCustom = {};
     this.attachments = [];
+    this.sentMedia = new Map();
+    this.imageViewer = null;
+    this.timelineCache = new Map();
     this.attachmentDrafts = this.draftBook.attachments;
     this.timelineLimit = 30;
     this.previewCache = new Map(); // key → {items, rev}
@@ -108,14 +131,21 @@ export default class ChatInHerdr extends View {
     this.sidebarTimeline.top = 0;
     this.hoverItem = null;
     this.narrow = false;
+    this.width = 1100;
+    this.firstPrompts = {};
     this.sidebarCollapsed = false;
     this.sidebarWideCollapsed = false;
     this.height = 700;
-    this.sidebarWidth = 272;
+    this.sidebarWidth = 264;
     this.sidebarDragging = false;
     this.hoverSession = null;
+    this.sessionMenuKey = null;
+    this.sessionLabels = {};
+    this.renameKey = null;
+    this.renameInput = InputState.new({ placeholder: "对话名称" });
+    this.renameInput.on("submit", () => this.finishRename());
     this.processDetail = "standard";
-    this.fontSize = 15;
+    this.fontSize = 14;
     this.codeWrap = false;
     this.fullToolOutputs = {};
     this.prefetchTimers = {};
@@ -129,6 +159,8 @@ export default class ChatInHerdr extends View {
     this.thinkMenuOpen = false;
     this.permMenuOpen = false;
     this.models = [];
+    this.modelSearch = InputState.new({ placeholder: '搜索模型…' });
+    this.modelSearch.on('change', () => this.changed());
     this.modelsLoading = false;
     this.modelId = null;
     this.thinking = null;
@@ -149,18 +181,11 @@ export default class ChatInHerdr extends View {
     });
     this.composer = TextareaState.new({ placeholder: "发消息或创建任务…" });
     this.composer.set_auto_grow(1, 10);
-    this.sentHistory = {};
-    this.recall = null;
-    this.recallDraft = "";
     this.scrollMemory = {};
     this.fileMenu = null;
     this.commandMenu = null;
     this.menuIndex = 0;
-    this.search.on("change", () => {
-      this.query = this.search.value();
-      this.resetSidebarScroll();
-      this.changed();
-    });
+    this.search.on("change", () => this.filterSidebar(this.search.value()));
     this.search.on("submit", () => {
       const first = this.filteredSessions()[0];
       if (!first) return;
@@ -177,31 +202,38 @@ export default class ChatInHerdr extends View {
     this.composer.on("paste_other", (_event, cx) => this.pasteClipboardImage(cx));
     this.composer.on("focus", () => {
       this.composerFocused = true;
+      if (this.previewFocusTransfer) { this.previewFocusTransfer = false; return; }
       this.changed();
     });
     this.composer.on("blur", () => {
       this.composerFocused = false;
-      this.changed();
+      if (!this.imageViewer) this.changed();
     });
     // Enter sends, Shift+Enter is a newline, Alt+Enter queues while the agent works,
-    // and on an empty composer ↑ walks the prompts already sent in this session.
+    // Only an open suggestion list intercepts vertical movement.
     cx.bind_keys([
+      { keystroke:'left', action:'cih_photo_prev', context:'cih-photo' },
+      { keystroke:'right', action:'cih_photo_next', context:'cih-photo' },
+      { keystroke:'escape', action:'cih_photo_close', context:'cih-photo' },
       { keystroke: "enter", action: "cih_send", context: "cih-composer > Input" },
       { keystroke: "enter", action: "cih_send", context: "cih-empty > Input" },
       { keystroke: "shift-enter", action: "cih_newline", context: "cih-composer > Input" },
       { keystroke: "shift-enter", action: "cih_newline", context: "cih-empty > Input" },
       { keystroke: "alt-enter", action: "cih_queue", context: "cih-composer > Input" },
       { keystroke: "alt-enter", action: "cih_queue", context: "cih-empty > Input" },
-      { keystroke: "up", action: "cih_recall_prev", context: "cih-empty > Input" },
-      { keystroke: "down", action: "cih_recall_next", context: "cih-empty > Input" },
+      { keystroke: 'up', action: 'cih_menu_prev', context: 'cih-suggest > Input' },
+      { keystroke: 'down', action: 'cih_menu_next', context: 'cih-suggest > Input' },
+      { keystroke: 'enter', action: 'cih_menu_tab', context: 'cih-suggest > Input' },
+      { keystroke: 'tab', action: 'cih_menu_tab', context: 'cih-suggest > Input' },
+      { keystroke: 'shift-enter', action: 'cih_newline', context: 'cih-suggest > Input' },
       { keystroke: "tab", action: "cih_menu_tab", context: "cih-composer > Input" },
       { keystroke: "tab", action: "cih_menu_tab", context: "cih-empty > Input" },
       { keystroke: "ctrl-n", action: "cih_new_chat", context: "cih-root" },
       { keystroke: "ctrl-k", action: "cih_focus_search", context: "cih-root" },
       { keystroke: "ctrl-b", action: "cih_toggle_sidebar", context: "cih-root" },
       { keystroke: "ctrl-f", action: "cih_find", context: "cih-root" },
-      { keystroke: "ctrl-up", action: "cih_turn_prev", context: "cih-root" },
-      { keystroke: "ctrl-down", action: "cih_turn_next", context: "cih-root" },
+      { keystroke: "ctrl-up", action: "cih_turn_prev", context: "cih-transcript" },
+      { keystroke: "ctrl-down", action: "cih_turn_next", context: "cih-transcript" },
       { keystroke: "escape", action: "cih_escape", context: "cih-root" },
       { keystroke: "escape", action: "cih_ask_deny", context: "cih-ask" },
       ...Array.from({ length: 9 }, (_, i) => ({ keystroke: String(i + 1), action: `cih_ask_${i + 1}`, context: "cih-empty > Input" })),
@@ -222,28 +254,91 @@ export default class ChatInHerdr extends View {
     if (!this.ws) return;
     const cache = this.thumbnails ??= new Map();
     const paths = new Set(this.attachments || []);
+    if (this.imageViewer) {
+      const { sources, index } = this.imageViewer;
+      for (const offset of [0,-1,1]) {
+        const source = sources[(index + offset + sources.length) % sources.length];
+        if (source) paths.add(source);
+      }
+    }
+    for (const source of this.visibleMedia ?? []) paths.add(source);
     for (const [source, entry] of cache) {
       if (paths.has(source)) continue;
       cache.delete(source);
       if (entry.path) this.request("attach.release", { path: entry.path }).catch(() => {});
     }
     for (const path of paths) {
-      if (cache.has(path) || !/\.(png|jpe?g|gif|webp)$/i.test(path)) continue;
+      if (cache.has(path) || (!path.startsWith('inline:') && !IMAGE.test(path))) continue;
       const entry = {};
       cache.set(path, entry);
-      this.request("attach.preview", { path }).then(out => {
+      this.request("attach.preview", path.startsWith('inline:') ? { imageRef: path.slice(7) } : { path }).then(out => {
         if (cache.get(path) !== entry) return this.request("attach.release", { path: out.path });
         entry.path = out.path;
+        if (this.imageViewer) this.viewCx.notify(this.previewLayer);
         this.changed();
-      }).catch(() => {});
+      }).catch(() => { if (cache.get(path) === entry) { entry.failed = true; if (this.imageViewer) this.viewCx.notify(this.previewLayer); this.changed(); } });
     }
   }
 
-  panelDelay(ms) {
-    return new Promise(resolve => this.viewCx.timer.after(ms, resolve));
+  mediaSources(item) {
+    const live = this.sentMedia.get(`${this.selectedKey}:${item.clientId || item.id}`);
+    return item.imageRefs?.map((ref, i) => ref ? `inline:${ref}` : live?.[i] ?? null) ?? live ?? [];
+  }
+
+  openImage(sources, index) {
+    if (!sources[index] || this.imageViewer) return;
+    this.imageViewer = { sources: [...sources], index };
+    this.syncThumbnails();
+    this.viewCx.notify(this.previewLayer);
+    this.previewFocus.focus();
+  }
+
+  closeImage(restore = true) {
+    if (!this.imageViewer) return;
+    this.imageViewer = null;
+    this.viewCx.notify(this.previewLayer);
+    this.syncThumbnails();
+    if (restore) {
+      this.previewFocusTransfer = true;
+      this.focusComposer();
+    }
+  }
+
+  stepImage(delta) {
+    const current = this.imageViewer;
+    if (!current) return;
+    const n = current.sources.length;
+    this.imageViewer = { ...current, index: (current.index + delta + n) % n };
+    this.syncThumbnails();
+    this.viewCx.notify(this.previewLayer);
+  }
+
+  imageOverlay() {
+    if (!this.imageViewer) return div().absolute().w(0).h(0);
+    const { sources, index } = this.imageViewer;
+    const entry = this.thumbnails?.get(sources[index]);
+    return v_flex().absolute().top(0).right(0).bottom(0).left(0).bg('#141923e8').items_center().justify_center().gap(14)
+      .id('cip-preview-layer').key_context('cih-photo').track_focus(this.previewFocus)
+      .on_action('cih_photo_prev', () => this.stepImage(-1)).on_action('cih_photo_next', () => this.stepImage(1))
+      .on_action('cih_photo_close', () => this.closeImage())
+      .on_click((e,c) => { c.stop_propagation(); if (!(e.click_count > 1)) this.closeImage(); })
+      .on_scroll_wheel((_e,c) => c.stop_propagation())
+      .child(div().id('cip-preview-content').on_click((_e,c) => c.stop_propagation())
+        .child(entry?.path ? image(entry.path).max_w(Math.max(200, this.width - 110)).max_h(Math.max(140, this.height - 130)) :
+          div().text_color(T.white).child(!sources[index] || entry?.failed ? '图片不可用' : '正在读取…')))
+      .child(h_flex().id('cip-preview-controls').on_click((_e,c) => c.stop_propagation()).items_center().gap(12).bg(T.bg).px(10).py(4).rounded(R.sm)
+        .when(sources.length > 1, el => el.child(iconBtn('image-prev','arrow-up', () => this.stepImage(-1), { tip:'上一张' }))
+          .child(div().text_size(F.sm).text_color(T.ink2).child(`${index+1} / ${sources.length}`))
+          .child(iconBtn('image-next','arrow-down', () => this.stepImage(1), { tip:'下一张' })))
+        .child(iconBtn('image-close','x', () => this.closeImage(), { tip:'关闭预览' })));
   }
 
   changed() {
+    const layout = `${this.narrow}:${this.sidebarCollapsed}`;
+    if (layout !== this.rootLayout) {
+      this.rootLayout = layout;
+      this.viewCx.notify();
+    }
     if (this.summaryRows !== this.summaries || this.summarySessions !== this.sessions) {
       this.summaryRows = this.summaries;
       this.summarySessions = this.sessions;
@@ -254,7 +349,10 @@ export default class ChatInHerdr extends View {
     const seen = [
       this.machines, this.activeMachine, this.machineMenuOpen, this.activeAgent, this.query, this.projects, this.sessions,
       this.collapsed, this.selectedKey, this.live, this.state, this.error, this.detail, this.asksByKey, this.appearance, this.summaries, this.sidebarMode,
-      this.sidebarWidth, this.sidebarDragging,
+      this.sidebarWidth, this.sidebarDragging, this.hoverSession, this.sessionMenuKey, this.renameKey, this.sessionLabels, this.firstPrompts,
+      this.agentFilter, this.sidebarSearch, this.filterMenu, this.hoverProject,
+      this.archivedOnly, this.projectMenu,
+      this.projectLimits, this.projectError,
     ];
     if (seen.some((value, i) => value !== this.sidebarSeen[i]) || !this.sidebarSeen.length) {
       this.sidebarSeen = seen;
@@ -264,6 +362,8 @@ export default class ChatInHerdr extends View {
   }
 
   close() {
+    for (const slot of this.editors?.values() ?? []) slot.state?.release();
+    this.editors?.clear();
     this.closeLink();
   }
 
@@ -324,11 +424,13 @@ export default class ChatInHerdr extends View {
     if (id && this.askSeenId === id) return;
     this.askSeenId = id;
     this.askShownAt = Date.now();
-    this.askBusy = false;
-    this.askIndex = 0;
-    this.askAnswers = {};
-    this.askCustom = {};
-    this.askInput.set_value("");
+    const token = JSON.stringify([this.selectedKey, id]);
+    const draft = this.answerDrafts.get(token);
+    this.askBusy = this.pendingAnswers.has(token);
+    this.askIndex = draft?.index ?? 0;
+    this.askAnswers = draft?.answers ?? {};
+    this.askCustom = draft?.custom ?? {};
+    this.askInput.set_value(draft?.input ?? "");
   }
 
   async config() {
@@ -499,7 +601,8 @@ export default class ChatInHerdr extends View {
     this.ws = ws;
     this.stateByKey = {};
     this.startReadLoop(ws, tx);
-    if (this.selected) {
+    for (const key of this.dirtyDrafts) this.saveDraft(key, this.drafts[key] ?? "", this.draftSeq[key]);
+    if (this.selected && !this.selected.draft) {
       this.openState(this.selectedKey);
       this.loadPreview(this.selected);
       this.loadModels();
@@ -559,9 +662,10 @@ export default class ChatInHerdr extends View {
   /** Asks the Runtime for a session's full state and mirrors it into the view. */
   openState(key) {
     if (!key || !this.ws) return;
+    const request = this.openRequest = (this.openRequest || 0) + 1;
     this.request("session.open", { key }, (out) => {
       // Left meanwhile: the session.close sent then comes after this open.
-      if (!out || !out.state || key !== this.selectedKey) return;
+      if (!out || !out.state || key !== this.selectedKey || request !== this.openRequest) return;
       const { [key]: _old, ...others } = this.stateByKey;
       const kept = Object.entries(others).slice(1 - STATES_KEPT);
       this.stateByKey = { ...Object.fromEntries(kept), [key]: out.state };
@@ -601,6 +705,8 @@ export default class ChatInHerdr extends View {
     if (state.error) this.liveErrors = { ...this.liveErrors, [key]: state.error.message };
     if (key !== this.selectedKey) return;
     this.syncItems();
+    const edit = this.queueEdits.get(key);
+    if (edit && !edit.saving && !state.queue?.some(e => e.id === edit.id)) this.rescueQueued(key, edit);
     if ((this.asksByKey[key] || []).length || (state.asks || []).length) this.asksByKey = { ...this.asksByKey, [key]: state.asks || [] };
     const pending = (state.asks || [])[0] || null;
     if (pending) {
@@ -608,7 +714,11 @@ export default class ChatInHerdr extends View {
         this.askSeenId = null;
         this.resetAskUi(pending);
       }
-    } else if (this.askFocus.is_focused()) this.focusComposer(); // answered somewhere else
+    } else {
+      this.askSeenId = null;
+      this.askBusy = false;
+      if (this.askFocus.is_focused()) this.focusComposer(); // answered somewhere else
+    }
     if (state.settings) {
       if (state.settings.model) this.modelId = state.settings.model;
       if (state.settings.thinking) this.thinking = state.settings.thinking;
@@ -654,14 +764,6 @@ export default class ChatInHerdr extends View {
       // Asking for the machines reaches herdr-core; this computer's list needn't wait for it.
       if (this.activeMachine !== "local") await machines;
       await this.loadSummaries(tx);
-      this.request("pref.get", { key: "sidebarMode" })
-        .then((out) => {
-          if (out && (out.value === "time" || out.value === "project")) {
-            this.sidebarMode = out.value;
-            this.changed();
-          }
-        })
-        .catch(() => {});
       this.request("pref.get", { key: "fontSize" })
         .then((out) => {
           const size = applyFontSize(out && out.value);
@@ -697,13 +799,17 @@ export default class ChatInHerdr extends View {
           }
         })
         .catch(() => {});
+      const navigation = this.previewSeq;
+      const last = this.request("pref.get", { key: "lastSession" }).catch(() => null);
       await this.loadHistory(tx);
       if (this.error) throw new Error(this.error);
       this.state = "ready";
       this.detail = "已连接";
-      if (!this.selectedKey) {
-        const first = this.filteredSessions()[0];
+      const saved = await last;
+      if (!this.selectedKey && navigation === this.previewSeq) {
+        const first = this.filteredSessions().find(s => this.keyOf(s) === saved?.value) ?? this.filteredSessions()[0];
         if (first) this.selectSession(first, tx);
+        else this.newSession(null, tx);
       }
       this.prefetchTop();
     } catch (error) {
@@ -716,14 +822,21 @@ export default class ChatInHerdr extends View {
 
   async loadHistory(cx, { cached = false } = {}) {
     const machine = this.activeMachine;
+    const request = this.historyRequest = (this.historyRequest || 0) + 1;
     if (!cached) {
       this.state = "loading";
       this.changed();
     }
     try {
-      const out = await this.request("history.list", { machine, cached, workspace: inPanelLayout() });
-      if (machine !== this.activeMachine) return;
-      this.projects = out?.projects ?? [];
+      const revision = this.projectRevision;
+      const [out, labels, registered] = await Promise.all([
+        this.request("history.list", { machine, cached, workspace: inPanelLayout() }),
+        this.request("pref.get", { key: `sessionLabels:${machine}` }).catch(() => null),
+        machine === 'local' ? this.request('project.list') : null,
+      ]);
+      if (machine !== this.activeMachine || request !== this.historyRequest) return;
+      if (labels?.value && typeof labels.value === "object" && !this.savingLabels) this.sessionLabels = labels.value;
+      if (revision === this.projectRevision && registered) this.applyProjects(registered.projects);
       const sessions = out?.sessions ?? [];
       // A session just made has no file until its first answer.
       const listed = new Set(sessions.map((session) => this.keyOf(session)));
@@ -731,12 +844,9 @@ export default class ChatInHerdr extends View {
       this.sessions = [...fresh, ...sessions];
       // The open session's row may have a title or a file now.
       this.selected = sessions.find((session) => this.keyOf(session) === this.selectedKey) ?? this.selected;
-      if (!this.sessions.some((session) => session.provider === this.activeAgent)) {
-        const first = AGENTS.find(([id]) => this.sessions.some((session) => session.provider === id));
-        if (first) this.activeAgent = first[0];
-      }
       this.error = null;
     } catch (error) {
+      if (request !== this.historyRequest) return;
       if (machine === this.activeMachine) this.error = messageOf(error);
     }
     if (this.ws && machine === this.activeMachine) this.state = "ready";
@@ -754,24 +864,55 @@ export default class ChatInHerdr extends View {
     this.changed();
   }
 
-  selectMachine(name, cx) {
-    if (name === this.activeMachine) return;
-    if (this.selectedKey && this.ws) this.request("session.close", { key: this.selectedKey }).catch(() => {});
-    this.activeMachine = name;
+  clearSelection() {
+    this.timeline.detach();
+    releaseEditors(this, true);
+    this.closeImage(false);
+    this.visibleMedia = new Set();
+    this.projectMenu = null;
+    this.queueMenu = this.sessionMenuKey = this.renameKey = null;
+    this.askBusy = false;
+    this.askSeenId = null;
+    if (this.selectedKey) this.scrollMemory[this.selectedKey] = { sticky: this.timeline.sticky, top: this.timeline.top };
+    if (this.selectedKey && this.ws && !this.selected?.draft) this.request("session.close", { key: this.selectedKey }).catch(() => {});
     this.previewSeq++;
-    this.projects = [];
-    this.sessions = [];
     this.selected = null;
     this.selectedKey = null;
     this.setBase(null, []);
+    this.setComposer("");
+    this.attachments = [];
+    this.error = null;
+    this.previewLoading = false;
+    this.permConfirm = null;
+    this.modelMenuOpen = this.toolsOpen = this.moreMenuOpen = false;
     this.plan = null;
     this.goal = null;
+  }
+
+  preferredSession() {
+    const saved = this.lastSelection[`${this.activeMachine}:${this.activeAgent}`];
+    const rows = this.filteredSessions();
+    return rows.find(s => this.keyOf(s) === saved) ?? rows[0];
+  }
+
+  selectMachine(name, cx) {
+    if (name === this.activeMachine) return;
+    this.clearSelection();
+    this.activeMachine = name;
+    this.archivedOnly = false;
+    this.agentFilter = null;
+    this.query = '';
+    this.search.set_value('');
+    this.sessionLabels = {};
+    this.projects = [];
+    this.sessions = [];
     this.changed();
     cx.spawn(async (cx) => {
       await this.loadHistory(cx);
       if (this.activeMachine !== name) return;
-      const first = this.filteredSessions()[0];
+      const first = this.preferredSession();
       if (first && !this.selectedKey) this.selectSession(first, cx);
+      else if (!this.selectedKey) this.newSession(null, cx);
       this.prefetchTop();
       this.changed();
     });
@@ -794,11 +935,26 @@ export default class ChatInHerdr extends View {
   }
 
   selectAgent(id, cx) {
-    this.activeAgent = id;
+    this.agentFilter = id;
+    if (id) this.activeAgent = id;
+    const next = this.preferredSession();
+    if (next) return this.selectSession(next, cx);
+    this.clearSelection();
+    this.changed();
+  }
+
+  filterSidebar(text) {
+    this.query = text;
+    this.resetSidebarScroll();
+    if (!this.query.trim() && !this.selectedKey) {
+      const row = this.preferredSession();
+      if (row) this.selectSession(row, this.viewCx);
+    }
     this.changed();
   }
 
   keyOf(session) {
+    if (session.draft) return session.id;
     return sessionLiveKey(session.provider, session.id, session.machine || this.activeMachine);
   }
 
@@ -884,17 +1040,51 @@ export default class ChatInHerdr extends View {
 
   selectSession(session, cx) {
     const key = this.keyOf(session);
-    if (this.selectedKey === key) return;
+    if (!session.draft && this.sessionLabels[key]?.unread) this.updateLabel(key, { unread:false, readAt:Date.now() });
+    if (this.selectedKey === key) {
+      if (this.narrow) { this.sidebarCollapsed = true; this.changed(); }
+      return;
+    }
     if (this.selectedKey) {
       this.scrollMemory = { ...this.scrollMemory, [this.selectedKey]: { sticky: this.timeline.sticky, top: this.timeline.top } };
-      if (this.ws) this.request("session.close", { key: this.selectedKey }).catch(() => {});
+      if (this.ws && !this.selected?.draft) this.request("session.close", { key: this.selectedKey }).catch(() => {});
       // From here on the summary says whether something waits there.
       const { [this.selectedKey]: _asks, ...asks } = this.asksByKey;
       this.asksByKey = asks;
     }
+    this.closeImage(false);
+    this.answerMenu = this.projectMenu = null;
+    this.selectedText = null;
+    this.stopArmedAt = 0;
+    this.visibleMedia = new Set();
+    const previousViewport = this.timeline.viewPt;
+    this.timeline.detach();
+    releaseEditors(this, true);
+    if (this.selectedKey && !this.selected?.draft) {
+      this.timeline.savedLimit = this.timelineLimit;
+      this.timeline.savedBase = this.previewBase[this.selectedKey];
+      this.timelineCache.set(this.selectedKey, this.timeline);
+    }
+    this.timeline = this.timelineCache.get(key) || new Timeline('cip-timeline', uiScale);
+    if (!this.timeline.viewPt) this.timeline.viewPt = previousViewport;
+    this.timelineCache.delete(key);
+    if (this.timelineCache.size > 8) this.timelineCache.delete(this.timelineCache.keys().next().value);
     const seq = ++this.previewSeq;
     this.selected = session;
+    this.queueMenu = this.sessionMenuKey = this.renameKey = null;
     this.selectedKey = key;
+    this.activeAgent = session.provider;
+    this.workspaceMenu = this.agentMenu = false;
+    this.modelSearch.set_value('');
+    this.modelPending = null;
+    if (!session.draft) {
+      this.lastSelection[`${this.activeMachine}:${session.provider}`] = key;
+      if (this.ws) this.request("pref.set", { key: "lastSession", value: key }).catch(() => {});
+    }
+    this.fullToolOutputs = {};
+    this.permConfirm = null;
+    this.toolsOpen = this.modelListOpen = this.rejectMenuOpen = false;
+    this.toolsPage = null;
     const cached = this.previewCache.get(key);
     this.askBusy = false;
     this.askSeenId = null;
@@ -916,7 +1106,7 @@ export default class ChatInHerdr extends View {
     this.goal = null;
     this.goalOpen = false;
     this.attachments = this.attachmentDrafts[key] ? [...this.attachmentDrafts[key]] : [];
-    this.timelineLimit = 30;
+    this.timelineLimit = this.timeline.savedLimit || 30;
     this.hoverItem = null;
     this.copied = null;
     this.previewLoading = !cached;
@@ -936,7 +1126,6 @@ export default class ChatInHerdr extends View {
     this.progressOpen = false;
     this.stopArmedAt = 0;
     this.escHint = "";
-    this.recall = null;
     this.searchOpen = false;
     this.searchHits = [];
     this.searchIndex = 0;
@@ -954,10 +1143,16 @@ export default class ChatInHerdr extends View {
     this.composer.set_value(this.drafts[key] ?? "");
     this.settingDraft = false;
     // What was here last time shows at once; the Runtime's answers then correct it.
-    this.setBase(key, cached ? cached.items : []);
+    this.setBase(key, this.timeline.savedBase || (cached ? cached.items : []));
+    this.timeline.savedBase = null;
     this.bridgeState(key);
     this.prefetchMath(this.viewCx);
-    this.openState(key);
+    if (session.draft) {
+      this.previewLoading = this.pageMore = false;
+      this.modelId = session.model ?? null;
+      this.thinking = session.thinking ?? null;
+      this.permission = session.permission ?? null;
+    } else this.openState(key);
     this.loadModels();
     this.changed();
     this.focusComposer();
@@ -966,7 +1161,7 @@ export default class ChatInHerdr extends View {
     this.request("draft.get", { key })
       .then((out) => {
         // Typing since the switch wins over what was stored.
-        if (seq !== this.previewSeq || this.draftSeq[key] !== typed) return;
+        if (seq !== this.previewSeq || this.draftSeq[key] !== typed || this.dirtyDrafts.has(key)) return;
         const text = typeof out?.text === "string" ? out.text : "";
         if (text === (this.drafts[key] ?? "")) return;
         this.drafts[key] = text;
@@ -976,7 +1171,7 @@ export default class ChatInHerdr extends View {
         this.changed();
       })
       .catch(() => {});
-    this.loadPreview(session, cached?.rev);
+    if (!session.draft) this.loadPreview(session, cached?.rev);
   }
 
   /** Reads the selected session's history (again); older pages already loaded stay. */
@@ -1018,50 +1213,210 @@ export default class ChatInHerdr extends View {
 
   newSession(projectKey, cx) {
     if (!this.ws) return;
-    const machine = this.activeMachine;
-    const provider = this.activeAgent;
-    const project = projectKey || (this.selected && this.selected.projectKey) || null;
-    cx.spawn(async (cx) => {
-      const extra = { machine, provider };
-      if (project) extra.projectKey = project;
-      else if (machine === "local") {
-        const folder = await pickFolder({ prompt: "选择新对话工作目录" });
-        if (!folder) return;
-        extra.cwd = folder;
-      }
-      try {
-        const out = await this.request("session.new", extra);
-        await this.loadHistory(cx);
-        let session = this.sessions.find(
-          (item) => item.id === out.id && item.provider === provider && (item.machine || "local") === machine,
-        );
-        if (!session) {
-          session = { id: out.id, provider, machine, cwd: out.cwd, title: "新对话", projectKey: project || "", projectName: "", fresh: true };
-          this.sessions = [session, ...this.sessions];
-        }
-        this.selectSession(session, cx);
-        await ensureProjectSpace(this, { ...session, cwd: out.cwd ?? session.cwd });
-        this.error = null;
-      } catch (error) {
-        this.error = messageOf(error);
-      }
+    const project = this.projects.find(p => p.workspaceId === (projectKey || this.selected?.workspaceId));
+    if (project?.available === false) { this.projectError = '文件夹不可用，请重新选择目录'; this.changed(); return; }
+    const row = project ? { workspaceId:project.workspaceId, projectName:project.name } : projectKey ? this.sessions.find(s => s.workspaceId === projectKey || s.projectKey === projectKey) : this.selected;
+    if (projectKey && !row?.workspaceId) {
+      this.error = '项目没有可用的工作目录，请重新选择';
       this.changed();
-    });
+      return;
+    }
+    const machine = this.activeMachine;
+    const workspaceId = row?.workspaceId;
+    const id = `draft:${machine}:${workspaceId || 'unassigned'}`;
+    let draft = this.blankSessions.get(id);
+    if (!draft) {
+      draft = { id, machine, workspaceId, projectId:project?.id, provider: this.workspaceAgents.get(workspaceId) || 'codex',
+        title: '新会话', projectName: workspaceId ? row.projectName : '', cwd: workspaceId ? row.cwd : undefined, fresh: true, draft: true };
+      this.blankSessions.set(id, draft);
+      this.restoreWorkspaceAgent(draft);
+    }
+    this.agentFilter = null;
+    this.archivedOnly = false;
+    this.selectSession(draft, cx);
+    this.focusComposer();
+  }
+
+  restoreWorkspaceAgent(draft) {
+    const id = draft.workspaceId;
+    if (!id || this.workspaceAgents.has(id)) return;
+    draft.preference = this.request('workspace.agent', { workspaceId: id }).then(out => {
+      if (draft.workspaceId !== id || draft.explicit || !AGENTS.some(([p]) => p === out.provider)) return;
+      this.workspaceAgents.set(id, out.provider);
+      if (draft.provider === out.provider) return;
+      draft.provider = out.provider;
+      if (this.selected === draft) {
+        this.activeAgent = draft.provider;
+        this.models = [];
+        this.loadModels();
+        this.changed();
+      }
+    }).catch(() => {});
+  }
+
+  chooseAgent(provider) {
+    const draft = this.selected;
+    if (!draft?.draft || draft.creating || draft.created) return;
+    this.agentMenu = false;
+    draft.explicit = true;
+    if (provider !== draft.provider) {
+      draft.provider = this.activeAgent = provider;
+      this.modelId = draft.model = this.thinking = draft.thinking = this.permission = draft.permission = null;
+      this.models = [];
+      this.permConfirm = this.commandMenu = this.fileMenu = null;
+      this.loadModels();
+    }
+    if (draft.workspaceId) this.rememberAgent(draft);
+    this.changed();
+  }
+
+  rememberAgent(draft) {
+    const { workspaceId, provider } = draft;
+    this.workspaceAgents.set(workspaceId, provider);
+    this.request('workspace.agent', { workspaceId, provider }).catch(() => {});
+  }
+
+  async pickWorkspace() {
+    const draft = this.selected;
+    if (!draft?.draft || draft.machine !== 'local') return false;
+    const cwd = await this.pickDirectory();
+    if (!cwd || this.selected !== draft) return false;
+    const { workspaceId } = await this.request('workspace.identify', { machine: draft.machine, cwd });
+    if (this.selected !== draft) return false;
+    return this.changeWorkspace({ cwd, workspaceId, projectName: cwd.split(/[\\/]/).filter(Boolean).pop() || cwd });
+  }
+
+  pickDirectory() {
+    return pickFolder({ prompt: '选择工作目录' });
+  }
+
+  async changeWorkspace(row) {
+    const draft = this.selected;
+    if (!draft?.draft || draft.creating || draft.created || !row.workspaceId) return false;
+    this.workspaceMenu = false;
+    const keep = !draft.workspaceId && draft.explicit;
+    if (draft.workspaceId !== row.workspaceId) {
+      const source = draft.id;
+      const target = `draft:${draft.machine}:${row.workspaceId}`;
+      const attempt = draft.moving = {};
+      let saved;
+      try {
+        saved = await this.request('draft.get', { key: target });
+      } catch (error) {
+        if (this.selected === draft && draft.moving === attempt) { this.error = messageOf(error); this.changed(); }
+        return false;
+      } finally {
+        if (draft.moving === attempt) draft.moving = null;
+      }
+      if (this.selected !== draft || draft.id !== source || draft.creating || draft.moving) return false;
+      const other = this.blankSessions.get(target);
+      if (saved?.text || other?.creating || other?.created || this.drafts[target] || this.attachmentDrafts[target]?.length) {
+        this.error = '目标工作区已有草稿，请从该项目的新会话入口继续';
+        this.changed();
+        return false;
+      }
+      // Moving the composer must also move its lookup key and invalidate the old draft.get.
+      this.previewSeq++;
+      this.blankSessions.delete(source);
+      draft.id = this.selectedKey = target;
+      this.blankSessions.set(target, draft);
+      this.draftBook.setText(source, '');
+      this.draftBook.setAttachments(source, []);
+      this.saveDraft(source, '', this.draftBook.nextSeq(source));
+      this.draftBook.setText(target, this.composer.value());
+      this.draftBook.setAttachments(target, this.attachments);
+      this.saveDraft(target, this.composer.value(), this.draftBook.nextSeq(target));
+      this.error = null;
+      Object.assign(draft, { workspaceId: row.workspaceId, projectName: row.projectName, cwd: row.cwd, projectId:this.projects.find(p => p.workspaceId === row.workspaceId)?.id });
+      if (keep) this.rememberAgent(draft);
+      else {
+        draft.explicit = false;
+        draft.provider = this.activeAgent = this.workspaceAgents.get(row.workspaceId) || 'codex';
+        this.modelId = draft.model = this.thinking = draft.thinking = this.permission = draft.permission = null;
+        this.permConfirm = null;
+        this.models = [];
+        this.loadModels();
+        this.restoreWorkspaceAgent(draft);
+      }
+    }
+    this.changed();
+    return true;
+  }
+
+  async sendFirst(draft, cx) {
+    if (draft.picking || draft.moving) return;
+    if (!draft.workspaceId && draft.machine === 'local') {
+      draft.picking = true;
+      try { if (!await this.pickWorkspace()) return; }
+      catch (err) { if (this.selected === draft) this.error = messageOf(err); this.changed(); return; }
+      finally { draft.picking = false; }
+    }
+    if (this.selected !== draft) return;
+    const text = this.composer.value().trim();
+    const attachments = [...this.attachments];
+    if (!text && !attachments.length) return;
+    const key = draft.id;
+    const message = { text, attachments };
+    this.setComposer('');
+    this.attachments = [];
+    this.draftBook.setText(key, '');
+    this.draftBook.nextSeq(key);
+    this.draftBook.setAttachments(key, []);
+    if (draft.creating) { draft.creating.push(message); this.changed(); return; }
+    const pending = draft.creating = [message];
+    this.live = { ...this.live, [key]: 'connecting' };
+    this.error = null;
+    this.changed();
+    try {
+      await draft.preference;
+      const { machine, provider, workspaceId, cwd, projectName } = draft;
+      const out = draft.created ??= await this.request('session.new', { machine, provider, workspaceId, cwd, projectId:draft.projectId });
+      const session = { id: out.id, machine, provider, workspaceId: out.workspaceId || workspaceId, cwd: out.cwd,
+        projectName: projectName || out.cwd?.split(/[\\/]/).pop(), fresh: true, updatedAt: Date.now(), title: '新会话' };
+      for (const [op2, payload] of [['set_model', draft.model && { modelId: draft.model }], ['set_thinking', draft.thinking && { level: draft.thinking }], ['set_permission_mode', draft.permission && { mode: draft.permission }]]) {
+        if (payload) await this.request('session.control', { machine, provider, sessionId: out.id, op2, payload });
+      }
+      if (this.activeMachine === machine) this.sessions = [session, ...this.sessions.filter(s => this.keyOf(s) !== this.keyOf(session))];
+      const realKey = this.keyOf(session);
+      this.blankSessions.delete(key);
+      this.draftBook.setText(realKey, this.draftBook.text(key));
+      this.draftBook.setAttachments(realKey, this.draftBook.attachmentsFor(key));
+      this.saveDraft(realKey, this.draftBook.text(realKey), this.draftBook.nextSeq(realKey));
+      this.draftBook.setText(key, '');
+      this.draftBook.setAttachments(key, []);
+      this.saveDraft(key, '', this.draftBook.nextSeq(key));
+      if (this.selected === draft) this.selectSession(session, cx);
+      for (const m of pending) this.dispatch(session, m.text, m.attachments);
+    } catch (error) {
+      this.putBack(key, pending.map(m => m.text).join('\n\n'), pending.flatMap(m => m.attachments));
+      if (this.selected === draft) this.error = messageOf(error);
+    } finally {
+      draft.creating = null;
+      this.live = { ...this.live, [key]: 'idle' };
+      this.changed();
+    }
   }
 
   onComposerChange() {
     if (this.settingDraft || !this.selectedKey) return;
-    this.recall = null;
     const key = this.selectedKey;
     const text = this.composer.value();
     this.drafts[key] = text;
+    this.dirtyDrafts.add(key);
     const seq = (this.draftSeq[key] ?? 0) + 1;
     this.draftSeq[key] = seq;
     const cx = this.viewCx;
     cx.timer.after(350, () => {
       if (this.draftSeq[key] !== seq) return;
-      this.request("draft.set", { key, text }).catch(() => {});
+      this.saveDraft(key, text, seq);
     });
+  }
+
+  saveDraft(key, text, seq) {
+    this.dirtyDrafts.add(key);
+    this.request("draft.set", { key, text }).then(() => {
+      if (this.draftSeq[key] === seq) this.dirtyDrafts.delete(key);
+    }).catch(() => {}); // keep the in-memory version authoritative until saved
   }
 
   mathKey(source, display) {
@@ -1115,14 +1470,16 @@ export default class ChatInHerdr extends View {
   }
 
   connectSelected(cx) {
-    if (!this.selected || !this.ws) return;
+    if (!this.selected || this.selected.draft || !this.ws) return;
     const session = this.selected;
+    const key = this.selectedKey;
     cx.spawn(async (cx) => {
       try {
-        await ensureProjectSpace(this, session);
         await this.request("session.connect", { machine: session.machine || this.activeMachine, provider: session.provider, sessionId: session.id });
+        if (key !== this.selectedKey) return;
         this.error = null;
       } catch (error) {
+        if (key !== this.selectedKey) return;
         this.error = messageOf(error);
       }
       this.changed();
@@ -1142,15 +1499,21 @@ export default class ChatInHerdr extends View {
    */
   dispatch(session, text, attachments) {
     const key = this.keyOf(session);
+    if (session.fresh && !this.firstPrompts[key] && text.trim()) {
+      this.firstPrompts = { ...this.firstPrompts, [key]: text.trim().split(/\r?\n/)[0].slice(0, 80) };
+    }
     const id = `c-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
     this.pendingSends[id] = { text, attachments };
+    if (attachments.length) {
+      this.sentMedia.set(`${key}:${id}`, [...attachments]);
+      if (this.sentMedia.size > 100) this.sentMedia.delete(this.sentMedia.keys().next().value);
+    }
     this.setOutbox(key, (list) => [...list, { id, clientId: id, kind: "user", text, images: attachments.length, time: Date.now(), pending: true }]);
     if (this.selectedKey === key) this.timeline.toBottom();
-    this.error = null;
+    if (this.selectedKey === key) this.error = null;
     this.changed();
     this.viewCx.spawn(async () => {
       try {
-        await ensureProjectSpace(this, session);
         await this.request("session.send", {
           machine: session.machine || this.activeMachine,
           provider: session.provider,
@@ -1179,10 +1542,53 @@ export default class ChatInHerdr extends View {
     const extra = { key: this.selectedKey, action, queueId: id };
     if (text !== undefined) extra.text = text;
     return this.request("session.queue", extra).catch((error) => {
+      if (this.selectedKey !== extra.key) return null;
       this.error = messageOf(error);
       this.changed();
       return null;
     });
+  }
+
+  beginQueueEdit(entry) {
+    const key = this.selectedKey;
+    if (this.queueEdits.has(key)) return;
+    const input = TextareaState.new({ placeholder: "编辑排队消息…" });
+    input.set_auto_grow(1, 5);
+    input.set_value(entry.text);
+    this.queueEdits.set(key, { id: entry.id, original: entry.text, input, saving: false });
+    this.changed();
+    this.viewCx.timer.after(20, () => { if (this.selectedKey === key && this.queueEdits.get(key)?.input === input) input.focus(); });
+  }
+
+  rescueQueued(key, edit) {
+    this.queueEdits.delete(key);
+    const text = edit.input.value();
+    if (text === edit.original || !text.trim()) return;
+    this.putBack(key, text, []);
+    if (this.selectedKey === key) this.error = "该消息已离开队列，修改已放回输入框";
+  }
+
+  async finishQueueEdit(save) {
+    const key = this.selectedKey;
+    const edit = this.queueEdits.get(key);
+    if (!edit || edit.saving) return;
+    if (save) {
+      edit.saving = true;
+      this.changed();
+      const submitted = edit.input.value();
+      const out = await this.queueAction("update", edit.id, submitted, this.viewCx);
+      edit.saving = false;
+      if (out?.updated && edit.input.value() !== submitted) {
+        edit.original = submitted;
+        if (!this.stateByKey[key]?.queue?.some(e => e.id === edit.id)) this.rescueQueued(key, edit);
+        this.changed();
+        return;
+      }
+      if (!out && this.stateByKey[key]?.queue?.some(e => e.id === edit.id)) { this.changed(); return; }
+      if (!out?.updated) this.rescueQueued(key, edit);
+    }
+    this.queueEdits.delete(key);
+    this.changed();
   }
 
   /** Takes a message out of the queue and into the composer, unless it has been sent by then. */
@@ -1191,7 +1597,7 @@ export default class ChatInHerdr extends View {
     this.queueAction("remove", id, undefined, cx).then((out) => {
       if (!out?.removed) return;
       this.putBack(key, out.removed.text, (out.removed.attachments ?? []).map((item) => item.path).filter(Boolean));
-      this.focusComposer();
+      if (this.selectedKey === key) this.focusComposer();
       this.changed();
     });
   }
@@ -1204,7 +1610,7 @@ export default class ChatInHerdr extends View {
     this.draftBook.setText(key, next);
     this.draftBook.nextSeq(key);
     this.draftBook.setAttachments(key, [...new Set([...attachments, ...this.draftBook.attachmentsFor(key)])]);
-    this.request("draft.set", { key, text: next }).catch(() => {});
+    this.saveDraft(key, next, this.draftSeq[key]);
     if (!selected) return;
     this.setComposer(next);
     this.attachments = this.draftBook.attachmentsFor(key);
@@ -1236,7 +1642,7 @@ export default class ChatInHerdr extends View {
     const slash = /^\/([^\s]*)$/.exec(beforeCursor);
     if (slash) {
       if (this.fileMenu) this.fileMenu = null;
-      const items = commandsFor(this.activeAgent, slash[1]);
+      const items = commandsFor(this.activeAgent, slash[1]).filter(item => !this.selected?.draft || item.action !== 'goal');
       this.commandMenu = items.length ? { query: slash[1], start: 0, items } : null;
       this.menuIndex = 0;
       this.changed();
@@ -1471,16 +1877,47 @@ export default class ChatInHerdr extends View {
   }
 
   handleEscape(cx) {
+    if (this.imageViewer) { this.closeImage(); return; }
+    if (this.answerMenu || this.machineMenuOpen || this.rejectMenuOpen) {
+      this.answerMenu = null;
+      this.machineMenuOpen = this.rejectMenuOpen = false;
+      this.changed();
+      return;
+    }
+    if (this.projectMenu) { this.projectMenu = null; this.changed(); return; }
+    if (this.filterMenu || this.workspaceMenu || this.agentMenu || this.permMenuOpen) {
+      this.filterMenu = this.workspaceMenu = this.agentMenu = this.permMenuOpen = false;
+      this.changed();
+      return;
+    }
+    if (this.queueMenu || this.toolsOpen || this.moreMenuOpen) {
+      this.queueMenu = this.toolsPage = null;
+      this.toolsOpen = this.moreMenuOpen = false;
+      this.changed();
+      return;
+    }
+    if (this.renameKey || this.sessionMenuKey) {
+      this.renameKey = this.sessionMenuKey = null;
+      this.changed();
+      return;
+    }
     if (this.modelMenuOpen) {
       this.modelMenuOpen = false;
       this.modelListOpen = false;
+      this.modelSearch.set_value('');
       this.changed();
+      return;
+    }
+    if (this.queueEdits.has(this.selectedKey)) {
+      this.finishQueueEdit(false);
       return;
     }
     if (this.searchOpen) {
       this.closeTimelineSearch(cx);
       return;
     }
+    if (this.sidebarSearch) { this.toggleSearch(false); return; }
+    if (this.selectedText) { this.selectedText = null; this.changed(); return; }
     if (this.commandMenu || this.fileMenu) {
       this.commandMenu = null;
       this.fileMenu = null;
@@ -1490,6 +1927,10 @@ export default class ChatInHerdr extends View {
     if (this.permConfirm) {
       this.permConfirm = null;
       this.changed();
+      return;
+    }
+    if (this.narrow && !this.sidebarCollapsed) {
+      this.toggleSidebar(cx);
       return;
     }
     const working = this.live[this.selectedKey] === "working";
@@ -1514,7 +1955,7 @@ export default class ChatInHerdr extends View {
   }
 
   composerContext() {
-    if (this.fileMenu || this.commandMenu || this.recall != null) return "cih-empty";
+    if (this.menuItems().length) return 'cih-suggest';
     return this.composer.value() ? "cih-composer" : "cih-empty";
   }
 
@@ -1534,53 +1975,26 @@ export default class ChatInHerdr extends View {
     this.settingDraft = false;
   }
 
-  recallHistory(dir, cx) {
-    if (this.fileMenu || this.commandMenu) {
-      this.moveMenu(dir, cx);
-      return;
-    }
-    const list = this.sentHistory[this.selectedKey]?.length ? this.sentHistory[this.selectedKey] : this.items
-      .filter(item => item.kind === "user" && !item.failed && !item.pending && item.text && !/^\s*<environment_context>/.test(item.text))
-      .slice(-50).map(item => item.text);
-    if (!list.length) return;
-    if (dir < 0) {
-      if (this.recall == null) this.recallDraft = String(this.composer.value() ?? "");
-      const next = this.recall == null ? list.length - 1 : Math.max(0, this.recall - 1);
-      this.recall = next;
-      this.setComposer(list[next]);
-    } else {
-      if (this.recall == null) return;
-      const next = this.recall + 1;
-      if (next >= list.length) {
-        this.recall = null;
-        this.setComposer(this.recallDraft ?? "");
-      } else {
-        this.recall = next;
-        this.setComposer(list[next]);
-      }
-    }
-    this.changed();
-  }
-
   send(cx) {
     if (!this.selected || !this.ws) return;
     const text = this.composer.value().trim();
     const attachments = [...(this.attachments || [])];
     if (!text && !attachments.length) return;
+    if (this.selected.draft) {
+      const draft = this.selected;
+      if (draft.moving) return;
+      this.viewCx.spawn(() => this.sendFirst(draft, this.viewCx));
+      return;
+    }
     const key = this.selectedKey;
     this.draftBook.setText(key, "");
     this.draftBook.nextSeq(key);
     this.draftBook.setAttachments(key, []);
     this.setComposer("");
     this.attachments = [];
-    this.request("draft.set", { key, text: "" }).catch(() => {});
-    if (text) {
-      const list = (this.sentHistory[key] || []).filter((entry) => entry !== text);
-      list.push(text);
-      this.sentHistory = { ...this.sentHistory, [key]: list.slice(-50) };
-    }
-    this.recall = null;
+    this.saveDraft(key, "", this.draftSeq[key]);
     this.dispatch(this.selected, text, attachments);
+    this.focusComposer();
   }
 
   /** What a bubble that wasn't sent held. Its files are only known where it was written. */
@@ -1615,6 +2029,7 @@ export default class ChatInHerdr extends View {
 
   loadToolOutput(item, cx) {
     if (!this.selected || !this.ws) return;
+    const navigation = this.previewSeq;
     const session = this.selected;
     const id = String(item.id);
     this.request("tool.output", {
@@ -1624,28 +2039,36 @@ export default class ChatInHerdr extends View {
       itemId: id,
     })
       .then((out) => {
+        if (navigation !== this.previewSeq) return;
         this.fullToolOutputs = { ...this.fullToolOutputs, [id]: String(out?.output ?? "") };
         this.changed();
       })
       .catch((error) => {
+        if (navigation !== this.previewSeq) return;
         this.error = messageOf(error);
         this.changed();
       });
   }
 
   stopSelected(cx) {
-    if (!this.selected || !this.ws) return;
+    const key = this.selectedKey;
+    const turnId = this.stateByKey[key]?.turn?.id;
+    if (!this.selected || !this.ws || this.stopping.has(key)) return;
+    this.stopping.add(key);
+    this.changed();
     const session = this.selected;
     cx.spawn(async (cx) => {
       try {
         await this.request("session.interrupt", {
+          turnId,
           machine: session.machine || this.activeMachine,
           provider: session.provider,
           sessionId: session.id,
         });
       } catch (error) {
-        this.error = messageOf(error);
+        if (this.selectedKey === key) this.error = messageOf(error);
       }
+      this.stopping.delete(key);
       this.changed();
     });
   }
@@ -1677,6 +2100,11 @@ export default class ChatInHerdr extends View {
     if (!ask || !this.selected || this.askBusy) return;
     const session = this.selected;
     const key = this.selectedKey;
+    const token = JSON.stringify([key, String(ask.id)]);
+    if (this.pendingAnswers.has(token)) return;
+    this.pendingAnswers.add(token);
+    this.answerDrafts.set(token, { index: this.askIndex, answers: this.askAnswers, custom: { ...this.askCustom }, input: this.askInput.value() });
+    if (this.answerDrafts.size > 32) this.answerDrafts.delete(this.answerDrafts.keys().next().value);
     this.askBusy = true;
     this.error = null;
     this.changed();
@@ -1690,18 +2118,23 @@ export default class ChatInHerdr extends View {
           askId: String(ask.id),
           answer,
         });
+        this.answerDrafts.delete(token);
         const list = this.asksByKey[key] || [];
         this.asksByKey = { ...this.asksByKey, [key]: list.filter((a) => String(a.id) !== String(ask.id)) };
       } catch (error) {
-        this.error = messageOf(error);
+        if (this.selectedKey === key && this.askSeenId === String(ask.id)) this.error = messageOf(error);
       }
-      this.askBusy = false;
-      if (this.selectedKey === key && !this.ask) this.focusComposer();
+      this.pendingAnswers.delete(token);
+      if (this.selectedKey === key) {
+        if (this.askSeenId === String(ask.id)) this.askBusy = false;
+        if (!this.ask) this.focusComposer();
+      }
       this.changed();
     });
   }
 
   confirmFullAccess(cx) {
+    if (!this.permConfirm || this.permConfirm !== this.selectedKey) return;
     this.permConfirm = null;
     this.setControl("set_permission_mode", { mode: "full" }, cx);
     this.changed();
@@ -1774,7 +2207,7 @@ export default class ChatInHerdr extends View {
     const request = this.modelRequest = (this.modelRequest || 0) + 1;
     this.modelsLoading = true;
     this.modelsError = null;
-    this.request("models.list", { machine: session.machine || this.activeMachine, provider: session.provider, discover: true, refresh })
+    this.request("models.list", { machine: session.machine || this.activeMachine, provider: session.provider, discover: session.provider !== 'cursor', refresh })
       .then((out) => {
         if (this.selectedKey === key && request === this.modelRequest) this.models = out?.models || [];
       })
@@ -1792,17 +2225,21 @@ export default class ChatInHerdr extends View {
     if (!this.selected || !this.ws) return;
     const session = this.selected;
     const key = this.selectedKey;
+    const selecting = op2 === 'set_model' || op2 === 'set_thinking';
+    if (selecting && this.modelPending) return;
+    const pending = selecting ? {} : null;
+    if (selecting) { this.modelPending = pending; this.changed(); }
     this.error = null;
     cx.spawn(async (cx) => {
       try {
-        const out = await this.request("session.control", {
+        const out = session.draft ? null : await this.request("session.control", {
           machine: session.machine || this.activeMachine,
           provider: session.provider,
           sessionId: session.id,
           op2,
           payload,
         });
-        if (this.selectedKey !== key) return;
+        if (this.selectedKey !== key || (selecting && this.modelPending !== pending)) return;
         if (op2 === "set_model") {
           this.modelId = payload.modelId;
           this.modelListOpen = false;
@@ -1811,13 +2248,16 @@ export default class ChatInHerdr extends View {
         }
         else if (op2 === "set_thinking") this.thinking = payload.level;
         else if (op2 === "set_permission_mode") this.permission = payload.mode;
+        if (session.draft) Object.assign(session, { model: this.modelId, thinking: this.thinking, permission: this.permission });
         if (op2 === "goal") this.goal = out?.goal ?? null;
         if (op2 !== "set_model" && op2 !== "set_thinking") this.modelMenuOpen = false;
         this.thinkMenuOpen = false;
         this.permMenuOpen = false;
       } catch (error) {
-        if (this.selectedKey !== key) return;
+        if (this.selectedKey !== key || (selecting && this.modelPending !== pending)) return;
         this.error = messageOf(error);
+      } finally {
+        if (selecting && this.modelPending === pending) this.modelPending = null;
       }
       this.changed();
     });
@@ -1844,6 +2284,7 @@ export default class ChatInHerdr extends View {
   }
 
   toggleGoal(cx) {
+    if (this.selected?.draft) return;
     this.goalOpen = !this.goalOpen;
     if (this.goalOpen && this.selected && this.ws) {
       const session = this.selected;
@@ -1888,35 +2329,202 @@ export default class ChatInHerdr extends View {
     this.sidebarTimeline.top = 0;
   }
 
+  sessionTitle(session) {
+    const key = this.keyOf(session);
+    return this.sessionLabels[key]?.title || (session.fresh && this.firstPrompts[key]) || session.title || "新对话";
+  }
+
+  isPinned(session) {
+    return this.sessionLabels[this.keyOf(session)]?.pinned ?? Boolean(session.pinned);
+  }
+
+  canArchive(session) {
+    const key = this.keyOf(session), state = this.stateByKey[key], summary = this.summaries[key];
+    return !session.draft && !this.askFor(key) && !summary?.asks && !state?.queue?.length && !this.outbox[key]?.length &&
+      ![summary?.phase, state?.phase, this.live[key]].some(phase => ['starting','connecting','working','waiting'].includes(phase));
+  }
+
+  isUnread(session) {
+    const key = this.keyOf(session), label = this.sessionLabels[key], summary = this.summaries[key];
+    return Boolean(label?.unread || (summary?.unread && (!label?.readAt || summary.updatedAt > label.readAt)));
+  }
+
+  toggleUnread(session) {
+    this.sessionMenuKey = null;
+    this.updateLabel(this.keyOf(session), { unread: !this.isUnread(session), readAt:Date.now() });
+  }
+
+  async toggleArchive(session) {
+    const key = this.keyOf(session);
+    const archived = !this.sessionLabels[key]?.archived;
+    this.sessionMenuKey = null;
+    if (archived && !this.canArchive(session)) { this.changed(); return; }
+    await this.updateLabel(key, { archived });
+    if (this.selectedKey !== key || this.filteredSessions().some(s => this.keyOf(s) === key)) return;
+    const next = this.filteredSessions()[0];
+    if (next) this.selectSession(next, this.viewCx);
+    else { this.clearSelection(); this.changed(); }
+  }
+
+  beginProjectRename(group) {
+    this.headerRename = false;
+    this.projectMenu = null;
+    this.renameKey = group.labelKey;
+    this.renameInput.set_value(group.name);
+    this.changed();
+    this.viewCx.timer.after(20, () => { if (this.renameKey === group.labelKey) this.renameInput.focus(); });
+  }
+
+  beginRename(session) {
+    this.headerRename = false;
+    this.sessionMenuKey = null;
+    this.moreMenuOpen = false;
+    this.renameKey = this.keyOf(session);
+    this.renameInput.set_value(this.sessionTitle(session));
+    this.changed();
+    this.viewCx.timer.after(20, () => { if (this.renameKey) this.renameInput.focus(); });
+  }
+
+  finishRename() {
+    const key = this.renameKey;
+    const title = this.renameInput.value().trim();
+    if (!key || !title) return;
+    this.renameKey = null;
+    if (key.startsWith('project:')) {
+      this.editProject('update', key.slice(8), { name:title });
+      return;
+    }
+    this.updateLabel(key, { title });
+  }
+
+  togglePinned(session) {
+    this.sessionMenuKey = null;
+    this.moreMenuOpen = false;
+    this.updateLabel(this.keyOf(session), { pinned: !this.isPinned(session) });
+  }
+
+  updateLabel(key, change) {
+    const machine = this.activeMachine;
+    const previous = this.sessionLabels;
+    const value = { ...previous, [key]: { ...previous[key], ...change } };
+    this.sessionLabels = value;
+    this.savingLabels = value;
+    this.changed();
+    return this.request("session.label", { machine, key, ...change }).then(out => {
+      if (this.sessionLabels[key] !== value[key] || !out?.label) return;
+      this.sessionLabels = { ...this.sessionLabels, [key]: out.label };
+      this.changed();
+    }).catch(error => {
+      if (this.sessionLabels[key] !== value[key]) return;
+      this.sessionLabels = { ...this.sessionLabels, [key]:previous[key] };
+      this.error = messageOf(error);
+      this.changed();
+    }).finally(() => { if (this.savingLabels === value) this.savingLabels = null; });
+  }
+
   filteredSessions() {
     const q = this.query.trim().toLowerCase();
     return this.sessions.filter((session) => {
-      if (session.provider !== this.activeAgent) return false;
+      if (Boolean(this.sessionLabels[this.keyOf(session)]?.archived && this.canArchive(session)) !== this.archivedOnly) return false;
+      if (this.agentFilter && session.provider !== this.agentFilter) return false;
       if (!q) return true;
-      return String(session.title || "").toLowerCase().includes(q) || String(session.projectName || "").toLowerCase().includes(q);
+      return [this.sessionTitle(session), session.projectName, this.projectLabel(session)?.title, session.parentLabel].some(s => String(s || '').toLowerCase().includes(q));
     });
   }
 
-  groups() {
-    const sessions = this.filteredSessions();
-    const order = [];
+  toggleSearch(open = !this.sidebarSearch) {
+    this.sidebarSearch = open;
+    if (open) {
+      this.sidebarCollapsed = false;
+      this.viewCx.timer.after(20, () => this.search.focus());
+    } else {
+      this.search.set_value('');
+      this.filterSidebar('');
+      this.focusComposer();
+    }
+    this.changed();
+  }
+
+  projectLabel(session) {
+    if ((session.machine || this.activeMachine) !== 'local') return;
+    const project = this.projectIndex?.get(session.workspaceId);
+    return project && { title: project.name };
+  }
+
+  applyProjects(projects) {
+    this.projects = projects || [];
+    this.projectIndex = new Map(this.projects.map(p => [p.workspaceId, p]));
+    this.collapsed = new Set(this.projects.filter(p => p.collapsed).map(p => p.id));
+    for (const draft of this.blankSessions.values()) {
+      if (draft.machine !== 'local') continue;
+      const project = this.projectIndex.get(draft.workspaceId);
+      if (project) { draft.projectId = project.id; draft.projectName = project.name; }
+      else if (draft.projectId) {
+        draft.projectId = undefined;
+        draft.projectName = draft.cwd?.split(/[\\/]/).filter(Boolean).pop() || this.sessions.find(s => s.workspaceId === draft.workspaceId)?.projectName || '';
+        if (!draft.cwd && !draft.projectName) draft.workspaceId = undefined;
+      }
+    }
+  }
+
+  async editProject(action, projectId, fields = {}) {
+    this.projectMenu = null;
+    if (this.activeMachine !== 'local' || !this.ws) return;
+    try {
+      if (action === 'add' || action === 'rebind') {
+        const cwd = await this.pickDirectory();
+        if (!cwd || this.activeMachine !== 'local') return;
+        fields = { cwd };
+        if (action === 'rebind') action = 'update';
+      }
+      const op = `project.${action}`;
+      const revision = ++this.projectRevision;
+      const out = await this.request(op, { machine:'local', projectId, ...fields });
+      if (this.activeMachine !== 'local' || revision !== this.projectRevision) return;
+      this.applyProjects(out.projects);
+      this.projectError = null;
+      if (action === 'add') {
+        this.locatedProject = out.projectId;
+        this.agentFilter = null; this.archivedOnly = false;
+        this.query = ''; this.search.set_value('');
+        this.resetSidebarScroll();
+        const project = this.projects.find(p => p.id === out.projectId);
+        if (project) this.newSession(project.workspaceId, this.viewCx);
+      }
+    } catch (e) { this.projectError = messageOf(e); }
+    this.changed();
+  }
+
+  moreSessions(key) {
+    this.projectLimits = { ...this.projectLimits, [key]:(this.projectLimits[key] || 10) + 10 };
+    this.changed();
+  }
+
+  groups(sessions = this.filteredSessions()) {
     const map = new Map();
-    for (const project of this.projects) {
-      if (project.provider !== this.activeAgent) continue;
-      const group = { key: project.key, name: project.name, pinnedCount: project.pinnedCount, sessions: [] };
-      map.set(project.key, group);
-      order.push(group);
+    const recent = { key:'recent', recent:true, name:'最近', sessions:[] };
+    if (this.activeMachine === 'local') for (const project of this.projects) {
+      map.set(project.workspaceId, { ...project, key:project.id, labelKey:`project:${project.id}`, updatedAt:0, sessions:[] });
     }
     for (const session of sessions) {
-      let group = map.get(session.projectKey);
-      if (!group) {
-        group = { key: session.projectKey, name: session.projectName, pinnedCount: 0, sessions: [] };
-        map.set(session.projectKey, group);
-        order.push(group);
-      }
+      const group = (session.machine || this.activeMachine) === 'local' && map.get(session.workspaceId);
+      if (!group) { recent.sessions.push(session); continue; }
+      group.updatedAt = Math.max(group.updatedAt, session.updatedAt || 0);
       group.sessions.push(session);
     }
-    return order.filter((group) => group.sessions.length > 0);
+    const priority = s => this.askFor(this.keyOf(s)) || this.summaries[this.keyOf(s)]?.asks ? 2 : Number(this.isPinned(s));
+    for (const group of map.values()) group.sessions.sort((a,b) => priority(b) - priority(a) || b.updatedAt - a.updatedAt);
+    const counts = new Map();
+    for (const g of map.values()) counts.set(g.name, (counts.get(g.name) || 0) + 1);
+    for (const g of map.values()) {
+      if (counts.get(g.name) > 1) g.alias = g.parentLabel || g.key.slice(-5);
+    }
+    const q = this.query.trim().toLowerCase();
+    const groups = [...map.values()].filter(g => g.sessions.length || (!this.archivedOnly && !this.agentFilter && g.name.toLowerCase().includes(q)))
+      .sort((a,b) => Number(b.id === this.locatedProject) - Number(a.id === this.locatedProject) || Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt);
+    recent.sessions.sort((a,b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    if (recent.sessions.length) groups.push(recent);
+    return groups;
   }
 
   toggleGroup(key, cx) {
@@ -1925,6 +2533,7 @@ export default class ChatInHerdr extends View {
     else next.add(key);
     this.collapsed = next;
     this.changed();
+    return this.editProject('update', key, { collapsed: next.has(key) });
   }
 
   // ---- UI actions used by render/*.js --------------------------------
@@ -1977,7 +2586,21 @@ export default class ChatInHerdr extends View {
     this.changed();
   }
 
+  scheduleEarlier(retry = false) {
+    if (!this.selected || this.selected.draft || this.previewLoading || this.pageBusy || this.pageScheduled ||
+        (!retry && this.pageFailed) || (this.items.length <= this.timelineLimit && (!this.pageMore || !this.ws))) return;
+    const seq = this.previewSeq;
+    this.pageScheduled = true;
+    this.viewCx.timer.after(0, () => {
+      this.pageScheduled = false;
+      if (seq !== this.previewSeq || this.timeline.top >= 300 || (this.timeline.sticky && this.timeline.total > this.timeline.viewH)) return;
+      this.loadEarlier(this.viewCx);
+    });
+  }
+
   loadEarlier(cx) {
+    if (!this.selected || this.selected.draft || this.previewLoading || this.pageBusy) return;
+    if (this.pageFailed && this.error === this.pageFailed) this.error = null;
     this.pageFailed = false;
     if (this.items.length > this.timelineLimit) {
       this.timeline.prepended();
@@ -1985,9 +2608,10 @@ export default class ChatInHerdr extends View {
       this.changed();
       return;
     }
-    if (!this.selected || !this.ws || this.pageBusy || this.pageMore === false) return;
+    if (!this.ws || this.pageMore === false) return;
     const session = this.selected;
     const key = this.selectedKey;
+    const seq = this.previewSeq;
     // Pages go on from the file's items; a live item's id means nothing there.
     const before = this.previewBase[key]?.[0]?.id;
     if (!before) {
@@ -1995,8 +2619,10 @@ export default class ChatInHerdr extends View {
       this.changed();
       return;
     }
+    this.timeline.prepended();
     this.pageBusy = true;
-    this.request("history.page", {
+    this.changed();
+    return this.request("history.page", {
       machine: session.machine || this.activeMachine,
       provider: session.provider,
       sessionId: session.id,
@@ -2004,10 +2630,15 @@ export default class ChatInHerdr extends View {
       limit: 50,
     })
       .then((out) => {
-        if (this.selectedKey !== key) return;
-        const older = Array.isArray(out?.items) ? out.items : [];
+        if (seq !== this.previewSeq || this.selectedKey !== key) return;
+        const ids = new Set((this.previewBase[key] ?? []).map(item => item.id));
+        const older = (Array.isArray(out?.items) ? out.items : []).filter(item => {
+          if (!item?.id || ids.has(item.id)) return false;
+          ids.add(item.id);
+          return true;
+        });
+        this.timeline.prepended();
         if (older.length) {
-          this.timeline.prepended();
           this.setBase(key, [...older, ...(this.previewBase[key] ?? [])]);
           this.timelineLimit += older.length;
           this.prefetchMath(this.viewCx);
@@ -2017,10 +2648,10 @@ export default class ChatInHerdr extends View {
         this.changed();
       })
       .catch((error) => {
-        if (this.selectedKey !== key) return;
+        if (seq !== this.previewSeq || this.selectedKey !== key) return;
+        this.timeline.prepended();
         this.pageBusy = false;
-        this.pageFailed = true; // scrolling doesn't try again by itself; the link does
-        this.error = messageOf(error);
+        this.pageFailed = this.error = messageOf(error);
         this.changed();
       });
   }
@@ -2124,15 +2755,11 @@ export default class ChatInHerdr extends View {
     const session = this.selected;
     const key = this.selectedKey;
     const status = this.live[key];
-    const title = String(session.title || "新对话");
-    const statusNode =
-      status === "working"
-        ? h_flex().gap(5).items_center().child(dot(T.blue, 6)).child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink3).child("生成中"))
-        : status === "connecting"
-          ? h_flex().gap(5).items_center().child(dot(T.caption, 6)).child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink3).child("连接中…"))
-          : status === "error"
-            ? h_flex().gap(5).items_center().child(dot(T.red, 6)).child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.red).child("出错"))
-            : null;
+    const title = this.sessionTitle(session);
+    const label = activity(this) || (status === "error" ? "出错" : "");
+    const statusNode = label ? h_flex().gap(5).items_center()
+      .child(dot(this.ask ? T.amber : status === "error" ? T.red : T.blue, 6))
+      .child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink3).child(label)) : null;
     const trigger = h_flex()
       .id("cip-more-trigger")
       .tooltip("更多操作")
@@ -2146,6 +2773,8 @@ export default class ChatInHerdr extends View {
       .child(icon("more", 16, T.ink3));
     const detailLabel = { minimal: "简洁", standard: "标准", complete: "完整" }[this.processDetail] || "标准";
     const items = [
+      menuItem("cip-menu-pin", this.isPinned(session) ? "取消收藏" : "收藏", false, () => this.togglePinned(session)),
+      menuItem("cip-menu-rename", "重命名", false, () => { this.sidebarCollapsed = false; this.beginRename(session); }),
       menuItem("cip-menu-refresh", "刷新", false, (c) => { this.moreMenuOpen = false; this.refresh(c); }),
       menuItem("cip-menu-detail", `过程详细程度：${detailLabel}`, false, (c) => { this.moreMenuOpen = false; this.cycleProcessDetail(c); }),
       menuItem("cip-menu-font", `字体大小：${this.fontSize}`, false, (c) => { this.moreMenuOpen = false; this.cycleFontSize(c); }),
@@ -2161,9 +2790,15 @@ export default class ChatInHerdr extends View {
       .border_color(T.line1)
       .bg(T.bg)
       .child(iconBtn("cip-sidebar-toggle", "panel", (c) => this.toggleSidebar(c), { color: T.ink3, box: 28, size: 15, tip: this.sidebarCollapsed ? "展开侧栏" : "收起侧栏" }))
+      .when(this.sidebarCollapsed && !this.searchOpen, el => el.child(icon(`providers/${session.provider}`, 15, T.ink2)))
       .child(div().flex_1().min_w(0).overflow_hidden().child(
-        TextView.html("cip-selectable-title", `<span>${String(title).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")}</span>`)
-          .selectable(true).w_full().whitespace_nowrap().text_size(F.body).line_height("22px").font_semibold().text_color(T.ink),
+        this.headerRename && this.renameKey === key ? h_flex().items_center().gap(6)
+          .child(Input.new(this.renameInput).flex_1().min_w(0).h(30).px(8).text_size(15).rounded(R.sm).border_1().border_color(T.blue).bg(T.bg).text_color(T.ink))
+          .child(iconBtn('header-confirm-rename', 'check', () => this.finishRename(), { tip:'保存名称', color:T.blue })) :
+          h_flex().id('cip-title').gap(6).cursor_pointer().items_center().tooltip('重命名会话')
+            .on_click(() => { this.beginRename(session); this.headerRename = true; this.changed(); })
+            .child(div().min_w(0).truncate().text_size(15).line_height('22px').font_medium().text_color(T.ink).child(title))
+            .when(this.sidebarCollapsed, el => el.child(div().text_size(F.cap).text_color(T.ink3).child(session.projectName || ''))),
       ))
       .when(this.searchOpen, (el) =>
         el.child(
@@ -2183,7 +2818,7 @@ export default class ChatInHerdr extends View {
             .child(iconBtn("cip-find-close", "x", (c) => this.closeTimelineSearch(c), { color: T.ink3, box: 22, size: 12, tip: "关闭查找" })),
         ),
       )
-      .when(Boolean(statusNode), (el) => el.child(statusNode))
+      .when(Boolean(statusNode) && !this.searchOpen, (el) => el.child(statusNode))
       .child(
         popover("cip-more-menu", "top_right", this.moreMenuOpen, (open, c) => {
           this.moreMenuOpen = open;
@@ -2197,25 +2832,27 @@ export default class ChatInHerdr extends View {
     if (!this.selected) {
       const machine = this.machines.find((m) => m.name === this.activeMachine);
       const machineLabel = String((machine && (machine.label || machine.name)) || this.activeMachine || "本机");
-      const recent = (this.projects || []).filter((p) => p.provider === this.activeAgent).slice(0, 3);
-      return h_flex()
+      const agent = AGENTS.find(([id]) => id === this.activeAgent)?.[1] ?? this.activeAgent;
+      const recent = this.projects.filter(p => p.available).slice(0, 3).map(p => ({ ...p, key:p.workspaceId }));
+      return v_flex()
         .flex_1()
         .min_w(0)
         .min_h(0)
         .h_full()
-        .justify_center()
         .bg(T.bg)
-        .child(
+        .child(h_flex().h(48).px(20).gap(10).items_center()
+          .child(iconBtn('cip-empty-sidebar', 'panel', c => this.toggleSidebar(c), { tip: this.sidebarCollapsed ? '展开侧栏' : '收起侧栏' }))
+          .child(icon(`providers/${this.activeAgent}`, 15, T.ink2))
+          .child(div().text_size(F.sm).text_color(T.ink2).child(`${agent} · ${machineLabel}`)))
+        .child(h_flex().flex_1().min_h(0).items_center().justify_center().child(
           v_flex()
             .w_full()
-            .max_w(420)
+            .max_w(460)
             .px(24)
             .gap(12)
-            .items_center()
-            .child(icon("message", 28, T.caption))
-            .child(div().text_size(F.body).line_height("22px").font_semibold().text_color(T.ink).child("开始新对话"))
-            .child(div().text_size(F.sm).line_height(`${F.smLh}px`).text_color(T.ink3).child(`当前机器：${machineLabel}`))
-            .child(primaryBtn("cip-empty-new", "选择目录开始", (c) => this.newSession(null, c)))
+            .items_start()
+            .child(div().text_size(21).line_height("32px").font_semibold().text_color(T.ink).child(`与 ${agent} 开始新对话`))
+            .child(primaryBtn("cip-empty-new", this.activeMachine === 'local' ? '选择工作目录' : '在远端新建对话', (c) => this.newSession(null, c)))
             .when(recent.length > 0, (el) =>
               el.child(
                 v_flex().w_full().gap(4).pt(8).children(
@@ -2233,9 +2870,17 @@ export default class ChatInHerdr extends View {
                 ),
               ),
             ),
-        );
+        ));
     }
     const cards = renderCards(this, cx);
+    if (this.selected.draft && !cards && !this.reconnecting) {
+      return v_flex().flex_1().min_w(0).min_h(0).h_full().bg(T.bg)
+        .when(this.sidebarCollapsed, el => el.child(h_flex().h(48).px(20).items_center().child(iconBtn('empty-show-sidebar', 'panel', c => this.toggleSidebar(c), { tip: '展开侧栏' }))))
+        .child(v_flex().flex_1().w_full().min_h(0).items_center().justify_center()
+          .child(div().text_size(26).line_height('36px').font_semibold().text_color(T.ink).child(this.selected.creating ? '正在连接…' : '今天想完成什么？'))
+          .when(Boolean(this.error), el => el.child(div().max_w(columns(this).body).pt(8).text_size(F.sm).text_color(T.red).child(friendlyError(this.error))))
+          .child(renderComposer(this, cx)));
+    }
     return v_flex()
       .flex_1()
       .min_w(0)
@@ -2249,7 +2894,7 @@ export default class ChatInHerdr extends View {
           .flex_1()
           .min_h(0)
           .w_full()
-          .child(timelineView(this))
+          .key_context('cih-transcript').child(timelineView(this))
           .when(this.items.length > 0 && !this.timeline.sticky, (el) =>
             el.child(
               h_flex()
@@ -2285,8 +2930,7 @@ export default class ChatInHerdr extends View {
           h_flex().w_full().justify_center().child(
             v_flex()
               .w_full()
-              .max_w(COLUMN)
-              .px(24)
+              .max_w(columns(this).dock)
               .pb(4)
               .gap(2)
               .child(
@@ -2295,6 +2939,8 @@ export default class ChatInHerdr extends View {
                   .items_center()
                   .child(icon("alert", 13, T.red))
                   .child(div().flex_1().min_w(0).text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.red).child(friendlyError(this.error)))
+                  .when(this.live[this.selectedKey] === 'error' && !this.reconnecting, el => el.child(linkBtn('error-reconnect','重新连接', c => this.connectSelected(c), T.blue)))
+                  .child(iconBtn('error-dismiss','x', () => { this.error = null; this.errorDetail = false; this.changed(); }, { tip:'关闭提示', size:13 }))
                   .child(
                     linkBtn("cip-error-detail", this.errorDetail ? "收起" : "详情", (c) => {
                       this.errorDetail = !this.errorDetail;
@@ -2315,8 +2961,7 @@ export default class ChatInHerdr extends View {
           h_flex().w_full().justify_center().child(
             h_flex()
               .w_full()
-              .max_w(COLUMN)
-              .px(24)
+              .max_w(columns(this).dock)
               .pb(4)
               .items_center()
               .child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink3).child(String(this.escHint))),
@@ -2328,8 +2973,7 @@ export default class ChatInHerdr extends View {
           h_flex().w_full().justify_center().child(
             h_flex()
               .w_full()
-              .max_w(COLUMN)
-              .px(24)
+              .max_w(columns(this).dock)
               .pb(4)
               .gap(6)
               .items_center()
@@ -2350,7 +2994,7 @@ export default class ChatInHerdr extends View {
       .key_context("cih-root")
       .on_action("cih_toggle_sidebar", (_e, c) => this.toggleSidebar(c))
       .on_action("cih_new_chat", (_e, c) => this.newSession(null, c))
-      .on_action("cih_focus_search", () => this.search.focus())
+      .on_action('cih_focus_search', () => this.toggleSearch(true))
       .on_action("cih_find", (_e, c) => this.openTimelineSearch(c))
       .on_action("cih_turn_prev", (_e, c) => this.navigateTurn(-1, c))
       .on_action("cih_turn_next", (_e, c) => this.navigateTurn(1, c))
@@ -2361,7 +3005,12 @@ export default class ChatInHerdr extends View {
       .bg(T.bg)
       .text_color(T.ink)
       .on_size_change((size, cx) => {
-        const narrow = size.width / uiScale() < 760;
+        const width = Math.round(size.width / uiScale());
+        const narrow = width < 760;
+        if (this.width !== width) {
+          this.width = width;
+          cx.timer.after(0, () => this.changed());
+        }
         const height = Math.round(size.height / uiScale());
         if (height !== this.height) {
           this.height = height;
@@ -2381,7 +3030,10 @@ export default class ChatInHerdr extends View {
       .when(!this.sidebarCollapsed && !this.narrow, (el) => el.child(this.sidebar))
       .child(this.panel)
       .when(this.narrow && !this.sidebarCollapsed, (el) =>
-        el.child(div().absolute().left(0).top(0).bottom(0).shadow_md().child(this.sidebar)),
-      );
+        el.child(div().id("cip-sidebar-dismiss").absolute().left(0).top(0).right(0).bottom(0).bg("#00000024")
+          .on_click((_e, c) => this.toggleSidebar(c)))
+          .child(div().absolute().left(0).top(0).bottom(0).shadow_md().child(this.sidebar)),
+      )
+      .child(this.previewLayer);
   }
 }

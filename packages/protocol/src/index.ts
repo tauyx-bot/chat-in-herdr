@@ -72,6 +72,7 @@ export interface ChatItem {
   durationMs?: number;
   time?: number;
   images?: number;
+  imageRefs?: (string | null)[];
   pending?: boolean;
   failed?: boolean;
   clientId?: string;

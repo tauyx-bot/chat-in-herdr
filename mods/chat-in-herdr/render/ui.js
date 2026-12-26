@@ -31,6 +31,7 @@ export function activateOnKey(el, id, onClick) {
 }
 
 export function icon(name, size = 14, color = T.ink3) {
+  if (name === 'providers/codex') name = 'terminal';
   return svg(`mods/chat-in-herdr/icons/${name}.svg`).size(size).flex_none().text_color(color);
 }
 
@@ -161,7 +162,7 @@ export function menuItem(id, label, active, onClick, opts = {}) {
         .truncate()
         .text_size(F.sm)
         .line_height(`${F.smLh}px`)
-        .text_color(active ? T.ink : T.ink2)
+        .text_color(opts.danger ? T.red : active ? T.ink : T.ink2)
         .when(Boolean(opts.medium || active), (el) => el.font_medium())
         .child(label),
     )

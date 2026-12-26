@@ -31,5 +31,22 @@ export default async function turns(view, { shot, log, wait }) {
   view.toggleProcess(group.key, view.viewCx);
   await shot("turn-expanded");
   view.toggleProcess(group.key, view.viewCx);
+  // Cursor and Pi don't say which messages are progress: it is what came before the last step.
+  view.items = [
+    { id: "cu", kind: "user", text: "修一下" },
+    { id: "ct", kind: "thinking", text: "I'm checking the state first." },
+    { id: "ca", kind: "assistant", text: "先看现在装的是哪一版。" },
+    { id: "cx", kind: "tool", name: "Shell", category: "command", text: "git status", detail: "git status", status: "completed" },
+    { id: "cf", kind: "assistant", text: "修好了，可以直接用。" },
+    { id: "cu2", kind: "user", text: "再试一次" },
+    { id: "ce", kind: "notice", status: "error", text: "连不上 Cursor，已自动重试 2 次，这条消息没有送达：Error: [aborted] socket hang up" },
+  ];
+  view.changed();
+  const plain = buildRows(view);
+  const steps = plain.find(row => row.kind === "process");
+  if (steps?.group.map(x => x.id).join() !== "ct,ca,cx") throw Error("untagged progress isn't folded");
+  if (plain.filter(row => row.kind === "block").map(row => row.item.id).join() !== "cf") throw Error("untagged answer");
+  if (!plain.some(row => row.item?.id === "ce")) throw Error("the error isn't in the timeline");
+  await shot("turn-cursor");
   log("Two progress messages during streaming, one ordered disclosure and one action row on completion.");
 }

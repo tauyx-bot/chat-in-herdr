@@ -47,7 +47,7 @@ function topRow(view, cx) {
     ),
   );
   return h_flex()
-    .h(44)
+    .h(52)
     .px(12)
     .gap(4)
     .items_center()
@@ -57,56 +57,37 @@ function topRow(view, cx) {
         view.changed();
       }, trigger, menu),
     )
-    .child(div().flex_1())
-    .child(
-      iconBtn("cip-sidebar-mode", view.sidebarMode === "project" ? "folder" : "clock", (c) => view.toggleSidebarMode(c), {
-        color: T.ink3,
-        box: 28,
-        size: 15,
-        tip: "切换分组方式",
-      }),
-    )
-    .child(iconBtn("cip-new-chat", "plus", (c) => view.newSession(null, c), { color: T.ink2, box: 28, size: 16, tip: "新对话" }));
+    .child(div().flex_1());
 }
 
-function agentSeg(view) {
-  return h_flex()
-    .mx(12)
-    .mb(8)
-    .h(30)
-    .p(2)
-    .rounded(R.sm)
-    .bg(T.hover)
-    .children(
-      AGENTS.map(([id, label]) => {
-        const on = id === view.activeAgent;
-        return h_flex()
-          .id(`cip-agent-${id}`)
-          .flex_1()
-          .h(26)
-          .items_center()
-          .justify_center()
-          .rounded(6)
-          .cursor_pointer()
-          .when(on, (el) => el.bg(T.bg).border_1().border_color(T.line2).shadow_2xs())
-          .hover((s) => s.bg(on ? T.bg : T.hover))
-          .on_click((_e, cx) => view.selectAgent(id, cx))
-          .child(
-            h_flex()
-              .gap(5)
-              .items_center()
-              .child(icon(`providers/${id}`, 14, on ? T.ink : T.ink3))
-              .child(
-                div()
-                  .text_size(F.sm)
-                  .line_height(`${F.smLh}px`)
-                  .when(on, (el) => el.font_medium())
-                  .text_color(on ? T.ink : T.ink2)
-                  .child(label),
-              ),
-          );
-      }),
-    );
+function workspaceHeader(view) {
+  const filters = [[null, '全部 Agent'], ...AGENTS];
+  const menu = menuShell(166).children(filters.map(([id, label]) => menuItem(`filter-${id}`, label, id === view.agentFilter, () => {
+    view.agentFilter = id;
+    view.filterMenu = false;
+    view.resetSidebarScroll();
+    view.changed();
+  }))).child(menuItem('filter-archive', view.archivedOnly ? '返回全部会话' : '已归档', view.archivedOnly, () => {
+    view.archivedOnly = !view.archivedOnly;
+    view.filterMenu = false;
+    view.resetSidebarScroll();
+    view.changed();
+  }));
+  return h_flex().mx(16).mt(18).h(32).items_center().gap(2)
+    .child(div().flex_1().text_size(14).font_medium().text_color(T.ink3).child(view.archivedOnly ? '已归档' : view.agentFilter ? `项目 · ${AGENTS.find(([id]) => id === view.agentFilter)[1]}` : '项目'))
+    .child(iconBtn('workspace-search', 'search', () => view.toggleSearch(), { size: 16, tip: '搜索会话' }))
+    .when(view.activeMachine === 'local' && !view.archivedOnly, el => el.child(iconBtn('add-project','plus', c => c.spawn(() => view.editProject('add')), { tip:'添加本地项目' })))
+    .child(popover('workspace-filter', 'top_right', view.filterMenu, open => { view.filterMenu = open; view.changed(); },
+      iconBtn('workspace-filter-trigger', 'more', null, { tip: '筛选 Agent', color: view.agentFilter ? T.blue : T.ink3 }), menu));
+}
+
+function newChat(view) {
+  return h_flex().id('cip-new-chat').tab_index(tabIndex('cip-new-chat')).mx(12).h(38).gap(7).rounded(12)
+    .items_center().justify_center().bg(T.bg).border_1().border_color(T.line2).cursor_pointer()
+    .hover(s => s.bg(T.hover)).focus(s => s.border_color(T.blue))
+    .on_click((_e, c) => view.newSession(null, c))
+    .on_key_down((e, c) => { if (isActivationKey(e)) { c.stop_propagation(); view.newSession(null, c); } })
+    .child(icon('plus', 16, T.ink)).child(div().font_medium().text_size(14).text_color(T.ink).child('新会话'));
 }
 
 function searchRow(view) {
@@ -130,11 +111,17 @@ function searchRow(view) {
         .bg(T.control)
         .border_1()
         .border_color(T.control),
-    );
+    ).child(iconBtn('close-search', 'x', () => view.toggleSearch(), { size: 13, box: 20, tip: '关闭搜索' }));
 }
 
 function groupRow(view, group, cx) {
-  const collapsed = view.collapsed.has(group.key);
+  if (group.recent) return h_flex().h(32).px(8).gap(6).items_center().child(icon('clock',16,T.ink3))
+    .child(div().text_size(14).font_medium().text_color(T.ink3).child('最近'));
+  const collapsed = !view.query.trim() && view.collapsed.has(group.key);
+  const hovered = view.hoverProject === group.key || view.projectMenu === group.key;
+  if (view.renameKey === group.labelKey) return h_flex().h(32).px(6).gap(4).items_center()
+    .child(Input.new(view.renameInput).flex_1().min_w(0).h(28).px(6).bg(T.bg).border_1().border_color(T.blue).rounded(R.sm).text_size(F.sm).text_color(T.ink))
+    .child(linkBtn(`rename-${group.key}`, '保存', () => view.finishRename(), T.blue));
   return h_flex()
     .id(`cip-project-${group.key}`)
     .tab_index(tabIndex(`cip-project-${group.key}`))
@@ -146,17 +133,27 @@ function groupRow(view, group, cx) {
     .cursor_pointer()
     .hover((s) => s.bg(T.hover))
     .on_click((_e, c) => view.toggleGroup(group.key, c))
+    .on_hover(over => { view.hoverProject = over ? group.key : null; view.changed(); })
     .focus((el) => el.border_2().border_color(T.blue))
     .on_key_down((e, c) => { if (isActivationKey(e)) { view.toggleGroup(group.key, c); c.stop_propagation(); } })
-    .child(icon(collapsed ? "chevron-right" : "chevron-down", 12, T.caption))
-    .child(icon(group.icon || "folder", 14, T.ink3))
-    .child(div().flex_1().min_w(0).whitespace_nowrap().truncate().text_size(F.sm).line_height(`${F.smLh}px`).font_medium().text_color(T.ink).child(String(group.name || "未命名项目")))
-    .when(group.pinnedCount > 0, (el) =>
-      el
-        .child(icon("star", 11, T.amber))
-        .child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.caption).child(String(group.pinnedCount))),
-    )
-    .child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.caption).child(String(group.sessions.length)));
+    .child(icon(collapsed ? 'folder' : 'folder-open', 16, group.workspaceId && view.selected?.workspaceId === group.workspaceId ? T.blue : T.ink3))
+    .when(group.available === false, el => el.child(div().tooltip('目录不可用，请重新选择目录').child(icon('alert',14,T.amber))))
+    .when(group.pinned, el => el.child(icon('star',12,T.amber)))
+    .child(div().flex_1().min_w(0).truncate().text_size(14).line_height('20px').font_medium().text_color(T.ink).child(group.alias ? `${group.name} · ${group.alias}` : group.name))
+    .when(hovered, el => el.child(popover(`group-actions-${group.key}`, 'top_right', view.projectMenu === group.key,
+      (open, c) => { c.stop_propagation(); view.projectMenu = open ? group.key : null; view.changed(); },
+      iconBtn(`group-actions-trigger-${group.key}`, 'more', null, { size:14, box:24, tip:'项目操作' }),
+      menuShell(150).children([
+        menuItem(`pin-project-${group.key}`, group.pinned ? '取消收藏项目' : '收藏项目', false, c => {
+          c.stop_propagation(); view.editProject('update', group.id, { pinned: !group.pinned });
+        }),
+        menuItem(`rename-project-${group.key}`, '重命名项目', false, c => { c.stop_propagation(); view.beginProjectRename(group); }),
+        menuItem(`rebind-${group.key}`, '重新选择目录', false, c => { c.stop_propagation(); c.spawn(() => view.editProject('rebind',group.id)); }),
+        menuItem(`remove-${group.key}`, '移除项目', false, c => { c.stop_propagation(); view.editProject('remove', group.id); }, { danger:true }),
+      ]))))
+    .when(group.available !== false && hovered, el => el.child(iconBtn(`new-in-${group.key}`, 'plus', c => {
+      c.stop_propagation(); view.newSession(group.workspaceId, c);
+    }, { size: 15, box: 24, tip: '在此项目新建会话' })));
 }
 
 /** Session title as the sidebar shows it: no "files mentioned" filler or markdown noise. */
@@ -198,18 +195,23 @@ function sessionRow(view, session, cx) {
   const summary = view.summaries && view.summaries[key];
   const waitingAsk = Boolean(view.asksByKey && (view.asksByKey[key] || []).length) || Boolean(summary && summary.asks > 0);
   const phase = summary && summary.phase ? summary.phase : null;
-  const hovered = view.hoverSession === key;
+  const hovered = view.hoverSession === key || view.sessionMenuKey === key;
+  const pinned = view.isPinned(session);
+  if (view.renameKey === key && !view.headerRename) return h_flex().h(32).px(6).gap(4).items_center()
+    .child(Input.new(view.renameInput).flex_1().min_w(0).h(28).px(6).bg(T.bg).border_1().border_color(T.blue).rounded(R.sm).text_size(F.sm).text_color(T.ink))
+    .child(linkBtn(`rename-${key}`, "保存", () => view.finishRename(), T.blue));
   let statusNode = null;
   if (waitingAsk) statusNode = dot(T.amber, 6);
   else if (phase === "working" || view.live[key] === "working") statusNode = spinner(11, T.blue);
-  else if (summary && summary.unread) statusNode = dot(T.blue, 6);
   else if (phase === "error" || view.live[key] === "error") statusNode = dot(T.red, 6);
+  else if (view.isUnread(session)) statusNode = dot(T.blue, 6);
   const time = relativeTime(session.updatedAt);
   return h_flex()
     .id(`cip-session-${session.provider}-${session.id}`)
+    .tooltip([view.sessionTitle(session), `${session.provider} · ${session.projectName}`].join("\n"))
     .tab_index(tabIndex(`cip-session-${session.provider}-${session.id}`))
     .h(32)
-    .pl(26)
+    .pl(22)
     .pr(8)
     .gap(6)
     .items_center()
@@ -224,27 +226,36 @@ function sessionRow(view, session, cx) {
       view.setHoverSession(over ? key : null, c);
       view.schedulePrefetch(session, over);
     })
-    .when(session.pinned, (el) => el.child(icon("star", 11, T.amber)))
-    .when(Boolean(statusNode), (el) => el.child(div().w(14).items_center().justify_center().child(statusNode)))
-    .when(!statusNode, (el) => el.child(div().w(0)))
+    .child(icon(`providers/${session.provider}`, 14, selected ? T.ink2 : T.caption))
+    .when(pinned, (el) => el.child(icon("star", 11, T.amber)))
     .child(
       div()
         .flex_1()
         .min_w(0)
         .whitespace_nowrap()
         .truncate()
-        .text_size(F.sm)
-        .line_height(`${F.smLh}px`)
-        .text_color(selected ? T.ink : T.ink2)
-        .child(cleanTitle(session.title)),
+        .text_size(14)
+        .line_height('20px')
+        .when(selected, el => el.font_medium())
+        .text_color(selected || view.isUnread(session) ? T.ink : T.ink2)
+        .child(cleanTitle(view.sessionTitle(session))),
     )
     .child(
       h_flex()
-        .w(64)
+        .w(42)
         .justify_end()
         .items_center()
-        .when(hovered, (el) => el.child(icon("more", 13, T.ink3)))
-        .when(!hovered && Boolean(time), (el) => el.child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.caption).child(time))),
+        .when(hovered, (el) => el.child(popover(`row-menu-${key}`, "top_right", view.sessionMenuKey === key,
+          (open, c) => { c.stop_propagation(); view.sessionMenuKey = open ? key : null; view.changed(); },
+          h_flex().id(`row-trigger-${key}`).size(24).items_center().justify_center().rounded(R.sm).tooltip("对话操作").child(icon("more", 15, T.ink3)),
+          menuShell(136).children([
+            menuItem(`pin-${key}`, pinned ? "取消收藏" : "收藏", false, c => { c.stop_propagation(); view.togglePinned(session); }),
+            menuItem(`rename-row-${key}`, "重命名", false, c => { c.stop_propagation(); view.beginRename(session); }),
+            menuItem(`read-${key}`, view.isUnread(session) ? '标记已读' : '标记未读', false, c => { c.stop_propagation(); view.toggleUnread(session); }),
+            ...(view.canArchive(session) ? [menuItem(`archive-${key}`, view.archivedOnly ? '恢复会话' : '归档', false, c => { c.stop_propagation(); view.toggleArchive(session); })] : []),
+          ]))))
+        .when(!hovered && Boolean(statusNode), el => el.child(statusNode))
+        .when(!hovered && !statusNode && Boolean(time), (el) => el.child(div().text_size(11).line_height('16px').text_color(T.caption).child(time))),
     );
 }
 
@@ -271,12 +282,14 @@ export function timeGroups(view) {
     const waiting =
       Boolean(view.asksByKey && (view.asksByKey[key] || []).length) ||
       Boolean(view.summaries && view.summaries[key] && view.summaries[key].asks > 0);
-    if (waiting) attention.push(session);
-    if (session.pinned) {
+    if (waiting) {
+      attention.push(session);
+      continue;
+    }
+    if (view.isPinned(session)) {
       pinned.push(session);
       continue;
     }
-    if (attention.includes(session)) continue;
     const at = Number(session.updatedAt) || 0;
     if (at >= todayStart) today.push(session);
     else if (at >= yesterdayStart) yesterday.push(session);
@@ -293,22 +306,27 @@ export function timeGroups(view) {
   return groups;
 }
 
-function sidebarRows(view) {
+export function sidebarRows(view) {
   const rows = [];
-  const groups = view.sidebarMode === "project" ? view.groups() : timeGroups(view);
+  const groups = view.groups();
+  const searching = Boolean(view.query.trim());
   for (const group of groups) {
-    rows.push({ id: `g:${group.key}`, kind: "sidegroup", group });
-    if (view.collapsed.has(group.key)) continue;
-    for (const session of group.sessions) {
+    rows.push({ id: `g:${group.key}`, kind: "sidegroup", group, spaced: rows.length > 0 });
+    if (!searching && view.collapsed.has(group.key)) continue;
+    const limit = group.recent || searching ? group.sessions.length : view.projectLimits[group.key] || 10;
+    for (const session of group.sessions.slice(0, limit)) {
       const key = sessionLiveKey(session.provider, session.id, session.machine || view.activeMachine);
       rows.push({ id: `s:${key}`, kind: "sidesession", session });
     }
+    if (limit < group.sessions.length) rows.push({ id:`more:${group.key}`, kind:'sidemore', group });
   }
   return rows;
 }
 
 function renderSidebarRow(view, row, cx) {
-  return row.kind === "sidegroup" ? groupRow(view, row.group, cx) : sessionRow(view, row.session, cx);
+  if (row.kind === 'sidemore') return h_flex().h(30).pl(34).items_center().child(linkBtn(row.id, '加载更多', () => view.moreSessions(row.group.key), T.ink3));
+  if (row.kind !== 'sidegroup') return sessionRow(view, row.session, cx);
+  return row.spaced ? div().pt(8).child(groupRow(view, row.group, cx)) : groupRow(view, row.group, cx);
 }
 
 function listArea(view, cx) {
@@ -371,7 +389,7 @@ export function renderSidebar(view, cx) {
   return v_flex()
     .id("cip-sidebar")
     .relative()
-    .w(Math.max(220, Math.min(400, Number(view.sidebarWidth) || 272)))
+    .w(Math.max(220, Math.min(400, Number(view.sidebarWidth) || 264)))
     .h_full()
     .min_h(0)
     .bg(T.sidebar)
@@ -380,8 +398,11 @@ export function renderSidebar(view, cx) {
     .on_window_mouse_move((e, c) => view.sidebarDragMove(e, c))
     .on_window_mouse_up("left", (_e, c) => view.sidebarDragEnd(c))
     .child(topRow(view, cx))
-    .child(agentSeg(view))
-    .child(searchRow(view))
+    .child(newChat(view))
+    .child(workspaceHeader(view))
+    .when(Boolean(view.projectError), el => el.child(h_flex().px(14).items_center().child(div().flex_1().text_size(F.cap).text_color(T.red).child(view.projectError))
+      .child(iconBtn('dismiss-project-error','x', () => { view.projectError = null; view.changed(); }, { size:12 }))))
+    .when(view.sidebarSearch, el => el.child(searchRow(view)))
     .child(listArea(view, cx))
     .when(view.state === "error", (el) => el.child(errorBar(view, cx)))
     .child(

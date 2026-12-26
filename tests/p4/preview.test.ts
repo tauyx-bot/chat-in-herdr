@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { previewCursor } from "../../packages/history/src/preview.js";
+import { readInlineImage } from '../../packages/history/src/inline-images.js';
 import { parseCatalog } from "../../packages/runtime/src/catalog.js";
 import {
   readCodexHistory,
@@ -18,6 +19,31 @@ import {
 async function removeDir(path: string): Promise<void> {
   await rm(path, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }
+
+test('local image history uses references, preserves image-only rows and never follows links', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'cih-inline-'));
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  try {
+    for (const provider of ['codex','pi'] as const) {
+      const path = join(home, `${provider}.jsonl`);
+      const session: HistorySession = { id:provider, provider, path, title:'mock', cwd:null, updatedAt:0, pinned:false, projectKey:'p',projectName:'p',projectRank:0,threadRank:null };
+      const image = provider === 'pi' ? { type:'image', data:png, mimeType:'image/png' } : { type:'input_image', image_url:`data:image/png;base64,${png}` };
+      const code = '```ts\n' + 'const value = "测试";\n'.repeat(1000) + '// end\n```';
+      const messages = [
+        {role:'user', content:[image]},
+        {role:'user', content:[image,{type:'text',text:'比较'},image,{type:'input_image',image_url:'https://example.invalid/secret.png'}]},
+        {role:'assistant',content:[{type:'text',text:code}]},
+      ];
+      await writeFile(path, messages.map(m => JSON.stringify(provider === 'pi' ? {type:'message',message:m} : {type:'response_item',payload:{type:'message', ...m}})).join('\n'));
+      const rows = readSessionPreview(session, 120, home);
+      assert.equal(rows.length,3); assert.equal(rows[0]?.images,1);
+      assert.equal(rows[1]?.images,3); assert.equal(rows[1]?.text,'比较'); assert.equal(rows[1]?.imageRefs?.[2],null);
+      assert.equal(readInlineImage(rows[0]!.imageRefs![0]!)?.bytes.toString('base64'),png);
+      assert.doesNotMatch(JSON.stringify(rows),/iVBOR|secret\.png/);
+      assert.equal(rows[2]?.text,code);
+    }
+  } finally { await removeDir(home); }
+});
 
 test("Codex rollout preview maps user, assistant, thinking and tool records", async () => {
   const home = await mkdtemp(join(tmpdir(), "cip-preview-"));
@@ -85,6 +111,40 @@ test("Cursor CLI pages the right database and only shows user queries", async ()
     const last = previewCursor(session, 1, home);
     assert.equal(last[0]?.text, "world");
     assert.deepEqual(previewCursor(session, 10, home, last[0]!.id).map(x => x.text), ["hello"]);
+  } finally { await removeDir(home); }
+});
+
+test("Cursor history keeps thoughts and tools apart from answers, and pages without gaps", async () => {
+  const home = await mkdtemp(join(tmpdir(), "cursor-steps-"));
+  try {
+    const dir = join(home, ".cursor", "chats", "workspace", "session");
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "meta.json"), JSON.stringify({ cwd: home, title: "CLI" }));
+    const db = new DatabaseSync(join(dir, "store.db"));
+    db.exec("CREATE TABLE blobs (data BLOB)");
+    const insert = db.prepare("INSERT INTO blobs VALUES (?)");
+    const call = (toolCallId: string, toolName: string, args: object) => ({ type: "tool-call", toolCallId, toolName, args });
+    const result = (toolCallId: string, toolName: string, text: string) => ({ role: "tool", content: [{ type: "tool-result", toolCallId, toolName, result: text }] });
+    for (const row of [
+      { role: "user", content: [{ type: "text", text: "<user_query>\nfix it\n</user_query>" }] },
+      { role: "assistant", content: [{ type: "reasoning", text: "let me look" }, { type: "text", text: "先看看" }, call("toolu_1", "Shell", { command: "npm test" }), call("toolu_2", "Read", { path: "a.txt" })] },
+      result("toolu_1", "Shell", "Exit code: 1\n\nboom"),
+      result("toolu_2", "Read", "Exit code: 3 is only text here"),
+      { role: "assistant", content: [{ type: "text", text: "好了" }] },
+    ]) insert.run(Buffer.from(JSON.stringify(row)));
+    db.close();
+    const session = readCursorHistory(home)[0]!;
+    const all = previewCursor(session, 50, home);
+    assert.deepEqual(all.map((item) => item.kind), ["user", "thinking", "assistant", "tool", "tool", "assistant"]);
+    assert.deepEqual([all[3]!.id, all[3]!.category, all[3]!.detail, all[3]!.text, all[3]!.status, all[3]!.exitCode], ["toolu_1", "command", "npm test", "npm test", "error", 1]);
+    assert.deepEqual([all[4]!.status, all[4]!.output], ["completed", "Exit code: 3 is only text here"]);
+    const paged: string[] = [];
+    for (let before = ""; ; before = paged[0]!) {
+      const page = previewCursor(session, 1, home, before);
+      if (!page.length) break;
+      paged.unshift(page[0]!.id);
+    }
+    assert.deepEqual(paged, all.map((item) => item.id));
   } finally { await removeDir(home); }
 });
 

@@ -5,6 +5,16 @@
 Herdr 桌面里的原生聊天页：左边选机器、Agent、会话，右边看历史、发消息、审批。后面接官方的 Codex、Pi、Cursor。
 产品目标和取舍见 `plan.md`。它是最初的计划，和代码不一致时以代码为准（例如里面写的 WebSocket 已换成 TCP）。
 
+## 研发与协作规范
+
+本轮目标、分工、操作剧本、验收矩阵与实测记录见 [DSH 对齐计划](DSH-ALIGNMENT.md)。此处只维护长期规则。
+
+- 主 Agent 负责调度、修改产品与正式测试代码、复现和最终验收。设计、测试两个协作者独立工作、复用上下文，只读产品；测试可在隔离目录实验。设计给参考源码位置、具体行为和验收条件，测试给可复现步骤、种子和证据。
+- 只改本仓库。DSH Web 仅作交互参考；Desktop 只读源码，不启动。仅复用 Herdr 已提供的 Agent 能力，不能为 DSH 单独接协议、SDK、进程、会话存储或模拟终端。
+- 全程禁止 Computer Use、系统键鼠和坐标点击。用已有脚本驱动隔离宿主、检查渲染状态及截图。不要操作或截图用户窗口。
+- 验收只跑短时、确定性的模拟测试，不读用户历史、不启动真实 Agent、不请求模型、不做长时间负载。宿主用 `live.mjs --mock`，具体入口见执行手册。
+- 区分模拟、源码推断、宿主实测和真实模型证据。记录未验证、失败及阻塞项，不能用模拟通过替代真实验收。每次修复补可重复回归。
+
 ## 底线
 
 - **别碰用户正在用的东西。** 开发时用隔离窗口（见"测 UI"）。不要在用户的真实会话里发测试消息，不要重启 herdr-core。
@@ -46,7 +56,8 @@ herdr-core ── 本机 Agent / 远端机器上的 Agent
 npm run build                                # 类型检查、编译到 dist/、生成 buildId
 node --test "dist/tests/**/*.test.js"        # 全部测试；跑的是 dist，先 build
 herdr-app check mods/chat-in-herdr           # mod 能否加载
-node scripts/dev/live.mjs                    # 隔离窗口：性能基准 + 截图
+npm run test:acceptance                      # 短时模拟回归，不接用户会话
+npm run test:visual                          # 隔离窗口，浅色模拟截图
 npm run install:local                        # 备份后装进用户的 Herdr
 npm run rollback:local                       # 退回最近一次备份
 ```
@@ -79,13 +90,13 @@ npm run rollback:local                       # 退回最近一次备份
 
 ```powershell
 npm run build
-node scripts/dev/live.mjs --out before
+node scripts/dev/live.mjs scripts/dev/day-perf.js --mock --out before
 # 改代码
 npm run build
-node scripts/dev/live.mjs --out after
+node scripts/dev/live.mjs scripts/dev/day-perf.js --mock --out after
 ```
 
-结果在 `dist/live/<名字>.txt` 和 `.png`。它用真实历史，覆盖连续和并发请求、首次打开、再次打开、流式输出。怎么看：
+结果在 `dist/live/<名字>.txt` 和 `.png`。`day-perf.js` 使用模拟历史，统计到面板重绘的延迟。下列是原有 `bench.js` 指标的说明，不是本轮的测试入口：
 
 - `shown`：从操作到画出来。再次打开多在 15–30 ms，偶尔到 40 ms。
 - `panelRenders`：右侧重画了几次。一次操作超过 3–4 次，说明有多余的 `changed()`。流式测试绕过了 Runtime 的合并，每条增量画一次是正常的。长回答用 `long-stream.js`，它看界面线程最长被占住多久。
@@ -120,19 +131,17 @@ export default async (view, { wait, until, log }) => {
 ```
 
 ```powershell
-node scripts/dev/live.mjs $env:TEMP\ui.js --out menu         # 截图到 dist/live/menu.png
-node scripts/dev/live.mjs $env:TEMP\ui.js --out menu --keep  # 窗口留着，可以手动点
-node scripts/dev/live.mjs $env:TEMP\ui.js --out menu --dark  # 用 Herdr 的深色主题；只设 view.appearance 时表格、引用仍是浅色
+node scripts/dev/live.mjs $env:TEMP\ui.js --mock --out menu  # 截图到 dist/live/menu.png
 ```
 
 - **一定要打开图片看**，脚本没报错不等于画对了。检查对齐、截断、溢出、遮挡、空白。
 - 难复现的状态直接造数据：用 drive 的 `patch([...ops])` 模拟 Runtime 的推送（消息、审批、队列、计划都行，格式见 `packages/protocol` 的 `session.patch`）。这样不用启动真实 Agent，也不花模型额度。不要直接写 `view.items`、`view.ask`、`view.plan`，它们由会话状态推出来，下一次更新就被盖掉。
 - 一个脚本看多个状态：中途调 `await shot("名字")`，图在 `dist/live/<out>-<名字>.png`。`killRuntime()` 结束隔离的 Runtime，用来测重连。
-- 每次改 UI 至少看：空状态、加载中、出错、很长的内容、中文和代码混排、菜单打开、窄窗口。
+- UI 验收聚焦日常桌面浅色窗口：写消息、读长回复和代码、审批、停止、排队、切换任务和恢复输入。只跑短时模拟，不做窄窗口专项。
 - 改 mod 不用重新 build，直接再跑一次；改 `packages/` 才要 build。
-- 看已安装的版本用 `herdr-app shot x.png`，它截的是 Herdr 当前画面，被挡住也能截。
+- 截图仅使用隔离窗口的 `shot`；不要把用户当前画面带入验收。
 
-隔离窗口的原理：`live.mjs` 用临时的 `HERDR_APP_HOME`、单独的状态目录和单独的 Runtime，mod 改名为 `cih-live`，跑完全部删除。但它**连的是同一个 herdr-core**，所以发送消息、启动 Agent 仍然是真的，drive 脚本里不要做。
+隔离窗口的原理：`live.mjs` 用临时的 `HERDR_APP_HOME`，mod 改名为 `cih-live`，结束后清理。`--mock` 在启动前接入模拟请求处理器，不启动 Runtime。旧版非模拟入口会连接同一个 herdr-core，本轮不要用。
 
 ## 写 mod 时的坑
 

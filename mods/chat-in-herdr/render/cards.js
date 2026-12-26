@@ -2,29 +2,37 @@
 // the agent's plan steps and the goal panel.
 import { div } from "gpui-kit";
 import { h_flex, v_flex, Input } from "gpui-base";
-import { T, F, R, COLUMN, monoFont } from "./tokens.js";
-import { icon, primaryBtn, softBtn, linkBtn, spinner, menuShell, menuItem, popover, tabIndex, isActivationKey } from "./ui.js";
+import { T, F, R, columns, monoFont } from "./tokens.js";
+import { icon, iconBtn, primaryBtn, softBtn, linkBtn, spinner, menuShell, menuItem, popover, tabIndex, isActivationKey } from "./ui.js";
 import { prose } from "./markdown.js";
 import { diffLines, diffStat } from "./diff.js";
 
 const FILES_SHOWN = 12;
 const LINES_SHOWN = 160;
 
-function detailBox(id, text) {
+function detailBox(view, id, text) {
+  const width = columns(view).dock;
+  const maxUnits = Math.max(16, Math.floor((width - 116) / (F.code * 0.68)));
+  const rows = [];
+  for (const line of String(text).replace(/\r\n?/g, '\n').split('\n')) {
+    let part = '', units = 0;
+    for (const char of line) {
+      const n = char === '\t' ? 4 : char.codePointAt(0) > 255 ? 2 : 1;
+      if (units + n > maxUnits) { rows.push(part); part = ''; units = 0; }
+      part += char;
+      units += n;
+    }
+    rows.push(part || ' ');
+  }
   return div()
+    .id(id)
     .w_full()
     .min_w(0)
     .max_h(220)
     .overflow_y_scrollbar()
-    .rounded(R.sm)
-    .bg(T.block)
-    .border_1()
-    .border_color(T.line1)
-    .px(4)
-    .py(4)
-    .text_size(F.code)
-    .line_height(`${F.codeLh}px`)
-    .child(prose(id, "```\n" + String(text) + "\n```"));
+    .rounded(R.sm).bg(T.block).px(10).py(8)
+    .child(v_flex().w_full().min_w(0).children(rows.map(row => div().font_family(monoFont()).text_color(T.ink)
+      .text_size(F.code).line_height(`${F.codeLh}px`).child(row))));
 }
 
 function diffBox(view, id, change) {
@@ -33,6 +41,7 @@ function diffBox(view, id, change) {
   const width = Math.max(3, ...lines.map((line) => String(line.no ?? "").length));
   return v_flex().w_full().min_w(0).rounded(R.sm).bg(T.block).border_1().border_color(T.line1).max_h(320).overflow_y_scrollbar()
     .children(lines.map(({ no, sign, text }) => div().h(F.codeLh).flex_none().px(10).whitespace_nowrap().font_family(monoFont()).text_size(F.code).line_height(`${F.codeLh}px`)
+      .bg(sign === '+' ? T.added : sign === '-' ? T.removed : T.block)
       .text_color(sign === "+" ? T.green : sign === "-" ? T.red : sign === "@" ? T.caption : T.ink2)
       .child(`${String(no ?? "").padStart(width, " ")}  ${text || " "}`)))
     .when(all.length > lines.length, (el) => el.child(more(`more-${id}`, `还有 ${all.length - lines.length} 行，继续显示`, () => view.showMore(id, 400))));
@@ -108,6 +117,7 @@ function askHeader(view, ask, meta, cx) {
   return h_flex()
     .gap(8)
     .items_center()
+    .child(icon(ask.kind === 'permission' ? 'shield' : 'message', 16, ask.kind === 'permission' ? T.amber : T.ink3))
     .child(div().flex_1().min_w(0).text_size(F.body).line_height("22px").font_semibold().text_color(T.ink).child(String(ask.title || "需要你的确认")))
     .when(Boolean(meta), (el) => el.child(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.caption).child(meta)))
     .child(linkBtn("cip-ask-cancel", "取消", (c) => view.answerAsk({ cancelled: true }, c), T.ink3));
@@ -222,14 +232,18 @@ function choicesCard(view, ask, cx) {
     );
   }
   if (ask.command) {
-    nodes.push(div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink3).child("命令"));
-    nodes.push(detailBox(`ask-cmd-${ask.id}`, ask.command));
+    const id = `ask-cmd-${ask.id}`;
+    nodes.push(v_flex().w_full().min_w(0).child(h_flex().items_center()
+      .child(div().flex_1().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink3).child("命令"))
+      .child(iconBtn(`copy-${id}`, view.copied === id ? 'check' : 'copy', c => view.copyText(id, String(ask.command), c),
+        { tip: view.copied === id ? '已复制' : '复制完整命令', size: 14 })))
+      .child(detailBox(view, id, ask.command)));
   }
   if (ask.cwd) {
     nodes.push(
       h_flex().gap(6).items_center()
         .child(icon("folder", 13, T.ink3))
-        .child(div().flex_1().min_w(0).truncate().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink3).child(String(ask.cwd))),
+        .child(div().flex_1().min_w(0).truncate().tooltip(String(ask.cwd)).text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.ink3).child(String(ask.cwd))),
     );
   }
   if (Array.isArray(ask.changes) && ask.changes.length) {
@@ -297,15 +311,8 @@ function choicesCard(view, ask, cx) {
       view.changed();
     }, trigger, menu));
   }
-  const footer = [h_flex().gap(8).flex_wrap().items_center().when(Boolean(view.askBusy), (el) => el.opacity(0.5)).children(buttons)];
-  if (!blind && allows.some((choice) => choice.kind === "allow")) footer.push(keyHint(allows.find((choice) => choice.kind === "allow").label, denies[0]?.label));
-  return card([askHeader(view, ask, view.askListMeta(ask), cx), cardBody(view, "cip-ask-body", nodes), ...footer].filter(Boolean));
-}
-
-/** The keys only work on the card itself, so typing a message can't answer it. */
-function keyHint(yes, no) {
-  return div().text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.caption)
-    .child(`输入框为空时按 Enter 选中这张卡片；选中后 Enter = ${yes || "允许"}，Esc = ${no || "取消"}`);
+  const footer = h_flex().gap(8).flex_wrap().items_center().children(buttons);
+  return card([askHeader(view, ask, view.askListMeta(ask), cx), cardBody(view, "cip-ask-body", nodes), footer].filter(Boolean));
 }
 
 function simpleCard(view, ask, cx) {
@@ -324,7 +331,6 @@ function simpleCard(view, ask, cx) {
       h_flex().gap(8).child(primaryBtn("cip-ask-yes", "确认", (c) => view.answerAsk({ confirmed: true }, c))).child(
         softBtn("cip-ask-no", "取消", (c) => view.answerAsk({ confirmed: false }, c)),
       ),
-      keyHint("确认"),
     );
   } else if (ask.kind === "input" || ask.kind === "editor") {
     nodes.push(
@@ -348,6 +354,9 @@ function simpleCard(view, ask, cx) {
 
 function askCard(view, cx) {
   const ask = view.ask;
+  if (view.askBusy) return card([h_flex().h(30).gap(8).items_center()
+    .child(spinner(14, T.ink3))
+    .child(div().flex_1().min_w(0).truncate().text_size(F.sm).text_color(T.ink2).child(String(ask.title || '正在提交…')))]);
   const el = ask.questions?.length ? questionsCard(view, ask, cx) : ask.choices?.length ? choicesCard(view, ask, cx) : simpleCard(view, ask, cx);
   return el
     .id("cip-ask-card")
@@ -489,5 +498,5 @@ export function renderCards(view, cx) {
   return h_flex()
     .w_full()
     .justify_center()
-    .child(v_flex().w_full().max_w(COLUMN).px(24).pb(8).gap(8).children(kids));
+    .child(v_flex().w_full().max_w(columns(view).dock).pb(8).gap(8).children(kids));
 }

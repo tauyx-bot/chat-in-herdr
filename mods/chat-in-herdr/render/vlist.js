@@ -19,13 +19,18 @@
 import { div } from "gpui-kit";
 import { v_flex } from "gpui-base";
 
-const OVERSCAN = 400;
+let serial = 0;
 const EST = { user: 72, assistant: 140, block: 100, thinking: 34, tool: 40, notice: 30, process: 44, earlier: 34, error: 40, sidegroup: 32, sidesession: 30 };
 
 export class Timeline {
   // scale(): window pt per layout px, read when a size or a wheel event comes in.
   constructor(id, scale) {
-    this.id = id;
+    // Size notifications are keyed by element ID. Reusing it between sessions
+    // suppresses the first measurement when both viewports are the same size.
+    this.id = `${id}-${++serial}`;
+    this.generation = 0;
+    this.pending = false;
+    this.velocity = 0;
     this.scale = scale;
     this.heights = new Map();
     this.widths = new Map(); // row id → the width (layout px) its height was measured at
@@ -41,14 +46,35 @@ export class Timeline {
   }
 
   get viewH() {
-    return this.viewPt / this.scale();
+    const height = this.viewPt / this.scale();
+    return Number.isFinite(height) && height > 0 ? height : 0;
+  }
+
+  detach() {
+    this.generation++;
+    this.pending = false;
+    this.anchor = null;
+  }
+
+  invalidate(cx) {
+    if (this.pending) return;
+    this.pending = true;
+    const generation = this.generation;
+    cx.timer.after(0, c => {
+      if (generation !== this.generation) return;
+      this.pending = false;
+      c.notify();
+    });
   }
 
   h(r) {
-    return this.heights.get(r.id) ?? EST[r.kind] ?? 60;
+    const measured = this.heights.get(r.id);
+    return Number.isFinite(measured) && measured > 0 ? measured : EST[r.kind] ?? 60;
   }
 
   scrollBy(dy) {
+    if (!Number.isFinite(dy)) return;
+    this.velocity = dy;
     if (this.sticky && dy > 0) {
       this.sticky = false;
       this.top = Math.max(0, this.total - this.viewH);
@@ -93,7 +119,10 @@ export class Timeline {
   // there before did: the estimated height of the new rows in front of it.
   prepended() {
     if (this.sticky) return;
-    this.anchor = { rows: this.shown.map((id) => ({ id, dy: (this.offsets.get(id) ?? 0) - this.top })), laid: this.laid };
+    const rows = this.rowsAt().filter(r => r.id !== 'history-loading');
+    const visible = rows.findIndex(r => r.y >= 0 && r.y < this.viewH);
+    if (visible > 0) rows.unshift(...rows.splice(visible, 1));
+    this.anchor = { rows: rows.map(({id,y}) => ({id,dy:y})), laid:this.laid };
   }
 
   // The view's top after a prepend, laid out at `offs` now (null: leave it).
@@ -111,6 +140,14 @@ export class Timeline {
   // items: the rows (rows.js); row(r): its element; onNearTop(): page older
   // items; thumb: the scrollbar's color (drawn at the pane's edge while scrolled up).
   view(items, row, { onNearTop, thumb } = {}) {
+    const generation = this.generation;
+    if (!Number.isFinite(this.top)) this.top = 0;
+    const height = this.viewH;
+    const margin = Math.max(400, height * 0.85);
+    const ahead = Math.min(height, Math.abs(this.velocity));
+    const above = margin + (this.velocity > 0 ? ahead : 0);
+    const below = margin + (this.velocity < 0 ? ahead : 0);
+    this.velocity = 0;
     let total = 0;
     const offs = new Array(items.length);
     for (let i = 0; i < items.length; i++) {
@@ -129,32 +166,38 @@ export class Timeline {
     if (this.sticky || total <= this.viewH) {
       let used = 0;
       let i = items.length - 1;
-      while (i >= 0 && used < this.viewH + OVERSCAN) used += this.h(items[i--]);
+      while (i >= 0 && (used < height + above || items.length - 1 - i < 8)) used += this.h(items[i--]);
       for (let k = i + 1; k < items.length; k++) rows.push(k);
       this.top = Math.max(0, total - this.viewH);
       place = (e) => (total <= this.viewH ? e.top(0) : e.bottom(0));
     } else {
       this.top = Math.max(0, Math.min(this.top, total - this.viewH));
-      let i = 0;
-      while (i < items.length && offs[i] + this.h(items[i]) < this.top - OVERSCAN) i++;
+      let i = 0, end = items.length;
+      while (i < end) {
+        const mid = (i + end) >>> 1;
+        if (offs[mid] + this.h(items[mid]) < this.top - above) i = mid + 1;
+        else end = mid;
+      }
       const first = i < items.length ? offs[i] : 0;
-      while (i < items.length && offs[i] < this.top + this.viewH + OVERSCAN) rows.push(i++);
+      while (i < items.length && (offs[i] < this.top + height + below || rows.length < 8)) rows.push(i++);
       place = (e) => e.top(first - this.top);
     }
     this.offsets = new Map(rows.map((i) => [items[i].id, offs[i]]));
     this.shown = rows.map((i) => items[i].id);
-    if (this.top < 300 && onNearTop && !this.sticky) onNearTop();
-    else if (this.sticky && total < this.viewH && onNearTop) onNearTop();
-    const measured = (it) => div().id(`row-${it.id}`).w_full()
+    if (this.viewH > 0 && onNearTop && (total <= this.viewH || (!this.sticky && this.top < 300))) onNearTop(false);
+    const measured = (it) => div().id(`${this.id}-row-${it.id}`).w_full().flex_none()
       .child(row(it)).on_size_change((s, cx) => {
+      if (generation !== this.generation || !this.offsets.has(it.id)) return;
       const h = s.height / this.scale();
       const w = s.width / this.scale();
+      if (!Number.isFinite(h) || !Number.isFinite(w) || h <= 0 || w <= 0) return;
       const old = this.heights.get(it.id);
       const rewrapped = Math.abs((this.widths.get(it.id) ?? w) - w) >= 0.5; // the pane's width or the zoom changed
       this.widths.set(it.id, w);
       if (old !== undefined && Math.abs(old - h) < 0.01) return;
       const was = this.h(it); // the height it was laid out with: its last measure, else the estimate
       this.heights.set(it.id, h);
+      this.total += h - was;
       this.heightsSeen?.add(it.id, Math.round(h));
       // The rows after it move by as much, so their offsets (a prepend's anchor) do too.
       const off = this.offsets.get(it.id);
@@ -170,19 +213,21 @@ export class Timeline {
         const keepsBottom = straddles && (h < was || rewrapped || old === undefined);
         if (!this.sticky && (entirelyAbove || keepsBottom)) this.top += h - was;
       }
-      // Sticky, a known row growing needs no redraw: it's pinned to the bottom.
-      if (!this.sticky || old === undefined) cx.timer.after(0, c => c.notify());
+      // A known row shrinking also uncovers space, even when pinned to bottom.
+      if (!this.sticky || old === undefined || h < was || this.total <= this.viewH) this.invalidate(cx);
     });
     return div().id(this.id).relative().flex_1().min_h(0).w_full().overflow_hidden()
       .on_size_change((s, cx) => {
-        if (s.height === this.viewPt) return;
+        if (generation !== this.generation || !Number.isFinite(s.height) || s.height <= 0 || s.height === this.viewPt) return;
         this.viewPt = s.height;
-        cx.timer.after(0, c => c.notify());
+        this.invalidate(cx);
       })
       .on_scroll_wheel((e, cx) => {
+        if (generation !== this.generation) return;
         const before = [this.top, this.sticky];
         const dy = e.delta_lines?.y ? e.delta_lines.y * 32 : e.delta.y / this.scale();
         this.scrollBy(dy);
+        if (dy > 0 && this.top < 300) onNearTop?.(true);
         if (before[0] !== this.top || before[1] !== this.sticky) cx.notify();
       })
       .child(place(v_flex().absolute().left(0).right(0)).children(rows.map((i) => measured(items[i]))))

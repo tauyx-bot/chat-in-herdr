@@ -11,6 +11,8 @@ import { stageRemoteAttachment } from "../../packages/runtime/src/attachments.js
 import { startRuntime, type RuntimeServer } from "../../packages/runtime/src/server.js";
 import type { OpenAgentRequest } from "../../packages/runtime/src/sessions.js";
 import { HistoryStore } from "../../packages/storage/src/history-store.js";
+import { workspaceId } from '../../packages/runtime/src/workspace.js';
+import { projectRequest } from '../../packages/runtime/src/workspace.js';
 
 class FakeAgent implements AgentAdapter {
   readonly provider = "codex" as const;
@@ -120,8 +122,9 @@ interface World {
 async function world(body: (w: World) => Promise<void>): Promise<void> {
   const stateDir = await mkdtemp(join(tmpdir(), "cih-sessions-"));
   const store = new HistoryStore(stateDir);
+  store.setMeta(`synced:${machine}`, '1');
   store.replaceProfile(machine, provider, [
-    { id: sessionId, provider, title: "One", cwd: "/work", updatedAt: 1, pinned: false, projectKey: "p", projectName: "p", projectRank: 0, threadRank: null },
+    { id: sessionId, provider, title: "One", cwd: "/work", updatedAt: 1, pinned: false, projectKey: "dir:/work", projectName: "p", projectRank: 0, threadRank: null },
   ]);
   store.close();
   const agents: FakeAgent[] = [];
@@ -147,6 +150,86 @@ async function world(body: (w: World) => Promise<void>): Promise<void> {
     await rm(stateDir, { recursive: true, force: true });
   }
 }
+
+test('manual projects persist independently of history and support empty directories and rebind', async () => {
+  const root = await mkdtemp(join(tmpdir(),'cih-project-'));
+  const cwd = await mkdtemp(join(root,'empty-'));
+  let store = new HistoryStore(root);
+  try {
+    const add = await projectRequest(store,'project.add',{cwd});
+    const projectId = add.projectId;
+    assert.equal((await projectRequest(store,'project.add',{cwd:cwd+'/' })).projectId, projectId);
+    await projectRequest(store,'project.update',{projectId, name:'项目甲',pinned:true,collapsed:true});
+    store.close(); store = new HistoryStore(root);
+    const result = await projectRequest(store,'project.list',{});
+    assert.equal(result.projects.length,1); assert.equal(result.projects[0]!.collapsed,true);
+    await rm(cwd,{recursive:true});
+    assert.equal((await projectRequest(store,'project.list',{})).projects[0]!.available,false);
+    const edited = await projectRequest(store,'project.update',{projectId,cwd:root});
+    assert.equal(edited.projects[0]!.workspaceId,workspaceId('local',root));
+    assert.equal(edited.projects[0]!.name,'项目甲'); assert.equal(edited.projects[0]!.pinned,true);
+    assert.equal((await projectRequest(store,'project.remove',{projectId})).projects.length,0);
+    await assert.rejects(projectRequest(store,'project.add',{machine:'remote',cwd:root}));
+  } finally { store.close(); await rm(root,{recursive:true,force:true}); }
+});
+
+test('registered project with no history resolves at first send; removal never deletes history',()=>
+  world(async ({client,launches}) => {
+    const cwd = await mkdtemp(join(tmpdir(),'cih-empty-'));
+    try {
+      const {projectId,projects} = await client.request('project.add',{cwd});
+      const args = {machine:'local', provider:'pi', projectId,workspaceId:projects[0].workspaceId};
+      await client.request('session.new',args);
+      assert.equal(launches[0]?.cwd,cwd);
+      await client.request('project.remove',{projectId});
+      await assert.rejects(client.request('session.new',args));
+      assert.equal((await client.request('history.list',{machine,cached:true})).sessions.length,1);
+    } finally { await rm(cwd,{recursive:true,force:true}); }
+  }));
+
+test('workspace identity follows local Windows and remote POSIX path semantics', () => {
+  assert.equal(workspaceId('local', 'C:/Work/Server/.'), workspaceId('local', 'c:\\work\\server\\'));
+  assert.notEqual(workspaceId('box', '/work/App'), workspaceId('box', '/work/app'));
+  assert.notEqual(workspaceId('box', '/work/App'), workspaceId('box', '/other/App'));
+  assert.notEqual(workspaceId('box', '/work/App'), workspaceId('other', '/work/App'));
+  assert.equal(workspaceId('box', 'unknown'), undefined);
+});
+
+test('workspace selection is passive, scoped, and resolved across providers at first send', () =>
+  world(async ({ client, launches }) => {
+    const id = workspaceId(machine, '/work');
+    const listed = await client.request('history.list', { machine, cached: true });
+    assert.equal(listed.sessions[0].workspaceId, id);
+    assert.equal(listed.sessions[0].projectKey, listed.projects[0].key);
+    assert.equal(JSON.stringify(listed).includes('/work'), false);
+    const choice = { workspaceId: id };
+    assert.equal((await client.request('workspace.agent', choice)).provider, 'codex');
+    await client.request('workspace.agent', { ...choice, provider: 'pi' });
+    assert.equal((await client.request('workspace.agent', choice)).provider, 'pi');
+    assert.equal((await client.request('workspace.agent', { workspaceId: workspaceId('box', '/Work') })).provider, 'codex');
+    await assert.rejects(client.request('session.new', { machine, provider: 'pi', workspaceId: id, cwd: '/other' }));
+    await assert.rejects(client.request('session.new', { machine, provider: 'pi', workspaceId: workspaceId('box', '/gone') }));
+    assert.equal(launches.length, 0);
+    const result = await client.request('session.new', { machine, provider: 'pi', workspaceId: id });
+    assert.equal(result.workspaceId, id);
+    assert.equal(launches[0]?.cwd, '/work'); assert.equal(launches[0]?.provider, 'pi');
+  }));
+
+test("separate clients merge title and pin changes without replacing other rows", () =>
+  world(async ({ client, server }) => {
+    const second = await Client.open(server);
+    try {
+      await Promise.all([
+        client.request("session.label", { machine, key, pinned: true }),
+        second.request("session.label", { machine, key, title: "设计复审" }),
+        second.request("session.label", { machine, key: `${key}-other`, title: "待办" }),
+      ]);
+      const { value } = await client.request("pref.get", { key: `sessionLabels:${machine}` });
+      assert.deepEqual(value[key], { pinned: true, title: "设计复审" });
+      assert.equal(value[`${key}-other`].title, "待办");
+      await assert.rejects(client.request("session.label", { machine: "local", key, title: "错误机器" }));
+    } finally { second.close(); }
+  }));
 
 test("opening a session in the middle of an answer never shows text twice", () =>
   world(async ({ client, server, agents }) => {
@@ -222,6 +305,38 @@ test("messages sent while a turn runs are queued, in order, and survive a crash 
     assert.deepEqual(now.items.filter((item: any) => item.kind === "user").map((item: any) => item.text), ["one", "two", "three"]);
   }));
 
+test("concurrent queue resumes reserve just one slot during reconnect", () =>
+  world(async ({ client, agents, state, beforeOpen }) => {
+    for (const text of ["one", "two", "three"]) await client.request("session.send", { ...target, text });
+    agents[0]!.emit({ type: "closed" });
+    let allow!: () => void;
+    const gate = new Promise<void>(resolve => { allow = resolve; });
+    beforeOpen.run = () => gate;
+    try {
+      await Promise.all([1, 2].map(() => client.request("session.queue", { key, action: "resume" })));
+      assert.deepEqual((await state()).queue.map((e: any) => e.text), ["three"]);
+    } finally { allow(); }
+    await wait();
+    assert.deepEqual(agents[1]!.sent.map(e => e.text), ["two"]);
+  }));
+
+test("expired and concurrent approvals never reach the adapter twice", () =>
+  world(async ({ client, agents, state }) => {
+    await client.request("session.send", { ...target, text: "one" });
+    const agent = agents[0]!;
+    const answer = () => client.request("session.answer", { ...target, requestId: "k1", answer: { choice: "accept" } });
+    agent.emit({ type: "ask", ask: { id: "k1", kind: "approval" } });
+    let count = 0;
+    agent.answer = async () => { count++; await wait(); agent.emit({ type: "ask-resolved", id: "k1" }); };
+    const results = await Promise.allSettled([answer(), answer()]);
+    assert.equal(results.filter(r => r.status === "fulfilled").length, 1);
+    agent.emit({ type: "ask", ask: { id: "k1", kind: "approval" } });
+    agent.emit({ type: "turn-completed", outcome: "interrupted" });
+    assert.deepEqual((await state()).asks, []);
+    await assert.rejects(answer(), /失效/);
+    assert.equal(count, 1);
+  }));
+
 test("a second message sent right after the first is queued, before the turn has even started", () =>
   world(async ({ client, agents }) => {
     await client.request("session.send", { ...target, text: "one" });
@@ -242,6 +357,29 @@ test("a queued message that can't be sent goes back to the front", () =>
     assert.deepEqual(now.queue.map((entry: any) => entry.text), ["two", "three"]);
     assert.equal(now.items.some((item: any) => item.id === "q2"), false, "its row is withdrawn");
     assert.equal(now.phase, "error");
+  }));
+
+test('archiving active or queued sessions is rejected; late stops cannot cancel a later turn', () =>
+  world(async ({ client, agents, state }) => {
+    await client.request('session.send', { ...target, text:'first' });
+    const agent = agents[0]!;
+    agent.emit({ type:'turn-started' });
+    const turnId = (await state()).turn.id;
+    await assert.rejects(client.request('session.label', { machine, key, archived:true }));
+    for (const id of ['a','b','c']) await client.request('session.send', { ...target, text:id, clientId:id });
+    agent.emit({ type:'turn-completed', outcome:'interrupted' });
+    await assert.rejects(client.request('session.label', { machine, key, archived:true }));
+    for (const [action, queueId] of [['up','c'],['down','a'],['up','c'],['down','b'],['up','missing']]) {
+      await client.request('session.queue',{key, action, queueId});
+    }
+    assert.deepEqual((await state()).queue.map((e:any) => e.id), ['c','a','b']);
+    assert.equal(agent.sent.length, 1);
+    await client.request('session.queue',{key,action:'resume'});
+    agent.emit({ type:'turn-started' });
+    await client.request('session.interrupt',{...target,turnId});
+    assert.equal(agent.calls.includes('interrupt'),false);
+    await client.request('session.interrupt',{...target,turnId:(await state()).turn.id});
+    assert.equal(agent.calls.filter(c => c === 'interrupt').length,1);
   }));
 
 test("stopping a turn doesn't start the queue, and nothing keeps spinning", () =>
@@ -344,6 +482,16 @@ test("a finished plan is offered until work goes on", () =>
     agent.emit({ type: "turn-started" });
     now = await state();
     assert.equal(now.plan, null);
+  }));
+
+test("editing in place preserves queue order and reports a lost edit race", () =>
+  world(async ({ client, state }) => {
+    for (const text of ["one", "two", "three"]) await client.request("session.send", { ...target, text, clientId: text });
+    const update = { key, action: "update", queueId: "two", text: "revised" };
+    assert.equal((await client.request("session.queue", update)).updated, true);
+    assert.deepEqual((await state()).queue.map((q: any) => q.text), ["revised", "three"]);
+    await client.request("session.queue", { key, action: "remove", queueId: "two" });
+    assert.equal((await client.request("session.queue", update)).updated, false);
   }));
 
 test("deleting a queued message returns exactly what left the queue", () =>

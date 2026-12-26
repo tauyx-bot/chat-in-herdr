@@ -1,7 +1,7 @@
 // Small component library for the gallery and consistent yc styling.
 import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { T, F, R, COLUMN, monoFont } from "./tokens.js";
+import { T, F, R, columns, monoFont } from "./tokens.js";
 import { icon, spinner, dot, iconBtn, linkBtn, primaryBtn, softBtn, menuShell, menuItem } from "./ui.js";
 import { prose } from "./markdown.js";
 
@@ -99,5 +99,5 @@ export function renderGallery(view, cx) {
     ]),
   ];
   return v_flex().w_full().h_full().min_h(0).bg(T.bg).items_center().overflow_y_scrollbar()
-    .child(v_flex().w_full().max_w(COLUMN).px(24).py(24).gap(12).children(items));
+    .child(v_flex().w_full().max_w(columns(view).body).py(24).gap(12).children(items));
 }

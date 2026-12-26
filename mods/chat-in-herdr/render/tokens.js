@@ -4,25 +4,31 @@ import { settings, theme } from "herdr";
 
 const LIGHT = {
   bg: "#ffffff",
-  sidebar: "#f8f9fb",
+  sidebar: "#f8f9fa",
   surface: "#ffffff",
-  selected: "#e9edf5",
-  hover: "#f0f2f5",
-  bubble: "#f3f3f3",
-  block: "#f6f7f9",
+  selected: "#eceef1",
+  hover: "#f1f2f4",
+  bubble: "#edf3ff",
+  block: "#f7f8fa",
   control: "#f3f5f8",
-  menu: "#f8f9fa",
-  ink: "#292929",
-  ink2: "#5b616b",
-  ink3: "#646a75",
-  caption: "#696f7a",
-  line1: "#0000000a",
+  menu: "#ffffff",
+  ink: "#1a1d23",
+  ink2: "#626873",
+  ink3: "#686f7a",
+  caption: "#858b96",
+  line1: "#e9eaed",
   line2: "#0000001a",
   line3: "#0000001f",
   border: "#e6e8ec",
-  blue: "#3566dc",
+  blue: "#4d75f6",
+  disabledBlue: "#b8cbfa",
+  syntax: { keyword: '#8443ac', string: '#08724e', comment: '#69788c', function: '#2453ac',
+    type: '#006e86', number: '#a84b17', constant: '#984e16', boolean: '#a12c5b', variable: '#243452',
+    operator: '#46556f', punctuation: '#53617a', 'string.escape': '#a12c5b' },
   blueSoft: "#edf3fe",
   green: "#23804a",
+  added: '#e7f6ed',
+  removed: '#fff0f0',
   red: "#c93a3a",
   amber: "#9a5b00",
   warnSoft: "#fdf2e3",
@@ -92,19 +98,23 @@ export const F = { body: 14, bodyLh: 24, sm: 13, smLh: 20, cap: 12, capLh: 18, c
 
 /** User-adjustable body size 13–18; the rest of the scale follows proportionally. */
 export function applyFontSize(size) {
-  const body = Math.max(13, Math.min(18, Math.round(Number(size) || 15)));
+  const body = Math.max(13, Math.min(18, Math.round(Number(size) || 14)));
   F.body = body;
-  F.bodyLh = Math.round((body * 24) / 15);
+  F.bodyLh = body + 10;
   F.sm = body - 1;
   F.smLh = Math.round((F.sm * 20) / 13);
   F.cap = body - 2;
   F.capLh = Math.round((F.cap * 18) / 12);
   F.code = body - 1;
-  F.codeLh = Math.round((F.code * 19) / 13);
+  F.codeLh = F.code + 7;
   return body;
 }
 export const R = { xs: 4, sm: 8, md: 12, lg: 16, xl: 20, panel: 28 };
-export const COLUMN = 808;
+export function columns(view) {
+  const available = view.width - (view.narrow || view.sidebarCollapsed ? 0 : view.sidebarWidth);
+  const body = Math.min(available - 64, Math.max(680, Math.min(880, Math.round(available * 0.64))));
+  return { body, dock: body + 32 };
+}
 
 /** Herdr's UI zoom: window points per layout pixel. */
 export function uiScale() {

@@ -69,6 +69,16 @@ function sameItem(base, live) {
   if (base.time && live.time && base.time < live.time - SLACK_MS) return false;
   const a = squeeze(base);
   const b = squeeze(live);
+  if (base.images || live.images) {
+    if (!base.images && live.images && b && !live.imageRefs?.some(Boolean) && base.time && base.time === live.time && /^<image\b/i.test(base.text)) {
+      const tags = base.text.match(/<image\b[^>]*>/gi) || [];
+      return tags.length === live.images && base.text.replace(/<image\b[^>]*>/gi, '').replace(/\s+/g, '') === b;
+    }
+    if (!base.imageRefs?.length || base.images !== live.images || base.imageRefs.length !== live.imageRefs?.length) return false;
+    if (!base.imageRefs.every((ref,i) => ref && ref === live.imageRefs[i])) return false;
+    // Pictures without a word: Cursor's history has no times, so there the pictures alone decide.
+    if (!a && !b) return !base.time || Boolean(live.time && Math.abs(base.time - live.time) <= SLACK_MS);
+  }
   if (!a || !b) return false;
   if (a === b) return true;
   if (String(base.text).length > CLIPPED && a.endsWith("…")) return b.startsWith(a.slice(0, -1));
@@ -120,7 +130,8 @@ export function mergeTimeline(base, live) {
       return;
     }
     placeBase(at[i]);
-    out.push(item);
+    const history = base[at[i]];
+    out.push(history.imageRefs && !item.imageRefs ? { ...item, imageRefs: history.imageRefs } : item);
     next = at[i] + 1;
   });
   placeBase(base.length);

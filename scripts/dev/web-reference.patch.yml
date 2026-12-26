@@ -1,0 +1,5 @@
+# For the isolated reference server, never mount desktop automation.
+- id: ui-cua
+  disabled: true
+- id: cua-runtime
+  disabled: true

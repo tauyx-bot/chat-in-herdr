@@ -1,6 +1,6 @@
 // Run the repo's mod and Runtime in a separate Herdr window, drive it with a
 // script, and save what it logged plus a screenshot. The installed copy, its
-// Runtime and its drafts are not touched. History is read from the real files.
+// Runtime and its drafts are not touched. --mock skips the Runtime and real history.
 //
 //   npm run build
 //   node scripts/dev/live.mjs [drive.js] [--out name] [--keep] [--dark]
@@ -21,6 +21,11 @@ const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, "../..");
 const args = process.argv.slice(2);
 const keep = args.includes("--keep");
+const mock = args.includes("--mock");
+const trace = mock && args.includes('--trace');
+const sizeArg = args.find(arg => arg.startsWith('--size='));
+const bounds = sizeArg?.slice(7).split('x').map(Number);
+if (bounds && (bounds.length !== 2 || bounds.some(n => !Number.isInteger(n) || n < 320 || n > 4096))) throw new Error('Expected --size=900x640');
 const outAt = args.indexOf("--out");
 const name = outAt >= 0 ? args[outAt + 1] : "live";
 const drive = resolve(args.find((arg, i) => !arg.startsWith("--") && (outAt < 0 || i !== outAt + 1)) ?? join(here, "bench.js"));
@@ -43,11 +48,13 @@ const source = join(root, "mods", "chat-in-herdr");
 const mod = join(home, "mods", "cih-live");
 const assets = join(home, "mods", "chat-in-herdr");
 mkdirSync(join(home, "layouts"), { recursive: true });
+if (bounds) writeFileSync(join(home, 'window.json'), JSON.stringify({ state: 'windowed', bounds: [20, 20, ...bounds] }));
 mkdirSync(assets, { recursive: true });
 cpSync(source, mod, { recursive: true });
 cpSync(join(source, "icons"), join(assets, "icons"), { recursive: true });
 renameSync(join(mod, "main.js"), join(mod, "app.js"));
 cpSync(drive, join(mod, "drive.js"));
+if (mock) cpSync(join(here, "fixture.js"), join(mod, "fixture.js"));
 writeFileSync(join(assets, "config.json"), JSON.stringify({
   node: process.execPath, runtime: runtimeMain, stateDir: state, runtimeName: `cih-live-${process.pid}`,
 }));
@@ -70,10 +77,12 @@ writeFileSync(join(home, "layouts", "live.json"), JSON.stringify(liveLayout));
 writeFileSync(join(mod, "main.js"), `
 import App from "./app.js";
 import drive from "./drive.js";
+${mock ? 'import { installFixture } from "./fixture.js"; import { applyOps } from "./store.js";' : ''}
 import { appHome, checking, readTextFile, writeTextFile } from "herdr";
 export default class Live extends App {
+  ${mock ? 'async boot() { this.applyFixtureOps = applyOps; installFixture(this); }' : ''}
   init(props, cx) {
-    this.panelStats = { renders: 0, ms: 0 };
+    this.panelStats = { renders: 0, ms: 0, overlays:0, frames:[], errors:[] };
     super.init(props, cx);
     if (checking()) return;
     const lines = [];
@@ -85,6 +94,7 @@ export default class Live extends App {
     };
     const patch = (ops) => {
       const key = this.selectedKey;
+      if (this.fixture) return this.fixture.patch(key, ops);
       const state = this.stateByKey[key];
       if (!state) throw new Error("the open session has no state yet");
       this.onRuntimeEvent({ t: "event", event: "session.patch", key, epoch: state.epoch, from: state.rev, rev: state.rev + 1, ops }, this.viewCx);
@@ -106,14 +116,27 @@ export default class Live extends App {
       } catch (error) {
         log("ERROR " + (error?.message ?? error) + " " + (error?.stack ?? ""));
       }
+      if (${trace}) await writeTextFile(appHome() + '/frames.json', JSON.stringify(this.panelStats), null);
+      for (const error of this.panelStats.errors) log('ERROR ' + error);
       await writeTextFile(appHome() + "/result.txt", lines.join("\\n") + "\\n", null);
     });
   }
+  imageOverlay() {
+    this.panelStats.overlays++;
+    return super.imageOverlay();
+  }
   rightPanel(cx) {
     const start = Date.now();
-    const out = super.rightPanel(cx);
+    let out;
+    try { out = super.rightPanel(cx); }
+    catch (e) { this.panelStats.errors.push([this.previewSeq, this.selectedKey, e.message, e.stack].join(' ')); throw e; }
     this.panelStats.renders++;
     this.panelStats.ms += Date.now() - start;
+    if (${trace}) {
+      const t = this.timeline;
+      this.panelStats.frames.push({ seq:this.previewSeq, key:this.selectedKey, ms:Date.now()-start, top:t.top, h:t.viewH,
+        count:t.shown.length, first:t.shown[0], last:t.shown.at(-1), error:this.error });
+    }
     return out;
   }
 }
@@ -121,10 +144,10 @@ export default class Live extends App {
 
 const env = { ...process.env, HERDR_APP_HOME: home, HERDR_APP_NO_UPDATE: "1" };
 const app = (...argv) => spawnSync("herdr-app", argv, { env, encoding: "utf8" });
-const runtime = spawn(process.execPath, [runtimeMain, "serve", "--state-dir", state, "--app-home", home], { stdio: ["ignore", "ignore", "inherit"] });
+const runtime = mock ? null : spawn(process.execPath, [runtimeMain, "serve", "--state-dir", state, "--app-home", home], { stdio: ["ignore", "ignore", "inherit"] });
 let windowProcess;
 try {
-  await until("the Runtime", () => existsSync(join(state, "runtime.json")), 10000);
+  if (runtime) await until("the Runtime", () => existsSync(join(state, "runtime.json")), 10000);
   windowProcess = spawn("herdr-app", [], { env, stdio: "ignore" });
   await until("the window", () => app("do", "layout.switch", "--name", "live").status === 0, 20000);
   if (panel) {
@@ -144,17 +167,47 @@ try {
     if (!existsSync(file + ".json")) return;
     answered++;
     const { what, name: label } = JSON.parse(readFileSync(file + ".json", "utf8"));
-    if (what === "shot") app("shot", join(outDir, `${name}-${label}.png`));
-    else if (what === "kill") runtime.kill();
+    if (what === "shot") {
+      const capture = app("shot", join(outDir, `${name}-${label}.png`));
+      if (capture.status !== 0) throw new Error(capture.stderr);
+      if (mock && ['sample-a','sample-b'].includes(label)) {
+        mkdirSync(join(home, 'data'), { recursive:true });
+        cpSync(join(outDir, `${name}-${label}.png`), join(home, 'data', `${label}.png`));
+      }
+    } else if (what === "kill" && runtime) runtime.kill();
+    else throw new Error(`Unsupported live command: ${what}`);
     writeFileSync(file + ".done", "");
   };
-  await until("the drive script (see `herdr-app status`): " + app("status").stdout, () => (answer(), existsSync(result)), 120000);
+  const errors = new Set();
+  let samples = 0;
+  const sample = () => {
+    if (!trace) return;
+    const status = app('status');
+    if (status.status !== 0) throw new Error(status.stderr);
+    samples++;
+    for (const error of JSON.parse(status.stdout).errors ?? []) {
+      if (!errors.has(error)) app('shot', join(outDir, name + '-error-' + errors.size + '.png'));
+      errors.add(error);
+    }
+  };
+  await until('the drive script', () => { answer(); sample(); return existsSync(result); }, trace ? 30000 : 120000);
   await sleep(300); // let the last state paint
   const shot = app("shot", join(outDir, name + ".png"));
+  if (shot.status === 0) {
+    const png = readFileSync(join(outDir, name + '.png'));
+    console.log(`frame ${png.readUInt32BE(16)}x${png.readUInt32BE(20)} physical px`);
+  }
   const text = readFileSync(result, "utf8");
+  if (trace) {
+    sample();
+    const frames = JSON.parse(readFileSync(join(home,'frames.json'),'utf8'));
+    writeFileSync(join(outDir,name + '-frames.json'),JSON.stringify({ ...frames, samples, hostErrors:[...errors] }));
+    console.log({ samples, frames:frames.frames.length, hostErrors:[...errors].slice(0,4) });
+    if (errors.size || frames.frames.some(f => f.error)) process.exitCode = 1;
+  }
   writeFileSync(join(outDir, name + ".txt"), text);
   console.log(text + (shot.status === 0 ? shot.stdout.trim() : "no screenshot: " + shot.stderr));
-  if (text.includes("ERROR ")) process.exitCode = 1;
+  if (text.includes("ERROR ") || shot.status !== 0) process.exitCode = 1;
   if (keep) {
     console.log(`window kept open (HERDR_APP_HOME=${home}); Ctrl+C to close`);
     process.once("SIGINT", () => windowProcess.kill());
@@ -162,9 +215,9 @@ try {
   }
 } finally {
   windowProcess?.kill();
-  runtime.kill();
+  runtime?.kill();
   // The mod starts another one, in a terminal of herdr-core, when the first ended.
-  spawnSync("hc", ["kill", `cih-live-${process.pid}`], { stdio: "ignore" });
+  if (runtime) spawnSync("hc", ["kill", `cih-live-${process.pid}`], { stdio: "ignore" });
   await sleep(800);
   try {
     rmSync(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });

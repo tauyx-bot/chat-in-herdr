@@ -82,6 +82,7 @@ export class CursorAdapter implements AgentAdapter {
       this.emit({ type: "closed", info });
     });
   }
+  retryMs = 1000;
   private readonly clientName: string;
   private readonly clientVersion: string;
 
@@ -172,9 +173,22 @@ export class CursorAdapter implements AgentAdapter {
   }
 
   async openSession(sessionId?: string, cwd?: string): Promise<{ sessionId: string }> {
-    const result: any = sessionId
-      ? await this.rpc.request("session/load", { sessionId, cwd: cwd ?? this.cwd, mcpServers: [] }, 60_000)
-      : await this.rpc.request("session/new", { cwd: cwd ?? this.cwd, mcpServers: [] }, 60_000);
+    const open = (): Promise<any> => sessionId
+      ? this.rpc.request("session/load", { sessionId, cwd: cwd ?? this.cwd, mcpServers: [] }, 60_000)
+      : this.rpc.request("session/new", { cwd: cwd ?? this.cwd, mcpServers: [] }, 60_000);
+    let result: any;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        result = await open();
+        break;
+      } catch (error) {
+        // Cursor couldn't reach its server while starting: no session was opened, so asking again is safe.
+        const why = String((error as { data?: { message?: unknown } })?.data?.message ?? "");
+        if (!/Failed to initialize session services/i.test(why)) throw error;
+        if (attempt >= 3) throw new Error(`连不上 Cursor，已自动重试 ${attempt - 1} 次：${why}`);
+        await new Promise((done) => setTimeout(done, this.retryMs * attempt));
+      }
+    }
     const id = typeof result?.sessionId === "string" ? result.sessionId : sessionId ?? null;
     if (!id) throw new Error("Cursor did not return a sessionId");
     this.sessionId = id;

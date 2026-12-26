@@ -1,8 +1,11 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readdirSync } from "node:fs";
-import { copyFile, mkdir, stat, unlink } from "node:fs/promises";
+import { copyFile, mkdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
+import { keepImagesIn, readInlineImage, rememberSentImage } from '../../history/src/inline-images.js';
 import { homedir } from "node:os";
 import { localCatalog, remoteCatalogScript } from "./catalog.js";
+import { publicProjectKey, workspaceId, projectRequest, registeredProjects } from './workspace.js';
+import { win32, posix } from 'node:path';
 import { join } from "node:path";
 import type { Server } from "node:net";
 import {
@@ -125,6 +128,7 @@ export class RuntimeServer {
     this.home = home;
     this.appHome = appHome ?? join(homedir(), ".config", "herdr-app");
     this.history = new HistoryStore(stateDir);
+    keepImagesIn(join(stateDir, "attachments"));
     this.sessionState = new SessionStateStore(this.epoch);
     this.sessions = new SessionManager(
       this.history,
@@ -301,7 +305,7 @@ export class RuntimeServer {
           machine,
           available: true,
           projects: this.history.listProjects(machine, provider).map((project) => ({
-            key: project.key,
+            key: publicProjectKey(machine, project.key),
             provider: project.provider,
             name: project.name,
             rank: project.rank,
@@ -315,8 +319,10 @@ export class RuntimeServer {
             title: session.title,
             updatedAt: session.updatedAt,
             pinned: session.pinned,
-            projectKey: session.projectKey,
+            projectKey: publicProjectKey(machine, session.projectKey),
             projectName: session.projectName,
+            workspaceId: workspaceId(machine, session.cwd),
+            ...(session.cwd ? { parentLabel: (machine === 'local' ? win32 : posix).basename((machine === 'local' ? win32 : posix).dirname(session.cwd)) } : {}),
             ...(request.workspace === true ? { cwd: session.cwd } : {}),
             machine,
           })),
@@ -384,7 +390,7 @@ export class RuntimeServer {
             provider: session.provider,
             title: session.title,
             pinned: session.pinned,
-            projectKey: session.projectKey,
+            projectKey: publicProjectKey(machine, session.projectKey),
             projectName: session.projectName,
           },
           rev: preview.rev,
@@ -415,6 +421,16 @@ export class RuntimeServer {
         return;
       }
       case "attach.preview": {
+        if (typeof request.imageRef === 'string') {
+          const image = readInlineImage(request.imageRef);
+          if (!image) return fail('unavailable', '图片不可用');
+          const path = `data/cih-preview/${randomUUID()}${image.extension}`;
+          await mkdir(join(this.appHome, 'data/cih-preview'), { recursive:true });
+          await writeFile(join(this.appHome, path), image.bytes, { flag:'wx' });
+          this.thumbnails.add(path);
+          reply({ path });
+          return;
+        }
         const source = String(request.path || "");
         const extension = source.match(/\.(png|jpe?g|gif|webp)$/i)?.[0];
         if (!extension || (await stat(source)).size > 24 * 1024 * 1024) return fail("invalid_params", "无法预览图片");
@@ -531,8 +547,8 @@ export class RuntimeServer {
                   ? await readRemoteCodexPreview(conn, machine, session.path, 5000)
                   : await readRemotePiPreview(conn, machine, session.path, 5000);
                 items = preview.items;
-              } catch {
-                items = [];
+              } catch (error) {
+                return fail('unavailable', error instanceof Error ? error.message : String(error));
               }
             }
             win = { items, start: 0, size: 0 };
@@ -661,6 +677,32 @@ export class RuntimeServer {
         reply(await this.sessions.queueOp(key, action, queueId, text));
         return;
       }
+      case 'project.list':
+      case 'project.add':
+      case 'project.update':
+      case 'project.remove': {
+        try { reply(await projectRequest(this.history, op, request)); }
+        catch (error) { fail('invalid_params', error instanceof Error ? error.message : String(error)); }
+        return;
+      }
+      case "workspace.identify": {
+        const machine = String(request.machine || 'local');
+        const id = workspaceId(machine, String(request.cwd || ''));
+        if (!id) return fail('invalid_params', '请选择有效工作目录');
+        reply({ workspaceId: id });
+        return;
+      }
+      case "workspace.agent": {
+        const id = String(request.workspaceId || '');
+        if (!/^[a-f0-9]{64}$/.test(id)) return fail('invalid_params', '工作区无效');
+        const key = `workspace-agent:${id}`;
+        if (request.provider !== undefined) {
+          if (!['pi','codex','cursor'].includes(String(request.provider))) return fail('invalid_params', 'Agent 无效');
+          this.history.setPreference(key, request.provider);
+        }
+        reply({ provider: this.history.getPreference(key) ?? 'codex' });
+        return;
+      }
       case "workspace.home": {
         reply({ folder: await this.sessions.homeOf(String(request.machine || "local")) });
         return;
@@ -684,8 +726,19 @@ export class RuntimeServer {
           return;
         }
         const projectKey = typeof request.projectKey === "string" && request.projectKey ? request.projectKey : undefined;
-        const cwd = typeof request.cwd === "string" && request.cwd ? request.cwd : undefined;
-        reply(await this.sessions.create(machine, provider, projectKey, cwd));
+        let cwd = typeof request.cwd === "string" && request.cwd ? request.cwd : undefined;
+        if (request.projectId) {
+          const project = registeredProjects(this.history).find(p => p.id === request.projectId);
+          if (machine !== 'local' || !project || project.workspaceId !== request.workspaceId) return fail('invalid_params', '项目已移除或目录已更改，请重新选择');
+          cwd = project.cwd;
+        }
+        if (request.workspaceId) {
+          const id = request.workspaceId;
+          if (!cwd) cwd = this.history.listSessions(machine).find(s => workspaceId(machine, s.cwd) === id)?.cwd ?? undefined;
+          if (!cwd || workspaceId(machine, cwd) !== id) return fail('invalid_params', '工作目录不可用，请重新选择项目');
+        }
+        const created = await this.sessions.create(machine, provider, projectKey, cwd);
+        reply({ ...created, workspaceId: workspaceId(machine, created.cwd) });
         return;
       }
       case "session.send": {
@@ -708,13 +761,25 @@ export class RuntimeServer {
           return;
         }
         const clientId = typeof request.clientId === "string" && request.clientId ? request.clientId : undefined;
-        let finalAttachments = attachments;
+        const withRefs = [];
+        for (const attachment of attachments) {
+          let imageRef: string | null = null;
+          try {
+            if (attachment.data) imageRef = rememberSentImage(attachment.data);
+            else if (attachment.path && /\.(png|jpe?g|gif|webp)$/i.test(attachment.path)) {
+              const info = await stat(attachment.path);
+              if (info.isFile() && info.size <= 6 * 1024 * 1024) imageRef = rememberSentImage((await readFile(attachment.path)).toString('base64'));
+            }
+          } catch { /* Preview availability must not decide whether an attachment can be sent. */ }
+          withRefs.push({ ...attachment, imageRef });
+        }
+        let finalAttachments = withRefs;
         // Codex opens the file where it runs; the other agents are sent the bytes, read here.
         if (machine !== "local" && provider === "codex" && attachments.length) {
           try {
             const conn = await this.sessions.coreConnection();
             finalAttachments = [];
-            for (const item of attachments) {
+            for (const item of withRefs) {
               finalAttachments.push({ ...item, data: undefined, path: await stageRemoteAttachment(conn, machine, item) });
             }
           } catch (error) {
@@ -763,7 +828,7 @@ export class RuntimeServer {
           fail("invalid_params", "session.interrupt needs provider and sessionId");
           return;
         }
-        reply(await this.sessions.interrupt(machine, provider, sessionId));
+        reply(await this.sessions.interrupt(machine, provider, sessionId, typeof request.turnId === 'string' ? request.turnId : undefined));
         return;
       }
       case "session.control": {
@@ -797,6 +862,30 @@ export class RuntimeServer {
         }
         this.history.setDraft(key, text);
         reply({ ok: true });
+        return;
+      }
+      case "session.label": {
+        const machine = typeof request.machine === "string" ? request.machine : "";
+        const key = typeof request.key === "string" ? request.key : "";
+        const title = typeof request.title === "string" ? request.title.trim() : "";
+        const pinned = request.pinned;
+        const archived = request.archived;
+        const unread = request.unread;
+        if (!machine || !key.startsWith(`${machine}:`) || (!title && ![pinned, archived, unread].some(v => typeof v === 'boolean'))) {
+          fail("invalid_params", "session.label needs a matching machine, session key and title or pinned flag");
+          return;
+        }
+        // One synchronous read/merge/write, so two windows never replace each other's edits.
+        const pref = `sessionLabels:${machine}`;
+        const state = this.sessionState.snapshot(key);
+        if (archived === true && (state.asks.length || state.queue.length || ['starting','working','waiting'].includes(state.phase))) {
+          return fail('busy', '会话还有运行或等待处理的任务');
+        }
+        const labels = this.history.getPreference<Record<string, { title?: string; pinned?: boolean; archived?: boolean; unread?: boolean; readAt?: number }>>(pref) ?? {};
+        const label = { ...labels[key], ...(title ? { title } : {}), ...(typeof pinned === "boolean" ? { pinned } : {}),
+          ...(typeof archived === 'boolean' ? { archived } : {}), ...(typeof unread === 'boolean' ? { unread, readAt: Date.now() } : {}) };
+        this.history.setPreference(pref, { ...labels, [key]: label });
+        reply({ label });
         return;
       }
       case "pref.get": {
