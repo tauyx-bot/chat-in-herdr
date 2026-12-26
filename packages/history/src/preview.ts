@@ -424,6 +424,32 @@ export function previewCursor(session: HistorySession, limit = 120, home = homed
   return items.reverse();
 }
 
+/** Model recorded by the native session. Reads only metadata and a bounded log tail. */
+export function readSessionModel(session: HistorySession): string | undefined {
+  if (!session.path) return;
+  if (session.provider === "cursor") {
+    try {
+      const db = new DatabaseSync(session.path, { readOnly: true });
+      try {
+        const value = db.prepare("SELECT value FROM meta WHERE key IN ('0', 'lastUsedModel') LIMIT 1").get()?.value;
+        if (typeof value !== "string") return;
+        const meta = JSON.parse(/^(?:[a-f0-9]{2})+$/i.test(value) ? Buffer.from(value, "hex").toString("utf8") : value);
+        const model = typeof meta === "string" ? meta : meta?.lastUsedModel;
+        return typeof model === "string" && model ? model : undefined;
+      } finally { db.close(); }
+    } catch { return; }
+  }
+  for (const line of readTail(session.path, 1024 * 1024).trimEnd().split("\n").reverse()) {
+    try {
+      const entry = JSON.parse(line);
+      const model = session.provider === "codex"
+        ? entry.type === "turn_context" && entry.payload?.model
+        : entry.type === "model_change" ? entry.modelId : entry.type === "message" && entry.message?.role === "assistant" && entry.message.model;
+      if (typeof model === "string" && model) return model;
+    } catch { /* The bounded tail can begin inside a record. */ }
+  }
+}
+
 export function readSessionPreview(session: HistorySession, limit = 120, home = homedir()): PreviewItem[] {
   if (session.provider === "codex") return previewCodex(session, limit);
   if (session.provider === "pi") return previewPi(session, limit);

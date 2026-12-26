@@ -638,7 +638,7 @@ export class RuntimeServer {
           this.opened.set(socket, set);
         }
         set.add(key);
-        reply({ state: this.sessionState.snapshot(key) });
+        reply({ state: this.sessionState.snapshot(key), historicalModel: this.sessions.lastModel(key) });
         if (this.sessionState.has(key)) this.pushState(key); // now read, if it was unread
         return;
       }

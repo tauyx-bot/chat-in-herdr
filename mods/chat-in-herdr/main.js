@@ -568,6 +568,7 @@ export default class ChatInHerdr extends View {
       const kept = Object.entries(others).slice(1 - STATES_KEPT);
       this.stateByKey = { ...Object.fromEntries(kept), [key]: out.state };
       this.bridgeState(key);
+      if (!this.modelId && typeof out.historicalModel === "string") this.modelId = out.historicalModel;
       this.changed();
     }).catch(() => {});
   }

@@ -4,6 +4,12 @@ export default async function models(view, { until, log, shot }) {
   view.selectAgent("cursor", view.viewCx);
   view.selectSession(selected, view.viewCx);
   if (!await until(() => !view.previewLoading && view.items.length && view.models.length, 20000)) throw Error(view.modelsError || view.error || "Preview or catalog missing");
+  if (!await until(() => view.modelId === "claude-opus-5-6", 3000)) throw Error("Cursor native model was not restored");
+  if (!await until(() => view.timeline.total > view.timeline.viewH && view.timeline.viewH > 0, 3000)) throw Error("Timeline did not measure its viewport");
+  view.timeline.toBottom();
+  view.timeline.scrollBy(8);
+  if (view.timeline.sticky) throw Error("Small upward wheel movement returned to bottom");
+  view.changed();
   const count = view.items.length;
   const model = view.models[0];
   view.modelMenuOpen = true;

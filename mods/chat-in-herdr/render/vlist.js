@@ -56,7 +56,7 @@ export class Timeline {
     if (this.sticky) return;
     this.top -= dy;
     if (this.top < 0) this.top = 0;
-    if (this.top >= this.total - this.viewH - 24) this.sticky = true;
+    if (dy < 0 && this.top >= this.total - this.viewH - 24) this.sticky = true;
   }
 
   // Debug: the rows built, in order, each with its y in the viewport (layout px).
@@ -181,7 +181,8 @@ export class Timeline {
       })
       .on_scroll_wheel((e, cx) => {
         const before = [this.top, this.sticky];
-        this.scrollBy(e.delta.y / this.scale()); // window pt: the content follows the finger
+        const dy = e.delta_lines?.y ? e.delta_lines.y * 32 : e.delta.y / this.scale();
+        this.scrollBy(dy);
         if (before[0] !== this.top || before[1] !== this.sticky) cx.notify();
       })
       .child(place(v_flex().absolute().left(0).right(0)).children(rows.map((i) => measured(items[i]))))

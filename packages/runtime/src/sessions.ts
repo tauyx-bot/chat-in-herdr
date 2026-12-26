@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { readSessionModel } from "../../history/src/preview.js";
 import { CursorCli } from "../../providers/src/cursor-cli.js";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -151,6 +152,15 @@ export class SessionManager {
 
   private find(machine: string, provider: ProviderId, id: string): StoredSession | undefined {
     return this.store.getSession(machine, id, provider);
+  }
+
+  lastModel(key: string): string | undefined {
+    const model = this.store.getPreference(`session-model:${key}`);
+    if (typeof model === "string" && model) return model;
+    const match = /^local:(codex|pi|cursor):(.+)$/.exec(key);
+    if (!match) return;
+    const stored = this.find("local", match[1] as ProviderId, match[2]!);
+    return stored ? readSessionModel(stored) : undefined;
   }
 
   private cancelRelease(key: string): void {
@@ -317,7 +327,8 @@ export class SessionManager {
   /** A new process starts with the agent's defaults: give it what the user had picked before it is used. */
   private async applyChosen(key: string, adapter: AgentAdapter): Promise<void> {
     for (let applied = "{}"; ; ) {
-      const want = { ...this.chosen.get(key) };
+      const saved = this.store.getPreference(`session-model:${key}`);
+      const want = { ...(typeof saved === "string" ? { model: saved } : {}), ...this.chosen.get(key) };
       const text = JSON.stringify(want);
       if (text === applied) return;
       if (want.model && adapter.setModel) await adapter.setModel(want.model);
@@ -962,6 +973,7 @@ export class SessionManager {
       if ((provider === "cursor" && !setting.model) || (provider === "pi" && setting.permission)) throw new Error(`${provider} does not support this setting`);
       // Picking a setting doesn't start an agent; it takes effect with the next message.
       this.chosen.set(key, { ...this.chosen.get(key), ...setting });
+      if (setting.model) this.store.setPreference(`session-model:${key}`, setting.model);
       this.setSettings(key, setting);
       return { ok: true, deferred: true };
     }
@@ -980,6 +992,7 @@ export class SessionManager {
         await live.adapter.setPermissionMode(setting.permission);
       }
       this.chosen.set(key, { ...this.chosen.get(key), ...setting });
+      if (setting.model) this.store.setPreference(`session-model:${key}`, setting.model);
       this.setSettings(key, setting);
       return { ok: true };
     }
