@@ -1,7 +1,7 @@
 // DSH-style composer: one rounded card, a quiet toolbar row and popover menus
 // for model / reasoning / permission. Nothing here talks to agents directly.
 import { div, image } from "gpui-kit";
-import { h_flex, v_flex, Input, Textarea, Popup } from "gpui-base";
+import { h_flex, v_flex, Input, Textarea } from "gpui-base";
 import { T, F, R, COLUMN, fileName } from "./tokens.js";
 import { icon, iconBtn, spinner, menuShell, menuItem, popover, linkBtn, tabIndex, isActivationKey } from "./ui.js";
 
@@ -156,7 +156,7 @@ function modelMenu(view) {
         div().px(8).py(6).text_size(F.cap).line_height(`${F.capLh}px`).text_color(T.caption).child(view.modelsLoading ? "正在读取…" : view.modelsError || "没有可用模型"),
       ];
   if (!view.modelsLoading) items.push(menuItem("cip-model-load", "刷新模型", false, () => { view.loadModels(true); view.changed(); }));
-  return menuShell(270)
+  return menuShell(286).bg(T.bg).rounded(16).p(7).shadow_md()
     .when(Boolean(view.modelId), el => el.child(menuItem("cip-model-back", "‹ 返回模型与思考档位", false, () => {
       view.modelListOpen = false;
       view.changed();
@@ -165,20 +165,19 @@ function modelMenu(view) {
 }
 
 function modelPicker(view) {
-  if (view.modelListOpen || !view.modelId) return modelMenu(view);
   const levels = thinkingLevels(view);
+  if (view.modelListOpen || !levels.length) return modelMenu(view);
   const model = view.models.find(entry => entry.id === view.modelId);
   const current = levels.includes(view.thinking) ? view.thinking : model?.defaultReasoning;
   const choose = (level, cx) => view.setControl("set_thinking", { level }, cx);
-  const panel = menuShell(270).px(14).py(12).gap(6).items_center()
+  const panel = menuShell(286).rounded(18).bg(T.bg).shadow_md().px(14).py(14).gap(4).items_center()
     .when(levels.length > 0, el => el.child(div().text_size(16).font_semibold().text_color(T.blue)
       .child(levels.includes(current) ? thinkingLabel(current) : "选择思考档位")))
     .child(chip("cip-open-model-list", modelLabel(view), { chevron: true, onClick: () => {
       view.modelListOpen = true;
       view.changed();
     } }));
-  if (!levels.length) return panel;
-  return panel.child(h_flex().w_full().min_h(36).px(3).items_center().rounded_full().bg(T.control)
+  return panel.child(h_flex().w_full().mt(7).min_h(36).px(3).items_center().rounded_full().bg(T.control)
     .children(levels.map((level, index) => {
       const id = `cip-effort-${index}`;
       const active = level === current;
@@ -270,16 +269,18 @@ function toolbar(view, cx) {
   const left = [popover("cip-tools", "bottom_left", view.toolsOpen, open => {
     view.toolsOpen = open; view.toolsPage = null; view.changed();
   }, attachButton(view, cx), content)];
-  const modelTrigger = chip("cip-model-btn", [modelLabel(view), thinkingLevels(view).includes(view.thinking) ? thinkingLabel(view.thinking) : ""].filter(Boolean).join(" · "), {
-    chevron: true,
-    onClick: () => {
-      view.modelMenuOpen = !view.modelMenuOpen;
-      view.modelListOpen = false;
-      view.changed();
-    },
-  });
-  const picker = Popup.new("cip-model-menu", modelTrigger).anchor("bottom_right");
-  if (view.modelMenuOpen) picker.content(modelPicker(view));
+  const levels = thinkingLevels(view);
+  const effort = levels.includes(view.thinking) ? view.thinking : view.models.find(m => m.id === view.modelId)?.defaultReasoning;
+  const modelTrigger = h_flex().id("cip-model-btn").max_w(280).min_w(0).h(30).px(10).gap(5).items_center()
+    .rounded_full().cursor_pointer().hover(s => s.bg(T.control)).when(view.modelMenuOpen, el => el.bg(T.control))
+    .child(div().min_w(0).truncate().text_size(F.sm).text_color(T.ink).child(modelLabel(view)))
+    .when(levels.includes(effort), el => el.child(div().flex_none().text_size(F.sm).text_color(T.ink3).child(thinkingLabel(effort))))
+    .child(icon("chevron-down", 12, T.ink3));
+  const picker = popover("cip-model-menu", "bottom_right", view.modelMenuOpen, open => {
+    view.modelMenuOpen = open;
+    view.modelListOpen = false;
+    view.changed();
+  }, modelTrigger, view.modelMenuOpen ? modelPicker(view) : div());
   const right = [picker];
   right.push(sendButton(view, cx));
   return h_flex().w_full()
@@ -386,7 +387,29 @@ function commandMenu(view, cx) {
     );
 }
 
+function activity(view) {
+  const phase = view.live[view.selectedKey];
+  const state = view.stateByKey[view.selectedKey];
+  if (view.reconnecting) return "正在重新连接…";
+  if (view.ask) return view.ask.kind === "approval" ? "等待审批" : "等待回答";
+  if (phase === "connecting") return "正在连接…";
+  if (phase !== "working" && state?.phase !== "working") return "";
+  const items = state?.items ?? view.items;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (item.kind === "user" || item.turnDone) break;
+    if (item.kind === "tool" && item.status === "running") {
+      const label = { command: "运行命令", edit: "修改文件", read: "读取文件", search: "搜索内容", web: "联网查询" }[item.category];
+      return `正在${label || "调用工具"}…`;
+    }
+    if (item.kind === "thinking") return "正在思考…";
+    if (item.kind === "assistant" && item.messagePhase !== "commentary") return "正在生成回复…";
+  }
+  return "正在处理…";
+}
+
 export function renderComposer(view, cx) {
+  const status = activity(view);
   const attachments = (view.attachments || []).length;
   const card = v_flex()
     .w_full()
@@ -413,7 +436,10 @@ export function renderComposer(view, cx) {
     .max_w(COLUMN)
     .px(24)
     .pb(10)
-    .pt(6)
+    .pt(4)
+    .child(h_flex().h(36).flex_none().items_center().px(10).gap(8)
+      .when(Boolean(status), el => el.child(spinner(13, T.ink3))
+        .child(div().text_size(F.sm).text_color(T.ink3).child(status))))
     .key_context(view.composerContext())
     .on_action("cih_send", (_e, c) => {
       if (view.fileMenu || view.commandMenu) view.pickActiveMenu(c);

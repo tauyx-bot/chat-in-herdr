@@ -331,8 +331,7 @@ function processSummary(row) {
     const seconds = Math.round(row.ms / 1000);
     return `用时 ${seconds >= 60 ? Math.floor(seconds / 60) + " 分钟 " : ""}${seconds % 60} 秒`;
   }
-  const running = row.group.find(x => x.status === "running");
-  return !row.done && running ? `正在${toolTitle(running)}…` : "查看过程";
+  return "查看过程";
 }
 const TOOL_ICON = { command: "terminal", edit: "file-text", read: "file-text", search: "search", web: "info" };
 const TOOL_LABEL = {

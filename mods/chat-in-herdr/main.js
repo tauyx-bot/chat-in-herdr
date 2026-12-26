@@ -194,8 +194,6 @@ export default class ChatInHerdr extends View {
       { keystroke: "alt-enter", action: "cih_queue", context: "cih-empty > Input" },
       { keystroke: "up", action: "cih_recall_prev", context: "cih-empty > Input" },
       { keystroke: "down", action: "cih_recall_next", context: "cih-empty > Input" },
-      { keystroke: "up", action: "cih_recall_prev", context: "cih-composer > Input" },
-      { keystroke: "down", action: "cih_recall_next", context: "cih-composer > Input" },
       { keystroke: "tab", action: "cih_menu_tab", context: "cih-composer > Input" },
       { keystroke: "tab", action: "cih_menu_tab", context: "cih-empty > Input" },
       { keystroke: "ctrl-n", action: "cih_new_chat", context: "cih-root" },
@@ -1053,6 +1051,7 @@ export default class ChatInHerdr extends View {
 
   onComposerChange() {
     if (this.settingDraft || !this.selectedKey) return;
+    this.recall = null;
     const key = this.selectedKey;
     const text = this.composer.value();
     this.drafts[key] = text;
@@ -1515,7 +1514,8 @@ export default class ChatInHerdr extends View {
   }
 
   composerContext() {
-    return String(this.composer.value() ?? "").trim() ? "cih-composer" : "cih-empty";
+    if (this.fileMenu || this.commandMenu || this.recall != null) return "cih-empty";
+    return this.composer.value() ? "cih-composer" : "cih-empty";
   }
 
   insertNewline(cx) {
@@ -1539,7 +1539,9 @@ export default class ChatInHerdr extends View {
       this.moveMenu(dir, cx);
       return;
     }
-    const list = (this.sentHistory && this.sentHistory[this.selectedKey]) || [];
+    const list = this.sentHistory[this.selectedKey]?.length ? this.sentHistory[this.selectedKey] : this.items
+      .filter(item => item.kind === "user" && !item.failed && !item.pending && item.text && !/^\s*<environment_context>/.test(item.text))
+      .slice(-50).map(item => item.text);
     if (!list.length) return;
     if (dir < 0) {
       if (this.recall == null) this.recallDraft = String(this.composer.value() ?? "");
